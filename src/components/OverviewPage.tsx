@@ -1,13 +1,16 @@
 import React, { useState } from "react";
 import {
   Activity,
+  AlertTriangle,
   Clock,
   ExternalLink,
   Layers,
   RefreshCw,
   Server,
   ShieldAlert,
+  Sparkles,
   Stethoscope,
+  Wrench,
   Zap,
 } from "lucide-react";
 import type {
@@ -57,6 +60,7 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
   const challengedProviders = overview.providers.filter(
     (p) => p.state === "CHALLENGE_PAUSED" || (p.kind === "browser_session" && p.state === "NEEDS_AUTH"),
   );
+  const domDriftProviders = overview.providers.filter((p) => p.state === "DOM_DRIFT");
 
   const maxTraffic = Math.max(1, ...overview.hourlyTraffic.map((p) => p.requests));
   const maxLatency = Math.max(1, ...overview.hourlyTraffic.map((p) => p.avgLatencyMs));
@@ -174,6 +178,52 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
         </div>
       )}
 
+      {/* DOM Drift Alert Banner (Distinct from Anti-Bot Challenge) */}
+      {domDriftProviders.length > 0 && (
+        <div className="rounded-lg border border-orange-500/40 bg-orange-950/30 px-4 py-3.5">
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <div className="flex items-start gap-3">
+              <div className="mt-0.5 rounded-md border border-orange-500/30 bg-orange-500/15 p-2 text-orange-300">
+                <AlertTriangle className="h-4 w-4" />
+              </div>
+              <div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-sm font-semibold text-orange-100">
+                    DOM Selector Drift Detected (Not a Captcha)
+                  </span>
+                  <span className="font-mono text-xs text-orange-300">
+                    {domDriftProviders.map((p) => p.name).join(", ")}
+                  </span>
+                </div>
+                <p className="mt-1 text-xs text-orange-200/85">
+                  {domDriftProviders[0].selectorProfile?.lastDriftReason ||
+                    domDriftProviders[0].resilience.cooldownReason ||
+                    "An expected UI anchor selector timed out without an anti-bot challenge. Review the proposed selector patch or inspect fallback chains."}
+                </p>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => onNavigate("providers")}
+                className="inline-flex items-center gap-1.5 rounded-md border border-orange-500/40 bg-orange-500/15 px-3 py-1.5 text-xs font-semibold text-orange-100 hover:bg-orange-500/25 whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Wrench className="h-3.5 w-3.5" />
+                Inspect Selectors &amp; Health
+              </button>
+              <button
+                type="button"
+                onClick={() => onNavigate("evolution")}
+                className="inline-flex items-center gap-1.5 rounded-md bg-orange-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-orange-500 whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Sparkles className="h-3.5 w-3.5" />
+                Review Selector Patch
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* KPI Cards */}
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-5">
         <div className="rounded-lg border border-slate-800 bg-[#111827] p-4">
@@ -217,7 +267,9 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
             {overview.kpis.antiBotAlerts}
           </div>
           <div className="mt-2 text-xs text-slate-400">
-            {overview.kpis.antiBotAlerts > 0 ? "Auth freeze active" : "No blocks detected"}
+            {overview.kpis.antiBotAlerts > 0
+              ? `${domDriftProviders.length} DOM drift · ${challengedProviders.length} auth/challenge`
+              : "No blocks or drift detected"}
           </div>
         </div>
 

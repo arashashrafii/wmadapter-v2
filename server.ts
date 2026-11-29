@@ -42,7 +42,12 @@ import {
 import { sanitizeSelectorMap } from "./src/server/browser/selectorHealer";
 import { createAutoBrowserDriver, SimulatedBrowserDriver } from "./src/server/browserDriver";
 import { detectClientFromHeaders, ZAI_FREE_MODELS } from "./src/server/providersV2";
-import { ResilienceManager } from "./src/server/resilience";
+import {
+  BreakerOpenError,
+  ChallengeFrozenError,
+  DomDriftError,
+  ResilienceManager,
+} from "./src/server/resilience";
 import { ChallengeHoldExpiredError } from "./src/server/resilience/challengeLinks";
 import {
   DomDriftReportError,
@@ -729,22 +734,38 @@ app.post("/admin/providers/:id/action", async (req, res) => {
         resilience.freezeOnChallenge(wp.id, check.challengeType, check.detail);
       }
       store.appendLog(check.ok ? "info" : "antibot_challenge", wp.id, "doctor_check", check.detail);
+      const doctorChecks: Array<{ check: string; status: "pass" | "warn" | "fail"; detail: string }> = [
+        { check: "Browser Driver Mode", status: "pass", detail: check.driverMode },
+        {
+          check: "Proxy Route",
+          status: wp.id === "ai_studio_web" && !wp.proxy.enabled ? "warn" : "pass",
+          detail: wp.proxy.enabled ? wp.proxy.url : "Direct VPS egress",
+        },
+        {
+          check: "Session & Challenge Probe",
+          status: check.ok ? "pass" : "fail",
+          detail: check.detail,
+        },
+      ];
+      if (wp.id === "ai_studio_web") {
+        const pg = wp.playgroundConfig ?? createDefaultAiStudioPlaygroundConfig();
+        doctorChecks.push(
+          {
+            check: "Google Browser Hardening",
+            status: "pass",
+            detail: "Persistent profile + AutomationControlled disabled + IsolateOrigins",
+          },
+          {
+            check: "Playground Capabilities",
+            status: "pass",
+            detail: `Search=${pg.enableGoogleSearchGrounding ? "ON" : "OFF"} · URL=${pg.enableUrlContext ? "ON" : "OFF"} · Code=${pg.enableCodeExecution ? "ON" : "OFF"} · Thinking=${pg.thinkingLevel}`,
+          },
+        );
+      }
       return res.json({
         ok: check.ok,
         message: check.detail,
-        doctorChecks: [
-          { check: "Browser Driver Mode", status: "pass", detail: check.driverMode },
-          {
-            check: "Proxy Route",
-            status: "pass",
-            detail: wp.proxy.enabled ? wp.proxy.url : "Direct VPS egress",
-          },
-          {
-            check: "Session & Challenge Probe",
-            status: check.ok ? "pass" : "fail",
-            detail: check.detail,
-          },
-        ],
+        doctorChecks,
       });
     }
 
@@ -1705,6 +1726,7 @@ async function handleChatCompletion(req: Request, res: Response, payload: ChatRe
     }
 
     const hbMs = Math.max(1, store.get().settings.streamHeartbeatSeconds) * 1000;
+    const watchdogMs = Math.max(10, store.get().settings.streamWatchdogSeconds || 900) * 1000;
     const heartbeat = setInterval(() => {
       if (!res.writableEnded) {
         gatewayRouter.recordHeartbeat(job.jobId);
@@ -1717,10 +1739,18 @@ async function handleChatCompletion(req: Request, res: Response, payload: ChatRe
       }
     }, 10_000);
 
+    let watchdogTimer: NodeJS.Timeout | undefined;
+    const watchdogPromise = new Promise<never>((_resolve, reject) => {
+      watchdogTimer = setTimeout(() => {
+        reject(new Error(`Stream watchdog timeout exceeded (${Math.round(watchdogMs / 1000)}s)`));
+      }, watchdogMs);
+    });
+
     try {
-      const exec = await job.wait();
+      const exec = await Promise.race([job.wait(), watchdogPromise]);
       clearInterval(heartbeat);
       clearInterval(sseCommentKeepalive);
+      if (watchdogTimer) clearTimeout(watchdogTimer);
       const delta =
         exec.result.tool_calls && exec.result.tool_calls.length > 0
           ? { tool_calls: exec.result.tool_calls.map((call, index) => ({ index, ...call })) }
@@ -1742,6 +1772,7 @@ async function handleChatCompletion(req: Request, res: Response, payload: ChatRe
     } catch (err) {
       clearInterval(heartbeat);
       clearInterval(sseCommentKeepalive);
+      if (watchdogTimer) clearTimeout(watchdogTimer);
       res.write(
         sse(
           errorEnvelope(
@@ -1902,34 +1933,92 @@ async function handleImages(req: Request, res: Response) {
     qwenImageAspectForSize(normalizedSize);
   }
   const dist = gatewayRouter.loadDistributor.selectCandidatesForCategory("image_gen", "images");
-  const chosen = dist.candidates[0];
-  const targetProvider =
-    (chosen?.providerId as "deepseek_web" | "qwen_web" | "ai_studio_web" | undefined) ?? "qwen_web";
-  const targetModel = chosen?.modelId ?? model;
-  const wp = store.get().webProviders[targetProvider] ?? store.get().webProviders.qwen_web;
-  const started = Date.now();
-  const { buffer, mimeType } = await gatewayRouter.getBrowserDriver().generateImage(wp, prompt);
-  const latencyMs = Date.now() - started;
-  gatewayRouter.loadDistributor.recordModelExecution(
-    wp.id,
-    targetModel,
-    latencyMs,
-    true,
-    "images",
-    "image_gen",
-  );
-  store.appendLog(
-    "info",
-    wp.id,
-    "image_generated",
-    `Image generation [image_gen] -> ${wp.id}/${targetModel} (${latencyMs}ms)`,
-    { taskCategory: "image_gen", resolvedModel: targetModel },
-  );
-  res.json({
-    created: Math.floor(Date.now() / 1000),
-    model: targetModel,
-    data: [{ b64_json: buffer.toString("base64"), mime_type: mimeType }],
-  });
+  const candidates =
+    dist.candidates.length > 0
+      ? dist.candidates
+      : [{ providerId: "qwen_web", modelId: model }];
+
+  let lastErr: unknown = new HttpError(503, "No healthy image generation provider available");
+  for (const chosen of candidates) {
+    const targetProvider = chosen.providerId as WebProviderId;
+    if (!WEB_PROVIDER_IDS.includes(targetProvider)) continue;
+    const targetModel = chosen.modelId || model;
+    const wp = store.get().webProviders[targetProvider];
+    if (!wp) continue;
+    try {
+      gatewayRouter.resilience.canAttempt(wp.id, targetModel, true, wp.enabled);
+      const started = Date.now();
+      const { buffer, mimeType } = await gatewayRouter.resilience.enqueueWebTurn(
+        wp.id,
+        wp.antiBot,
+        async () => {
+          gatewayRouter.resilience.markHalfOpenProbeStart(wp.id);
+          try {
+            const generated = await gatewayRouter.getBrowserDriver().generateImage(wp, prompt);
+            const latency = Date.now() - started;
+            store.update((draft) => {
+              const target = draft.webProviders[wp.id];
+              if (target) {
+                target.requestsToday += 1;
+                target.avgLatencyMs = Math.round(target.avgLatencyMs * 0.8 + latency * 0.2);
+              }
+            });
+            gatewayRouter.resilience.recordSuccess(wp.id, wp.antiBot);
+            return generated;
+          } catch (err) {
+            const challengeType = (err as { challengeType?: string } | null)?.challengeType;
+            if (err instanceof DomDriftError) {
+              gatewayRouter.resilience.markDomDrift(wp.id, err.message);
+            } else if (
+              challengeType === "cloudflare" ||
+              challengeType === "captcha" ||
+              challengeType === "login_wall" ||
+              challengeType === "abuse_banner"
+            ) {
+              gatewayRouter.resilience.freezeOnChallenge(
+                wp.id,
+                challengeType,
+                err instanceof Error ? err.message : "Anti-bot challenge detected",
+              );
+            } else {
+              gatewayRouter.resilience.recordFailure(
+                wp.id,
+                err instanceof Error ? err.message : "Web provider image error",
+              );
+            }
+            throw err;
+          }
+        },
+      );
+      const latencyMs = Date.now() - started;
+      gatewayRouter.loadDistributor.recordModelExecution(
+        wp.id,
+        targetModel,
+        latencyMs,
+        true,
+        "images",
+        "image_gen",
+      );
+      store.appendLog(
+        "info",
+        wp.id,
+        "image_generated",
+        `Image generation [image_gen] -> ${wp.id}/${targetModel} (${latencyMs}ms)`,
+        { taskCategory: "image_gen", resolvedModel: targetModel },
+      );
+      res.json({
+        created: Math.floor(Date.now() / 1000),
+        model: targetModel,
+        data: [{ b64_json: buffer.toString("base64"), mime_type: mimeType }],
+      });
+      return;
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+
+  if (lastErr instanceof HttpError) throw lastErr;
+  throw new HttpError(503, lastErr instanceof Error ? lastErr.message : "Image generation unavailable");
 }
 
 app.post("/v1/images", handleImages);
@@ -2158,7 +2247,7 @@ async function startServer() {
     ) => Promise<{ createServer: (opts: Record<string, unknown>) => Promise<{ middlewares: express.RequestHandler }> }>;
     const viteMod = await dynamicImport("vite");
     const vite = await viteMod.createServer({
-      server: { middlewareMode: true, hmr: false },
+      server: { middlewareMode: true, hmr: false, allowedHosts: true },
       appType: "spa",
     });
     app.use(vite.middlewares);
@@ -2175,6 +2264,20 @@ async function startServer() {
   app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
     if (err instanceof HttpError) {
       sendHttpError(res, err);
+      return;
+    }
+    if (err instanceof ChallengeHoldExpiredError) {
+      res.status(err.httpStatus).json(
+        errorEnvelope(err.message, "server_error", "challenge_verification_timeout"),
+      );
+      return;
+    }
+    if (
+      err instanceof ChallengeFrozenError ||
+      err instanceof BreakerOpenError ||
+      err instanceof DomDriftError
+    ) {
+      res.status(503).json(errorEnvelope(err.message, "server_error", "provider_unavailable"));
       return;
     }
     if (err instanceof SyntaxError && "body" in err) {

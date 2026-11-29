@@ -597,6 +597,21 @@ export class SmartGatewayRouter {
       );
     }
 
+    if (params.simulateDomDrift || params.simulateChallenge) {
+      const allowedWeb = candidates.filter(
+        (c) => c.tosClass === "experimental/web" && (!combo || combo.allowExperimentalWeb),
+      );
+      if (allowedWeb.length === 0) {
+        throw new Error(
+          "Simulation requires at least one enabled browser-backed web provider. Select a web provider model or hybrid route (e.g. auto/smart, auto/research, or ai_studio_web).",
+        );
+      }
+      candidates = [
+        ...allowedWeb,
+        ...candidates.filter((c) => c.tosClass !== "experimental/web"),
+      ];
+    }
+
     const budgeted = applyClientContextBudget(params.chat.messages, params.client, this.store);
     const lastUser = [...budgeted.messages].reverse().find((m) => m.role === "user");
     const preview =

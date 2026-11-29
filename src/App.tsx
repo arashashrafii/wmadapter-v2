@@ -573,6 +573,7 @@ export const App: React.FC = () => {
               busyProviderId={busyProviderId}
               onProviderAction={handleProviderAction}
               onOpenRemoteAuth={(p) => setRemoteAuthProvider(p)}
+              onNavigate={setActiveTab}
               onRefresh={fetchAll}
               onNotify={notify}
             />
@@ -605,6 +606,7 @@ export const App: React.FC = () => {
               gatewayApiKey={gatewayApiKey}
               providers={providers}
               combos={combos}
+              onNavigate={setActiveTab}
               onStreamPlaygroundChat={handleStreamPlaygroundChat}
             />
           )}

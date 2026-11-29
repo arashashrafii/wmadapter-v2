@@ -599,6 +599,60 @@ export const EvolutionCenterPage: React.FC<EvolutionCenterPageProps> = ({
                         {p.unifiedDiff}
                       </pre>
                     </div>
+                  ) : p.tier === "selector_patch" ? (
+                    <div className="space-y-2">
+                      <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                        Selector Chain Diff (Old vs. Proposed)
+                      </div>
+                      <div className="space-y-2">
+                        {Array.from(
+                          new Set([...Object.keys(p.beforeState ?? {}), ...Object.keys(p.afterState ?? {})]),
+                        ).map((slot) => {
+                          const oldList = Array.isArray(p.beforeState?.[slot])
+                            ? (p.beforeState[slot] as string[])
+                            : [];
+                          const newList = Array.isArray(p.afterState?.[slot])
+                            ? (p.afterState[slot] as string[])
+                            : [];
+                          const changed = JSON.stringify(oldList) !== JSON.stringify(newList);
+                          return (
+                            <div
+                              key={slot}
+                              className={`rounded border p-2.5 space-y-1.5 ${
+                                changed
+                                  ? "border-orange-500/35 bg-[#0B101B]"
+                                  : "border-slate-800/80 bg-[#0B101B]/60 opacity-75"
+                              }`}
+                            >
+                              <div className="flex items-center justify-between font-mono text-[11px]">
+                                <span className="text-cyan-300 font-semibold">{slot}</span>
+                                <span className={changed ? "text-orange-300" : "text-slate-500"}>
+                                  {changed ? "MODIFIED" : "UNCHANGED"}
+                                </span>
+                              </div>
+                              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 font-mono text-[11px]">
+                                <div className="rounded border border-slate-800 bg-[#080B12] p-2">
+                                  <div className="text-[10px] uppercase text-slate-500 mb-1">Old Chain</div>
+                                  {oldList.map((s, idx) => (
+                                    <div key={idx} className="text-rose-300/90 break-all">
+                                      - {s}
+                                    </div>
+                                  ))}
+                                </div>
+                                <div className="rounded border border-slate-800 bg-[#080B12] p-2">
+                                  <div className="text-[10px] uppercase text-slate-500 mb-1">New Chain</div>
+                                  {newList.map((s, idx) => (
+                                    <div key={idx} className="text-emerald-300 break-all">
+                                      + {s}
+                                    </div>
+                                  ))}
+                                </div>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
                   ) : (
                     <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                       <div className="rounded border border-slate-800 bg-[#0B101B] p-3">
@@ -631,7 +685,12 @@ export const EvolutionCenterPage: React.FC<EvolutionCenterPageProps> = ({
                             key={v.slot}
                             className="flex items-center justify-between gap-2 rounded border border-slate-800 bg-[#0B101B] px-3 py-1.5 font-mono text-[11px]"
                           >
-                            <span className="truncate text-slate-200">
+                            <span className="flex items-center gap-1.5 truncate text-slate-200">
+                              {v.passed ? (
+                                <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
+                              ) : (
+                                <XCircle className="h-3.5 w-3.5 text-rose-400 shrink-0" />
+                              )}
                               <span className="text-cyan-300">{v.slot}</span>: {v.selector}
                             </span>
                             <span
@@ -679,6 +738,22 @@ export const EvolutionCenterPage: React.FC<EvolutionCenterPageProps> = ({
                         )}
                       </div>
                     )}
+
+                    {p.status === "applied" && (() => {
+                      const matchedSnap = snapshots.find((s) => s.proposalId === p.id);
+                      if (!matchedSnap) return null;
+                      return (
+                        <button
+                          type="button"
+                          disabled={busySnapshotId === matchedSnap.id}
+                          onClick={() => void handleRollback(matchedSnap.id)}
+                          className="inline-flex items-center gap-1.5 rounded border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-xs font-medium text-amber-200 hover:bg-amber-500/20 disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
+                        >
+                          <RotateCcw className="h-3.5 w-3.5" />
+                          {busySnapshotId === matchedSnap.id ? "Rolling back..." : "1-Click Rollback"}
+                        </button>
+                      );
+                    })()}
                   </div>
                 </div>
               );

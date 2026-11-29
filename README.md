@@ -1,327 +1,240 @@
-# Web Model Adapter
+# WMAdapter v2
 
-Web Model Adapter is a local OpenAI-compatible gateway for browser-backed AI
-providers. It exposes authenticated DeepSeek Web and Qwen Web sessions to
-OpenClaw, OpenCode, and other compatible clients. It does not use provider API
-keys or the paid DeepSeek API.
+**An OpenAI-compatible AI Gateway & Web Control Plane unifying official free-tier API pools and resilient Playwright browser sessions.**
 
-## Quick start
+[![TypeScript](https://img.shields.io/badge/TypeScript-5.x-3178C6?logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
+[![Node.js](https://img.shields.io/badge/Node.js-20%2B-339933?logo=nodedotjs&logoColor=white)](https://nodejs.org/)
+[![React](https://img.shields.io/badge/React-Control%20Plane-61DAFB?logo=react&logoColor=black)](https://react.dev/)
+[![Playwright](https://img.shields.io/badge/Playwright-1.52-2EAD33?logo=playwright&logoColor=white)](https://playwright.dev/)
+[![Docker](https://img.shields.io/badge/Docker-Compose%20Ready-2496ED?logo=docker&logoColor=white)](docker-compose.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](#license)
+
+---
+
+## Table of Contents
+
+- [What is WMAdapter v2?](#what-is-wmadapter-v2)
+- [Key Features](#key-features)
+- [Architecture](#architecture)
+- [Quick Start](#quick-start)
+- [Supported Endpoints & Clients](#supported-endpoints--clients)
+- [Simulation Mode vs. Real Playwright Mode](#simulation-mode-vs-real-playwright-mode)
+- [Documentation](#documentation)
+- [Security & Terms of Service Notice](#security--terms-of-service-notice)
+- [Screenshots](#screenshots)
+- [Contributing](#contributing)
+
+---
+
+## What is WMAdapter v2?
+
+Free-tier developer APIs (Google AI Studio, Z.ai, NVIDIA NIM, Groq, OpenRouter) give generous quotas with strict RPM/RPD limits, while browser-only AI playgrounds (DeepSeek Web, Qwen Web, Z.ai Web, Google AI Studio Playground) offer powerful capabilities without standard OpenAI endpoints.
+
+**WMAdapter v2** bridges both worlds behind a single, self-hosted **OpenAI-compatible gateway (`/v1/*`)** and a **100% browser-driven Control Plane UI** on port `3000`. Coding agents such as **OpenCode**, **OpenClaw**, **dsh**, **Hermes**, **Pi**, and **OMP** connect once using standard OpenAI base URLs and Bearer keys, while WMAdapter handles task classification, API key rotation, fallback routing, anti-bot resilience, remote Captcha resolution, and DOM self-healing automatically.
+
+---
+
+## Key Features
+
+- **100% Web UI Control Plane & First-Run Onboarding Wizard**
+  Configure your Admin password, Gateway Bearer key (`wm_live_...`), API pools, browser logins, routing policies, and backups directly in the React Control Plane — **zero manual YAML editing** required. All secrets are encrypted at rest with **AES-256-GCM** in `data/store.json`.
+- **Multi-Provider Pool (`tos: safe` + `tos: experimental/web`)**
+  - **Official & OpenAI-Compatible APIs (`tos: safe`):**
+    - **Google Gemini Free API Pool (`gemini_api`):** `gemini-4-hydrogen`, `gemini-3.8-flash`, `gemini-3.6-flash`, `gemini-3.5-flash-lite` with multi-key RPM/RPD rotation.
+    - **Z.ai Official Free API Pool (`z_ai_api`):** `glm-4.7-flash`, `glm-4.5-flash`, `glm-4.6v-flash`.
+    - **Custom OpenAI-Compatible APIs:** 1-click UI presets for **NVIDIA NIM**, **Groq**, and **OpenRouter**, plus any custom OpenAI endpoint with live `/models` discovery.
+  - **Browser-Backed Providers (`tos: experimental/web`):**
+    - **DeepSeek Web (`deepseek_web`):** `deepseek-chat`, `deepseek-reasoner`.
+    - **Qwen Web (`qwen_web`):** `qwen-chat`, `qwen3.7-plus`, `qwen3.8-max`, `qwen3.8-omni-flash`, and `qwen-image-3.0` (`/v1/images/generations`).
+    - **Z.ai Web (`z_ai_web`):** `glm-5.3`, `glm-5.3-flash`, `glm-5.2`.
+    - **Google AI Studio Web (`ai_studio_web`):** `gemini-4-hydrogen-web`, `gemini-3.8-pro-web`, `gemini-3.8-flash-web`, `gemini-4-pro-preview-web` with Playground controls (**Search Grounding**, **URL Context**, **Code Execution**, **Thinking Level** `low`/`medium`/`high`).
+- **Zero-Latency Task Classifier & Smart Category Load Distributor**
+  Routes `auto/smart` requests in **< 1 ms** (zero LLM calls) into `coding`, `reasoning`, `research`, `fast`, `vision`, or `image_gen` buckets governed by `sticky-spillover`, `least-loaded`, `round-robin`, or `api-first-then-web` policies — plus explicit combos like `auto/coding-free` and `coding/safe-api`.
+- **3-Layer Resilience & Humanized Web Queues**
+  Per-provider circuit breakers (`CLOSED` -> `OPEN` -> `HALF_OPEN`), exponential `429` cooldowns + per-model lockouts, consecutive turn-streak caps, serialized concurrency=1 humanized turn jitter, and an instant **Emergency Pause All Web Providers** switch.
+- **Human-in-the-Loop Challenge Link Pause & Auto-Resume**
+  When a browser session hits a Captcha, Cloudflare Turnstile, or login wall mid-stream, WMAdapter freezes that provider's queue, emits a signed one-time **`/challenge/:token`** URL into the open SSE stream, keeps the HTTP connection alive with keepalive heartbeats, and auto-resumes the exact request once you solve the challenge in the remote WebSocket viewport.
+- **Self-Healing DOM Selector Engine (`DOM_DRIFT` + Network Stream Tap)**
+  Captures upstream SSE/JSON responses directly via `attachResponseInterceptor` before DOM fallback, distinguishes upstream UI updates (`DOM_DRIFT`) from Captchas/429s, inspects a `< 4 KB` sanitized interactive DOM snapshot using an official API model (e.g., `gemini-4-hydrogen`), and verifies `count === 1`, `visible`, and `enabled` before patching.
+- **Goal-Driven Evolution Center with Mandatory Approval & 1-Click Rollback**
+  Computes a weighted **Gateway Fitness Score** across Anti-Bot Safety, Tool-Call Accuracy, Latency, and ToS Compliance, generates Tier-1 config/prompt/selector proposals (plus strictly read-only Tier-2 `code_patch` unified diffs), and creates automatic pre-apply snapshots with **1-click Rollback**.
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+  Clients["Coding Clients & SDKs\n(OpenCode · OpenClaw · dsh · Hermes · Pi · OMP)"] -->|"/v1/chat/completions · /v1/responses · /v1/images"| Gateway
+
+  subgraph Gateway["WMAdapter v2 Server (Express + WS :3000)"]
+    Classifier["Task Classifier (<1ms)\n& Context Budget Trimmer"]
+    Distributor["Category Load Distributor\n& Routing Combos"]
+    Resilience["3-Layer Resilience\n(Breaker · Cooldown · Challenge Freeze)"]
+    Challenge["Challenge Link Manager\n(/challenge/:token + SSE Stream-Hold)"]
+    Healer["Selector Healer + Network Tap\n(DOM_DRIFT Recovery)"]
+  end
+
+  Classifier --> Distributor --> Resilience
+  Resilience -->|"fetch() · tos: safe"| APIPools["Official & Custom API Pools\nGemini Free · Z.ai Free · NIM · Groq · OpenRouter"]
+  Resilience -->|"Concurrency=1 + Jitter · tos: experimental/web"| Driver["PlaywrightDriver / SimulatedBrowserDriver\nDeepSeek · Qwen · Z.ai · AI Studio Web"]
+  Driver <--> Healer
+  Driver -->|"Captcha / Login Wall"| Challenge
+```
+
+Deep dive: [docs/architecture.md](docs/architecture.md)
+
+---
+
+## Quick Start
+
+### Option A: Local Development
+
+Requirements: **Node.js 20+** and `npm`.
 
 ```bash
 git clone https://github.com/arashashrafii/wmadapter.git
 cd wmadapter
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -e .
+npm install
+cp .env.example .env
+npm run dev
 ```
 
-On first run, WM Adapter creates `config.yaml` with default settings and
-owner-only permissions. The installer creates it during installation and
-preserves it on reinstall; you do not need to copy or edit a config file for
-the default setup.
-
-Install Google Chrome and Xvfb on Linux if needed. WMAdapter uses the system
-Chrome binary and isolated persistent browser profiles.
-
-Start the product server:
+For a compiled production build locally:
 
 ```bash
-wmadapter --config config.yaml
+npm run build
+npm start
 ```
 
-The product API is `http://127.0.0.1:11555/v1`.
+Open **`http://localhost:3000`** in your browser.
 
-## Provider authentication and discovery
+---
 
-Provider availability is determined by the live browser session. You do not
-need to enable a provider, add it to an allowlist, or select a default provider
-before using it:
+### Option B: Production VPS Deployment (Docker Compose)
+
+The included `Dockerfile` packages `mcr.microsoft.com/playwright:v1.52.0-noble` with Chromium, `xvfb-run`, `shm_size: "1gb"`, and persistent volumes (`./data`, `./profiles`).
 
 ```bash
-wmadapter --config config.yaml token qwen --key qwen_access_token_state
-wmadapter --config config.yaml token deepseek
-wmadapter --config config.yaml doctor
+git clone https://github.com/arashashrafii/wmadapter.git
+cd wmadapter
+cp .env.example .env
+# Optional: set WMADAPTER_PUBLIC_BASE_URL=https://ai.yourdomain.com in .env
+docker compose up -d --build
 ```
 
-Restart the matching server after setting a token. Saving credentials does not
-prove authentication; token-only restoration remains pending live verification.
-
-`/ready` reports each provider independently. `/v1/models` advertises only
-models belonging to providers whose browser session is currently ready. The
-configured model catalog is a declaration of known IDs, not proof of login.
-
-See [Provider discovery and readiness](docs/PROVIDER_DISCOVERY.md).
-
-## Client endpoints
-
-Every supported agent receives its OpenAI-compatible endpoint from the same
-config that runs the server. Pass a provider to configure only that provider's
-models, or omit it to write **every** provider and model in one step:
+Verify the running gateway:
 
 ```bash
-wmadapter --config config.yaml run openclaw qwen   # only the qwen models
-wmadapter --config config.yaml run openclaw        # every provider and model
+curl http://127.0.0.1:3000/health
+curl http://127.0.0.1:3000/ready
 ```
 
-Supported agents: `opencode`, `openclaw`, `dsh` (DeepSeek Harness), `pi`,
-`omp`, and `hermes`. Every command preserves existing client settings and
-accepts `--config` for an alternate destination. The endpoint is derived from
-`server.host` and `server.port`, so the test config consistently yields
-`http://127.0.0.1:11556/v1`.
+Full reverse proxy (Tailscale Serve / Caddy / Nginx SSE & WebSocket) and proxy setup: [docs/vps-deployment.md](docs/vps-deployment.md)
 
-## OpenClaw
+---
 
-Generate OpenClaw configuration from the same config used to run the server:
+### First-Run Onboarding Walkthrough
 
-```bash
-wmadapter --config config.yaml run openclaw qwen
-openclaw gateway restart
-```
+1. Navigate to **`http://localhost:3000`** (or your HTTPS domain).
+2. **Set Admin Password:** Create an administrator password (at least 8 characters) to lock the Control Plane.
+3. **Copy or Customize Gateway API Key:** Save your `wm_live_...` Bearer key (used by OpenCode, OpenClaw, and OpenAI SDKs).
+4. **Add Free API Keys (Recommended `tos: safe`):** Paste one or more Google Gemini Free API keys and/or Z.ai Free API keys (or add NVIDIA NIM / Groq / OpenRouter later in **Providers & Auth**).
+5. **Enable Web Providers (Optional `tos: experimental/web`):** Toggle DeepSeek Web, Qwen Web, Z.ai Web, or Google AI Studio Web and authenticate anytime via **Remote Browser Login** directly inside the Control Plane modal.
 
-The endpoint is derived from `server.host` and `server.port`. For the isolated
-test environment:
+---
 
-```bash
-wmadapter --config config.test.yaml run openclaw qwen
-```
+## Supported Endpoints & Clients
 
-The test endpoint is `http://127.0.0.1:11556/v1`. Do not mix product and test
-endpoints or browser profiles.
+### Gateway Endpoints
 
-Common Qwen model IDs are:
+| Endpoint | Auth | Purpose |
+| --- | --- | --- |
+| `GET /health` | Public | Liveness probe returning `status`, `version`, and active `driverMode` (`playwright` or `simulated`) |
+| `GET /ready` | Public | Per-provider readiness state (`HEALTHY`, `NEEDS_AUTH`, `CHALLENGE_PAUSED`, `DOM_DRIFT`, `CIRCUIT_OPEN`, `COOLDOWN`) |
+| `GET /v1/models` | Bearer | Lists active virtual auto aliases (`auto/smart`, `auto/*`), enabled combos, and discovered models |
+| `POST /v1/chat/completions` | Bearer | OpenAI Chat Completions with SSE streaming, tool-call bridging, keepalives, and Stream-Hold |
+| `POST /v1/opencode/chat/completions` | Bearer | OpenCode-compatible chat completion alias |
+| `POST /v1/completions` | Bearer | Legacy prompt completions endpoint |
+| `POST /v1/responses` | Bearer | Stateful Responses API (`conversation_id` / `previous_response_id`) |
+| `POST /v1/images`, `POST /v1/images/generations` | Bearer | Image generation (e.g., `qwen-image-3.0`) returning base64 PNG payloads |
+| `GET /v1/jobs/:request_id`, `GET /v1/chat/completions/:request_id` | Bearer | Poll asynchronous inference jobs |
+| `GET /challenge/:token` | Signed 1-time link | Remote browser modal for human Captcha/login verification with optional PIN |
 
-```text
-wmadapter/qwen-chat
-wmadapter/qwen3.7-plus
-wmadapter/qwen3.8-max
-wmadapter/qwen3.8-omni-flash
-wmadapter/qwen-image-3.0
-```
+### Useful Request Headers
 
-`qwen-image-3.0` is the Qwen Image 3 generation model. It uses the same
-`POST /v1/images` endpoint as `qwen-chat` and additionally accepts a normalized
-`size`/`aspect_ratio` parameter. It stays unadvertised as image-capable until
-it is listed in `qwen.image_generation_verified_models`. See
-[Qwen Image 3 contract](docs/QWEN_IMAGE_CONTRACT.md).
+- **`X-WMAdapter-Async: true`** — Returns `202 Accepted` immediately with `poll_url` (`/v1/jobs/:request_id`).
+- **`Idempotency-Key` / `X-WMAdapter-Request-Key`** — Safe retry deduplication across unstable networks.
+- **`X-WMAdapter-Task`** — Explicit category override (`coding`, `reasoning`, `research`, `fast`, `vision`, `image_gen`).
+- **`X-WMAdapter-Client`** — Client identifier override (`opencode`, `openclaw`, `dsh`, `hermes`, `pi`, `omp`) for context budget compaction.
+- **`X-WMAdapter-Simulate-Challenge: true`** — Triggers a simulated Captcha hold to test `/challenge/:token` auto-resume.
 
-Verify the model is live before testing OpenClaw:
+### Supported Coding Clients
 
-```bash
-curl http://127.0.0.1:11555/health
-curl http://127.0.0.1:11555/ready
-curl http://127.0.0.1:11555/v1/models
-```
+Pre-populated snippets with your live Gateway API key are generated automatically inside the **Clients & Snippets** tab. See **[docs/clients.md](docs/clients.md)** for full configs and SDK examples for:
 
-The requested model must appear in `/v1/models`; a model listed only in
-`openclaw.json` is not enough.
+- **OpenCode** (`~/.config/opencode/opencode.json`)
+- **OpenClaw** (`~/.openclaw/openclaw.json`)
+- **DeepSeek Harness (`dsh`)** (`~/.config/dsh/config.yaml`)
+- **Hermes** (`~/.hermes/providers.yaml`)
+- **Pi** (`~/.pi/agent/models.json`)
+- **OMP** (`~/.omp/config.toml`)
+- Standard **Python** & **Node.js/TypeScript** OpenAI SDKs
 
-If OpenClaw reports a provider error, inspect `/ready` for the requested
-provider's `ready`, `state`, and `watcher_running` fields. `/health` only
-confirms that the HTTP server is running. DeepSeek startup verification keeps
-the same authentication probe across consecutive observations and allows a
-short warm-up after browser handoff; the first observation alone is pending.
+---
 
-`openclaw resume --handoff ...` requires an interactive terminal. A successful
-resume restores session history; errors displayed from that history are not
-evidence of a new failed run. For desktop browser workflows, run long-lived
-Chrome processes through the desktop service manager rather than backgrounding
-them inside an agent shell command, whose process cleanup may terminate them.
+## Simulation Mode vs. Real Playwright Mode
 
-## DeepSeek Harness, Pi, OMP, and Hermes
+On startup, `createAutoBrowserDriver()` checks if `playwright` and Chromium binaries are installed in the runtime environment:
 
-The same provider/model catalog can be added to DeepSeek Harness (`dsh`), Pi,
-OMP, or Hermes Agent. All commands preserve existing client settings and accept
-`--config` for an alternate destination:
+- **`PlaywrightDriver` (`driverMode: "playwright"`):** Used in Docker Compose and servers with Chromium installed (`npx playwright install chromium`). Launches real isolated persistent Chromium contexts (`profiles/<providerId>`), streams live JPEG CDP frames over WebSocket for login/Captcha solving, attaches the Network Stream Tap, and runs real DOM fallback chains.
+- **`SimulatedBrowserDriver` (`driverMode: "simulated"`):** Automatically selected when Chromium is absent (such as local UI development or cloud preview sandboxes). Provides interactive SVG WebSocket frames, simulated `storageState` capture, simulated Captcha Stream-Hold (`/challenge/:token`), and simulated `DOM_DRIFT` snapshots & selector verification so every Control Plane workflow can be tested end-to-end without Chromium.
 
-```bash
-wmadapter --config config.yaml run dsh qwen
-wmadapter --config config.yaml run pi qwen
-wmadapter --config config.yaml run omp qwen
-wmadapter --config config.yaml run hermes qwen
-```
+> Official `tos: safe` API pools (`gemini_api`, `z_ai_api`, NIM, Groq, OpenRouter) always execute real HTTP `fetch()` calls in **both** modes whenever valid API keys are configured.
 
-Omit the provider to write every provider's models instead, which is the
-recommended one-shot setup:
+---
 
-```bash
-wmadapter --config config.yaml run pi
-wmadapter --config config.yaml run omp
-wmadapter --config config.yaml run hermes
-```
+## Documentation
 
-By default, DSH writes `$DSH_HOME/profiles/web/cordis.patch.yml` (or
-`~/.dsh/profiles/web/cordis.patch.yml`), Pi writes `~/.pi/agent/models.json`,
-and OMP writes `~/.omp/agent/models.json`. Pi and OMP share the same
-`openai-completions` provider schema, so OMP additionally records default model
-roles in `~/.omp/agent/config.yml` (next to `models.json`); that file is only
-written where a model role is still unset, so an existing choice is preserved.
+| Guide | Topics Covered |
+| --- | --- |
+| [docs/architecture.md](docs/architecture.md) | Request lifecycle, Task Classifier rules, Load Distributor, Resilience, Stream-Hold, Atomic Store |
+| [docs/vps-deployment.md](docs/vps-deployment.md) | VPS sizing (2–4 GB RAM), Docker Compose, Tailscale Serve, Caddy & Nginx SSE/WS configs, Proxies |
+| [docs/providers.md](docs/providers.md) | `tos: safe` API pools, Custom OpenAI presets, DeepSeek/Qwen/Z.ai/AI Studio Web, Remote Login, Combos |
+| [docs/clients.md](docs/clients.md) | Client snippets (OpenCode, OpenClaw, dsh, Hermes, Pi, OMP), SDKs, Async jobs, Timeout settings |
+| [docs/evolution-and-self-healing.md](docs/evolution-and-self-healing.md) | Fitness Constitution, Tier 1 vs Tier 2 proposals, Rollback snapshots, `DOM_DRIFT` & Selector Healer |
+| [docs/security-and-tos.md](docs/security-and-tos.md) | AES-256-GCM encryption, `scrypt` & Cookie auth, SSRF guardrails, ToS isolation policies |
 
-Hermes reads `$HERMES_HOME/config.yaml` (or `~/.hermes/config.yaml`). It merges
-two changes: one named custom endpoint per provider under a top-level
-`providers:` mapping, and an active `model:` block with `provider: custom`,
-`base_url`, and a default model drawn from the first selected provider. Because
-Hermes probes `{base_url}/models`, it also discovers the live catalog on its own.
-Switch models in a session with `/model custom:<name>:<model>`, for example
-`/model custom:wmadapter-qwen:qwen-chat`.
+---
 
-All four clients point at WM Adapter's OpenAI-compatible `/v1` endpoint and
-receive the configured model IDs of every selected provider.
+## Security & Terms of Service Notice
 
-## Test environment
+- **Protect Public Deployments:** Never expose plain HTTP on a public VPS. Always terminate TLS via Tailscale Serve, Caddy, or Nginx, keep `X-Forwarded-For` enabled so reverse-proxied traffic never triggers `allowLocalhostBypass`, and enable a Challenge Verification PIN in **Logs & Settings** before sharing `/challenge/:token` links remotely. Review [SECURITY.md](SECURITY.md) before going live.
+- **Respect Upstream Terms of Service:** WMAdapter explicitly tags every provider as either **`tos: safe`** (official/OpenAI developer APIs) or **`tos: experimental/web`** (automated browser sessions). Use `coding/safe-api`, disable `allowExperimentalWeb` on sensitive routes, and **never** automate primary personal accounts — especially for `ai_studio_web`, which is disabled by default and should only be used with a dedicated secondary account and clean HTTP/SOCKS5 proxy.
 
-```bash
-npm run start:test
-wmadapter --config config.test.yaml token qwen --key qwen_access_token_state
-wmadapter --config config.test.yaml doctor
-curl http://127.0.0.1:11556/v1/models
-```
+---
 
-The test environment uses port `11556`, separate profiles, and separate logs.
-Never use the product configuration or profile for automated tests.
+## Screenshots
 
-## API surface
+<!-- Screenshots: Replace paths below with captured PNGs from your deployment (e.g. docs/assets/...) -->
+<!--
+| Overview & Provider Health | Routing & Category Policies |
+| :---: | :---: |
+| ![Overview](docs/assets/overview.png) | ![Routing & Combos](docs/assets/routing.png) |
 
-- `GET /health`
-- `GET /ready`
-- `GET /v1/models`
-- `POST /v1/chat/completions`
-- `POST /v1/completions` (supported legacy subset)
-- `POST /v1/responses` (non-streaming text subset)
-- `POST /v1/images` for verified Qwen image generation. `qwen-chat` uses the
-  original Create Image flow; `qwen-image-3.0` additionally accepts a
-  normalized `size` or `aspect_ratio` and returns one validated base64 artifact.
-- `POST /v1/images/generations` serves the same handler at the canonical OpenAI
-  Images path, so OpenAI-SDK clients (OpenClaw's `image_generate` tool, Pi,
-  compatible agents) use the gateway with no client-side plugin.
+| Remote Browser & Challenge Modal | Evolution Center & Self-Healing |
+| :---: | :---: |
+| ![Remote Challenge Modal](docs/assets/remote-challenge.png) | ![Evolution Center](docs/assets/evolution-center.png) |
+-->
 
-Unsupported capabilities return explicit errors. Streaming is buffered because
-the upstream web providers do not expose native token streaming.
+*Control Plane views across the 7 workspace tabs: **Overview**, **Providers & Auth**, **Routing & Combos**, **Live Queue & Jobs**, **Clients & Snippets**, **Evolution Center**, and **Logs & Settings**.*
 
-### Long-running requests
+---
 
-Browser-backed providers can take several minutes while rendering a large
-answer or building files. Streaming chat requests stay alive with heartbeat
-chunks and do not use a shorter gateway timeout than the provider adapter. If
-a client has its own shorter HTTP timeout, send `X-WMAdapter-Async: true` and
-an `Idempotency-Key`:
+## Contributing
 
-```http
-POST /v1/chat/completions
-X-WMAdapter-Async: true
-Idempotency-Key: website-build-42
-```
+Contributions are welcome! See [CONTRIBUTING.md](CONTRIBUTING.md) for instructions on running `npm run lint`, `npm run build`, `npm test`, and adding new API adapters, Web Provider selector profiles, or Task Classifier rules.
 
-The gateway returns `202` with a request ID and `poll_url` while the provider
-continues in the background. Poll that URL, or repeat the same request with
-the same idempotency key, to observe the existing work without submitting the
-browser action twice. Completed jobs are retained for the configured
-`server.async_job_retention_ms` period.
+## License
 
-`limits.context_budget_chars` defaults to `null`: the gateway does not impose
-an unverified character limit or compact agent history by default. Existing
-configurations with `24000` retain that limit; set it to `null` to disable it.
-The upstream web provider still enforces its own limits.
-
-Provider requests use one bounded in-memory FIFO queue per provider. The
-default `providers.queue_capacity: 32` limits pending work and
-`providers.queue_wait_timeout_ms: 30000` limits time waiting for the provider
-slot. A full queue returns HTTP 429 with `Retry-After`; a queue wait timeout
-returns HTTP 504. DeepSeek and Qwen have independent queues. A tool-call
-response releases the slot before the client runs the tool, so the next
-tool-result request is a new queued inference. Queued work and completed-job
-retention do not survive a process restart; run one gateway process per shared
-browser profile because the scheduler does not coordinate multiple workers.
-
-## CLI reference
-
-```bash
-wmadapter --config config.yaml check ready
-wmadapter --config config.yaml check ready qwen
-wmadapter test deepseek              # prompt for a message
-wmadapter test qwen "Say hello"      # send a message directly
-wmadapter --config config.yaml doctor
-wmadapter --config config.yaml service restart
-wmadapter --config config.yaml run opencode qwen
-wmadapter --config config.yaml run openclaw qwen
-wmadapter --config config.yaml run dsh qwen
-wmadapter --config config.yaml run pi qwen
-wmadapter --config config.yaml run omp qwen
-wmadapter --config config.yaml run hermes qwen
-wmadapter --config config.yaml run opencode          # every provider and model
-wmadapter --config config.yaml run omp               # every provider and model
-wmadapter --config config.yaml run hermes            # every provider and model
-```
-
-Use `token <provider>` to save session credentials, `provider list` to see
-configured profiles, and `provider default <provider>` for requests that omit
-a model. Discovery follows live readiness. The ineffective `provider enable`
-and `provider disable` commands have been removed.
-
-`doctor` provides detailed diagnostics; `check ready [provider]` is a terse
-readiness check with an exit status. Restart the installed system service with
-`service restart`. The duplicate `doctor --fix` and bare `check` forms have
-been removed, as has the interactive browser `login` command and its flags.
-For a manually launched test server, stop and restart that test process instead
-of using the system service restart command.
-
-Set a proxy when required:
-
-```bash
-wmadapter proxy add qwen http://localhost:8080
-wmadapter proxy list
-wmadapter proxy remove qwen
-```
-
-## Security and limitations
-
-Chat transport uses the isolated browser profile. Token setup temporarily
-stores a pending credential file with owner-only permissions until the browser
-applies it to persistent local storage. Do not commit
-`config.yaml`, profiles, logs, or credentials.
-
-The adapters depend on live provider websites, DOM structure, account access,
-CAPTCHA state, quotas, and regional availability. CAPTCHA and interactive
-authentication remain user-driven.
-
-More detail: [Architecture](docs/ARCHITECTURE.md), [Security](docs/SECURITY.md),
-[Maintenance](docs/MAINTENANCE.md), and [Provider discovery](docs/PROVIDER_DISCOVERY.md).
-
-## Development
-
-```bash
-.venv/bin/pytest -q
-```
-
-Use `config.test.yaml` for manual service checks. Do not run the product server
-as part of automated tests.
-
-### Set a token from your browser
-
-Use `wmadapter token qwen` or `wmadapter token deepseek`. Each command prints a numbered guide for its own website (DevTools, origin,
-key and complete value). `wmadapter token --help` shows both guides. The command explains
-where to copy the value and reads it at an interactive terminal, displaying
-stars. No token argument is accepted. Modern Qwen storage is the default: use
-`wmadapter token qwen` (or explicitly `--key qwen_access_token_state`) and paste the complete
-JSON value from that local-storage entry. For DeepSeek paste the complete
-`userToken` local-storage value. A cookie value is not interchangeable with
-these local-storage values.
-
-For isolated testing:
-
-```bash
-.venv/bin/wmadapter --config config.test.yaml token qwen --key qwen_access_token_state
-.venv/bin/wmadapter --config config.test.yaml token deepseek
-```
-
-Token setup automatically restarts the installed product service when using its
-`config.yaml`. For a manually launched test gateway, restart only the test
-server (`npm run start:test`) after entering tokens.
-The pending token is stored with owner-only permissions, applied once to the
-managed persistent browser profile at its next launch, then the pending file
-is deleted. Later navigations retain provider-refreshed storage. Setting a
-token does not prove authentication; check readiness and make a test request.
-Neither provider's token-only restoration is live-verified. Some sessions may
-also require companion storage or HttpOnly cookies; this command imports only
-the selected local-storage value. Browser chat transport remains in use.
-
-For the legacy Qwen `token` entry use `wmadapter token qwen --key token`.
+MIT

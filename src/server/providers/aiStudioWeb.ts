@@ -121,6 +121,33 @@ export class AiStudioWebAdapter {
     await toggleSwitch("grounding with google search", playgroundConfig.enableGoogleSearchGrounding);
     await toggleSwitch("url context", playgroundConfig.enableUrlContext);
     await toggleSwitch("code execution", playgroundConfig.enableCodeExecution);
+
+    // Apply thinkingLevel (low | medium | high) when a thinking control is exposed in AI Studio
+    try {
+      const level = playgroundConfig.thinkingLevel;
+      await page.evaluate(
+        ({ targetLevel }) => {
+          const controls = Array.from(
+            document.querySelectorAll(
+              'button[aria-label*="thinking" i], [role="combobox"][aria-label*="thinking" i], mat-select[aria-label*="thinking" i], [data-testid*="thinking"]',
+            ),
+          );
+          if (controls.length === 0) return;
+          const levelBtn = Array.from(document.querySelectorAll('[role="option"], [role="radio"], button')).find(
+            (el) => {
+              const txt = (el.getAttribute("aria-label") || el.textContent || "").trim().toLowerCase();
+              return txt === targetLevel || txt.includes(`thinking ${targetLevel}`);
+            },
+          );
+          if (levelBtn) {
+            (levelBtn as HTMLElement).click();
+          }
+        },
+        { targetLevel: level },
+      );
+    } catch {
+      // Non-fatal: thinking control may be nested or model-specific
+    }
   }
 
   async inferOnPlaywrightPage(
@@ -148,6 +175,41 @@ export class AiStudioWebAdapter {
       selectors.challengeIndicator,
       3000,
     );
+
+    // Attempt to select requested model via modelPickerTrigger & modelOptionList
+    try {
+      const picker = await resolveFallbackChain(
+        page,
+        "ai_studio_web",
+        "modelPickerTrigger",
+        selectors.modelPickerTrigger,
+        selectors.challengeIndicator,
+        1500,
+      );
+      const currentLabel = (await page.locator(picker.selector).first().innerText().catch(() => "")).toLowerCase();
+      const targetNeedle = model.replace(/-web$/i, "").toLowerCase();
+      if (targetNeedle && !currentLabel.includes(targetNeedle)) {
+        await page.locator(picker.selector).first().click();
+        for (const optSel of selectors.modelOptionList) {
+          const optLoc = page.locator(optSel);
+          if ((await optLoc.count().catch(() => 0)) > 0) {
+            await page.evaluate(
+              ({ sel, needle }) => {
+                const items = Array.from(document.querySelectorAll(sel));
+                const hit = items.find((el) =>
+                  (el.textContent || el.getAttribute("data-model-id") || "").toLowerCase().includes(needle),
+                );
+                if (hit) (hit as HTMLElement).click();
+              },
+              { sel: optSel, needle: targetNeedle },
+            );
+            break;
+          }
+        }
+      }
+    } catch {
+      // Non-fatal: continue with currently active AI Studio model if picker is unavailable
+    }
 
     await this.applyPlaygroundTogglesOnPage(page, playground);
 

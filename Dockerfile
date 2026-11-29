@@ -14,7 +14,7 @@ COPY package.json ./
 RUN npm install --no-audit --no-fund && \
     npm install --no-save --no-audit --no-fund playwright@1.52.0
 
-COPY tsconfig.json tsconfig.client.json index.html vite.config.ts server.ts ./
+COPY tsconfig.json tsconfig.client.json index.html vite.config.mts server.ts ./
 COPY src ./src
 
 # Build Vite React Control Plane + Node.js Express Gateway Engine

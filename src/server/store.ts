@@ -254,6 +254,7 @@ export interface EvolutionConstitution {
     maxChallengeRatePct: number;
     minToolSuccessPct: number;
     targetMedianLatencyMs: number;
+    minSafeApiSharePct: number;
   };
 }
 
@@ -491,6 +492,7 @@ export function createDefaultDiscoveredModels(): DiscoveredModelRecord[] {
     mk("deepseek_web", "deepseek-chat", "DeepSeek V3 Chat (Web)", ["coding", "research", "fast"], "experimental/web", 2400),
     mk("deepseek_web", "deepseek-reasoner", "DeepSeek R1 Reasoner (Web)", ["reasoning", "coding"], "experimental/web", 3600),
 
+    mk("qwen_web", "qwen-chat", "Qwen Chat (Web)", ["coding", "research", "fast"], "experimental/web", 2100),
     mk("qwen_web", "qwen3.8-max", "Qwen 3.8 Max (Web)", ["coding", "reasoning", "research"], "experimental/web", 2800),
     mk("qwen_web", "qwen3.7-plus", "Qwen 3.7 Plus (Web)", ["coding", "research", "fast"], "experimental/web", 2200),
     mk("qwen_web", "qwen3.8-omni-flash", "Qwen 3.8 Omni Flash (Web)", ["vision", "fast", "research"], "experimental/web", 1900),
@@ -499,6 +501,7 @@ export function createDefaultDiscoveredModels(): DiscoveredModelRecord[] {
     mk("ai_studio_web", "gemini-4-hydrogen-web", "Gemini 4 Hydrogen (AI Studio Web)", ["coding", "reasoning", "research", "vision"], "experimental/web", 2600),
     mk("ai_studio_web", "gemini-3.8-pro-web", "Gemini 3.8 Pro (AI Studio Web)", ["reasoning", "research", "vision"], "experimental/web", 2900),
     mk("ai_studio_web", "gemini-3.8-flash-web", "Gemini 3.8 Flash (AI Studio Web)", ["fast", "coding", "research", "vision"], "experimental/web", 1950),
+    mk("ai_studio_web", "gemini-4-pro-preview-web", "Gemini 4 Pro Preview (AI Studio Web)", ["coding", "reasoning", "research"], "experimental/web", 3100),
 
     mk("z_ai_web", "glm-5.3", "GLM-5.3 (Z.ai Web)", ["coding", "reasoning", "research"], "experimental/web", 2300),
     mk("z_ai_web", "glm-5.3-flash", "GLM-5.3 Flash (Z.ai Web)", ["fast", "coding"], "experimental/web", 1700),
@@ -842,6 +845,7 @@ function createInitialStore(): WMAdapterStoreData {
         enabled: true,
         loginUrl: "https://chat.qwen.ai/",
         models: [
+          "qwen-chat",
           "qwen3.7-plus",
           "qwen3.8-max",
           "qwen3.8-omni-flash",
@@ -872,7 +876,12 @@ function createInitialStore(): WMAdapterStoreData {
         name: "Google AI Studio Web",
         enabled: false,
         loginUrl: "https://aistudio.google.com/",
-        models: ["gemini-4-hydrogen-web", "gemini-3.8-pro-web", "gemini-3.8-flash-web"],
+        models: [
+          "gemini-4-hydrogen-web",
+          "gemini-3.8-pro-web",
+          "gemini-3.8-flash-web",
+          "gemini-4-pro-preview-web",
+        ],
         profileDir: path.join(profilesRoot, "ai_studio_web"),
         proxy: {
           enabled: false,
@@ -983,6 +992,74 @@ function createInitialStore(): WMAdapterStoreData {
           },
         ],
       },
+      {
+        id: "combo-coding-balanced",
+        alias: "coding/balanced",
+        description:
+          "Balanced multi-provider coding route combining Gemini Free API, Z.ai Free API, and DeepSeek Web fallback.",
+        strategy: "priority_fallback",
+        allowExperimentalWeb: true,
+        enabled: true,
+        requestsToday: 0,
+        avgLatencyMs: 780,
+        steps: [
+          {
+            id: "step-cb-1",
+            providerId: "gemini_api",
+            providerName: "Google Gemini Free API Pool",
+            modelId: "gemini-4-hydrogen",
+            tosClass: "safe",
+          },
+          {
+            id: "step-cb-2",
+            providerId: "z_ai_api",
+            providerName: "Z.ai Official Free API Pool",
+            modelId: "glm-4.7-flash",
+            tosClass: "safe",
+          },
+          {
+            id: "step-cb-3",
+            providerId: "deepseek_web",
+            providerName: "DeepSeek Web",
+            modelId: "deepseek-chat",
+            tosClass: "experimental/web",
+          },
+        ],
+      },
+      {
+        id: "combo-reasoning-deep",
+        alias: "reasoning/deep",
+        description:
+          "Deep multi-step reasoning chain across Gemini 4 Hydrogen, DeepSeek R1 Reasoner, and Qwen 3.8 Max.",
+        strategy: "priority_fallback",
+        allowExperimentalWeb: true,
+        enabled: true,
+        requestsToday: 0,
+        avgLatencyMs: 1450,
+        steps: [
+          {
+            id: "step-rd-1",
+            providerId: "gemini_api",
+            providerName: "Google Gemini Free API Pool",
+            modelId: "gemini-4-hydrogen",
+            tosClass: "safe",
+          },
+          {
+            id: "step-rd-2",
+            providerId: "deepseek_web",
+            providerName: "DeepSeek Web",
+            modelId: "deepseek-reasoner",
+            tosClass: "experimental/web",
+          },
+          {
+            id: "step-rd-3",
+            providerId: "qwen_web",
+            providerName: "Qwen Web",
+            modelId: "qwen3.8-max",
+            tosClass: "experimental/web",
+          },
+        ],
+      },
     ],
     discoveredModels: defaultDiscovered,
     categories: createDefaultCategories(defaultDiscovered),
@@ -1043,6 +1120,7 @@ function createInitialStore(): WMAdapterStoreData {
         maxChallengeRatePct: 5,
         minToolSuccessPct: 95,
         targetMedianLatencyMs: 1500,
+        minSafeApiSharePct: 70,
       },
     },
     telemetryEvents: [],

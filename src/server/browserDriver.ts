@@ -167,6 +167,7 @@ export class SimulatedBrowserDriver implements BrowserDriver {
     }
     if (cfg.id === "qwen_web") {
       return [
+        { id: "qwen-chat", displayName: "Qwen Chat (Web)", capabilities: ["coding", "research", "fast"] },
         { id: "qwen3.8-max", displayName: "Qwen 3.8 Max (Web)", capabilities: ["coding", "reasoning", "research"] },
         { id: "qwen3.7-plus", displayName: "Qwen 3.7 Plus (Web)", capabilities: ["coding", "research", "fast"] },
         { id: "qwen3.8-coder", displayName: "Qwen 3.8 Coder (Web)", capabilities: ["coding"] },
@@ -600,7 +601,13 @@ export class PlaywrightDriver implements BrowserDriver {
                 ? ['[data-model]', '[class*="model-selector"] *', 'button']
                 : pid === "z_ai_web"
                   ? ['[data-model-id]', '[class*="model-select"] *', 'button']
-                  : ['mat-option', '[data-model-id]', '[aria-label*="Gemini"]'];
+                  : [
+                      'ms-model-selector button',
+                      '[data-test-id*="model"]',
+                      'mat-option',
+                      '[data-model-id]',
+                      '[aria-label*="Gemini"]',
+                    ];
           for (const sel of selectors) {
             for (const el of Array.from(document.querySelectorAll(sel))) {
               const attr = el.getAttribute("data-model-id") || el.getAttribute("data-model") || "";
@@ -628,8 +635,12 @@ export class PlaywrightDriver implements BrowserDriver {
               const caps: ModelCapability[] = [];
               if (lower.includes("image")) caps.push("image_gen");
               else {
-                if (lower.includes("reason") || lower.includes("r1") || lower.includes("pro")) caps.push("reasoning");
-                if (lower.includes("vl") || lower.includes("omni") || lower.includes("vision")) caps.push("vision");
+                if (lower.includes("reason") || lower.includes("r1") || lower.includes("pro") || lower.includes("hydrogen")) {
+                  caps.push("reasoning");
+                }
+                if (lower.includes("vl") || lower.includes("omni") || lower.includes("vision") || cfg.id === "ai_studio_web") {
+                  caps.push("vision");
+                }
                 if (lower.includes("flash") || lower.includes("lite")) caps.push("fast");
                 caps.push("coding", "research");
               }

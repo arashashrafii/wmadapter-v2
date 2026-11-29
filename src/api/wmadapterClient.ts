@@ -165,7 +165,10 @@ export interface SelectorProfile {
   version: number;
   updatedAt: string;
   lastVerifiedAt: string | null;
-  source: "default" | "manual" | "self_healed";
+  source: "default" | "healed" | "manual";
+  driftCount?: number;
+  lastDriftReason?: string | null;
+  lastSnapshotPreview?: string | null;
   selectors: Record<SelectorSlotKey, string[]>;
 }
 

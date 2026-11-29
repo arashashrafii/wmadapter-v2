@@ -114,10 +114,11 @@ export class EvolutionProposalEngine {
 
     // Rule 2: Detect 429 or challenge spillover opportunity in coding/reasoning categories -> Tier 1 api-first-then-web
     const codingBucket = data.categories.coding;
+    const minSafeShare = data.evolutionConstitution.targets.minSafeApiSharePct ?? 70;
     if (
       (fitness.metrics.rateLimit429Count > 0 ||
         fitness.metrics.challengeRatePct > data.evolutionConstitution.targets.maxChallengeRatePct ||
-        fitness.metrics.safeApiSharePct < 70) &&
+        fitness.metrics.safeApiSharePct < minSafeShare) &&
       codingBucket.policy !== "api-first-then-web"
     ) {
       const title = "Switch 'coding' bucket policy to api-first-then-web";
@@ -131,7 +132,7 @@ export class EvolutionProposalEngine {
             `Prioritize tos:safe official free API pools (Gemini / Z.ai / NIM / Groq) for Coding & Tools before spilling over to browser-backed sessions.`,
           evidence: [
             `Current coding policy: ${codingBucket.policy}`,
-            `Safe API share: ${fitness.metrics.safeApiSharePct}% · Challenge rate: ${fitness.metrics.challengeRatePct}%`,
+            `Safe API share: ${fitness.metrics.safeApiSharePct}% (target >= ${minSafeShare}%) · Challenge rate: ${fitness.metrics.challengeRatePct}%`,
             `429 events observed: ${fitness.metrics.rateLimit429Count}`,
           ],
           beforeState: { category: "coding", policy: codingBucket.policy },
@@ -442,7 +443,20 @@ export class EvolutionProposalEngine {
 
   updateConstitution(next: EvolutionConstitution): EvolutionConstitution {
     this.store.update((draft) => {
-      draft.evolutionConstitution = next;
+      draft.evolutionConstitution = {
+        weights: {
+          antiBotSafety: Number(next.weights.antiBotSafety) || 35,
+          toolCallAccuracy: Number(next.weights.toolCallAccuracy) || 30,
+          latencySpeed: Number(next.weights.latencySpeed) || 20,
+          tosCompliance: Number(next.weights.tosCompliance) || 15,
+        },
+        targets: {
+          maxChallengeRatePct: Number(next.targets.maxChallengeRatePct ?? 5),
+          minToolSuccessPct: Number(next.targets.minToolSuccessPct ?? 95),
+          targetMedianLatencyMs: Number(next.targets.targetMedianLatencyMs ?? 1500),
+          minSafeApiSharePct: Number(next.targets.minSafeApiSharePct ?? 70),
+        },
+      };
     });
     this.store.appendLog(
       "info",

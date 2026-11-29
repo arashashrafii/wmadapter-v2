@@ -348,7 +348,7 @@ export const LogsSettingsPage: React.FC<LogsSettingsPageProps> = ({
                   <input
                     type="number"
                     min={10}
-                    max={600}
+                    max={3600}
                     value={draftSettings.streamWatchdogSeconds}
                     onChange={(e) =>
                       setDraftSettings({

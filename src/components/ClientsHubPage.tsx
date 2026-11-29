@@ -1,12 +1,14 @@
 import React, { useState } from "react";
 import {
   Check,
+  CheckCircle2,
   Copy,
   ExternalLink,
   Play,
   ShieldAlert,
   Terminal,
   Wrench,
+  XCircle,
 } from "lucide-react";
 import type {
   AdminProvider,
@@ -21,6 +23,7 @@ interface ClientsHubPageProps {
   gatewayApiKey: string;
   providers: AdminProvider[];
   combos: RoutingCombo[];
+  onNavigate?: (tab: "overview" | "providers" | "routing" | "jobs" | "clients" | "evolution" | "logs") => void;
   onStreamPlaygroundChat: (
     req: {
       model: string;
@@ -58,6 +61,7 @@ export const ClientsHubPage: React.FC<ClientsHubPageProps> = ({
   gatewayApiKey,
   providers,
   combos,
+  onNavigate,
   onStreamPlaygroundChat,
 }) => {
   const apiBase = `${gatewayBaseUrl.replace(/\/$/, "")}/v1`;
@@ -524,7 +528,12 @@ export const ClientsHubPage: React.FC<ClientsHubPageProps> = ({
                       key={v.slot}
                       className="flex flex-wrap items-center justify-between gap-2 rounded border border-slate-800 bg-[#0B101B] px-2.5 py-1.5 font-mono text-[11px]"
                     >
-                      <span className="text-slate-200 truncate">
+                      <span className="flex items-center gap-1.5 text-slate-200 truncate">
+                        {v.passed ? (
+                          <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
+                        ) : (
+                          <XCircle className="h-3.5 w-3.5 text-rose-400 shrink-0" />
+                        )}
                         <span className="text-cyan-300">{v.slot}</span> → {v.selector}
                       </span>
                       <span className={v.passed ? "text-emerald-400" : "text-rose-400"}>
@@ -534,6 +543,27 @@ export const ClientsHubPage: React.FC<ClientsHubPageProps> = ({
                     </div>
                   ))}
                 </div>
+
+                {onNavigate && (
+                  <div className="flex flex-wrap items-center gap-2">
+                    {!domDriftReport.applied && (
+                      <button
+                        type="button"
+                        onClick={() => onNavigate("evolution")}
+                        className="rounded border border-orange-500/45 bg-orange-500/15 px-2.5 py-1 font-mono text-[11px] font-semibold text-orange-200 hover:bg-orange-500/25 cursor-pointer"
+                      >
+                        Approve Patch in Evolution Center →
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => onNavigate("providers")}
+                      className="rounded border border-slate-700 bg-slate-900 px-2.5 py-1 font-mono text-[11px] text-slate-300 hover:bg-slate-800 cursor-pointer"
+                    >
+                      Inspect Selectors &amp; Health →
+                    </button>
+                  </div>
+                )}
 
                 <details className="rounded border border-slate-800 bg-[#0B101B]">
                   <summary className="cursor-pointer px-2.5 py-1.5 font-mono text-[11px] text-slate-400 hover:text-slate-200">

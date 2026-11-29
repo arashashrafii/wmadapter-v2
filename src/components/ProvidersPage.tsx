@@ -20,6 +20,7 @@ import {
   Upload,
   Wrench,
   X,
+  XCircle,
 } from "lucide-react";
 import {
   type AdminProvider,
@@ -58,6 +59,7 @@ interface ProvidersPageProps {
     payload?: ProviderActionRequest["payload"],
   ) => Promise<ProviderActionResponse | void>;
   onOpenRemoteAuth: (provider: AdminProvider) => void;
+  onNavigate?: (tab: "overview" | "providers" | "routing" | "jobs" | "clients" | "evolution" | "logs") => void;
   onRefresh: () => Promise<void>;
   onNotify: (kind: "ok" | "warn" | "err", text: string) => void;
 }
@@ -68,6 +70,7 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
   busyProviderId,
   onProviderAction,
   onOpenRemoteAuth,
+  onNavigate,
   onRefresh,
   onNotify,
 }) => {
@@ -473,10 +476,24 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
                 )}
               </div>
             </div>
-            <ProviderStateBadge
-              state={provider.state}
-              cooldownSeconds={provider.resilience.cooldownRemainingSeconds}
-            />
+            <div className="flex flex-wrap items-center gap-2">
+              {provider.id === "ai_studio_web" && (
+                <span
+                  className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 font-mono text-[11px] font-medium whitespace-nowrap ${
+                    provider.proxy?.enabled
+                      ? "border-emerald-500/35 bg-emerald-500/10 text-emerald-300"
+                      : "border-amber-500/40 bg-amber-500/15 text-amber-200"
+                  }`}
+                >
+                  <Globe className="h-3 w-3" />
+                  {provider.proxy?.enabled ? "Proxy Protected" : "No Proxy · VPS Risk"}
+                </span>
+              )}
+              <ProviderStateBadge
+                state={provider.state}
+                cooldownSeconds={provider.resilience.cooldownRemainingSeconds}
+              />
+            </div>
           </div>
 
           {/* Discovered Models & Metrics */}
@@ -1415,6 +1432,36 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
                 </div>
               </div>
 
+              {/* Drift Metadata Banner (if any) */}
+              {selectorDrawerProvider.selectorProfile &&
+                ((selectorDrawerProvider.selectorProfile.driftCount ?? 0) > 0 ||
+                  selectorDrawerProvider.selectorProfile.lastDriftReason ||
+                  selectorDrawerProvider.selectorProfile.lastVerifiedAt) && (
+                  <div className="rounded-lg border border-slate-800 bg-[#111827] px-3.5 py-2.5 text-xs space-y-1">
+                    <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px] text-slate-300">
+                      <span>
+                        Drift Events:{" "}
+                        <strong className="text-orange-300">
+                          {selectorDrawerProvider.selectorProfile.driftCount ?? 0}
+                        </strong>
+                      </span>
+                      <span>
+                        Last Verified:{" "}
+                        <span className="text-slate-200">
+                          {selectorDrawerProvider.selectorProfile.lastVerifiedAt
+                            ? new Date(selectorDrawerProvider.selectorProfile.lastVerifiedAt).toLocaleString()
+                            : "Not verified yet"}
+                        </span>
+                      </span>
+                    </div>
+                    {selectorDrawerProvider.selectorProfile.lastDriftReason && (
+                      <div className="font-mono text-[11px] text-orange-200/90">
+                        Last Drift: {selectorDrawerProvider.selectorProfile.lastDriftReason}
+                      </div>
+                    )}
+                  </div>
+                )}
+
               {/* Heal Report & Live Verification Results */}
               {(healResult || selectorVerifications.length > 0) && (
                 <div className="rounded-lg border border-slate-800 bg-[#111827] p-4 space-y-3">
@@ -1423,15 +1470,29 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
                       Live Verification Checks (count === 1 · visible · enabled)
                     </span>
                     {healResult && (
-                      <span
-                        className={`font-mono text-[11px] font-medium ${
-                          healResult.applied ? "text-emerald-300" : "text-amber-300"
-                        }`}
-                      >
-                        {healResult.applied
-                          ? `AUTO-APPLIED (${healResult.usedModel})`
-                          : `PROPOSAL QUEUED IN EVOLUTION CENTER (${healResult.usedModel})`}
-                      </span>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span
+                          className={`font-mono text-[11px] font-medium ${
+                            healResult.applied ? "text-emerald-300" : "text-amber-300"
+                          }`}
+                        >
+                          {healResult.applied
+                            ? `AUTO-APPLIED (${healResult.usedModel})`
+                            : `PROPOSAL QUEUED IN EVOLUTION CENTER (${healResult.usedModel})`}
+                        </span>
+                        {!healResult.applied && onNavigate && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSelectorDrawerProviderId(null);
+                              onNavigate("evolution");
+                            }}
+                            className="rounded border border-orange-500/40 bg-orange-500/15 px-2 py-0.5 font-mono text-[11px] font-semibold text-orange-200 hover:bg-orange-500/25 cursor-pointer"
+                          >
+                            Review in Evolution Center →
+                          </button>
+                        )}
+                      </div>
                     )}
                   </div>
 
@@ -1441,9 +1502,14 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
                         key={v.slot}
                         className="flex flex-wrap items-center justify-between gap-2 rounded border border-slate-800 bg-[#0B101B] px-3 py-2 font-mono text-[11px]"
                       >
-                        <div className="min-w-0 flex-1">
-                          <span className="text-cyan-300">{v.slot}</span>
-                          <span className="mx-2 text-slate-600">·</span>
+                        <div className="flex items-center gap-2 min-w-0 flex-1">
+                          {v.passed ? (
+                            <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
+                          ) : (
+                            <XCircle className="h-3.5 w-3.5 text-rose-400 shrink-0" />
+                          )}
+                          <span className="text-cyan-300 shrink-0">{v.slot}</span>
+                          <span className="text-slate-600">·</span>
                           <span className="text-slate-300 break-all">{v.selector}</span>
                         </div>
                         <div className="flex items-center gap-2 shrink-0 tabular-nums">
@@ -1461,6 +1527,26 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
                       </div>
                     ))}
                   </div>
+
+                  {healResult && !healResult.applied && (
+                    <div className="rounded border border-slate-800 bg-[#0B101B] p-3 space-y-1.5">
+                      <div className="text-[11px] font-semibold uppercase tracking-wider text-amber-300">
+                        Proposed Fallback Chain Updates
+                      </div>
+                      <div className="space-y-1 font-mono text-[11px]">
+                        {(["promptInput", "sendButton", "modelPickerTrigger", "modelOptionList"] as const).map(
+                          (slotKey) => (
+                            <div key={slotKey} className="flex flex-wrap items-baseline gap-2">
+                              <span className="text-cyan-300 w-36 shrink-0">{slotKey}:</span>
+                              <span className="text-emerald-300 break-all">
+                                {healResult.proposedSelectors[slotKey]?.[0] ?? "(unchanged)"}
+                              </span>
+                            </div>
+                          ),
+                        )}
+                      </div>
+                    </div>
+                  )}
 
                   {healResult && (
                     <details className="rounded border border-slate-800 bg-[#0B101B]">

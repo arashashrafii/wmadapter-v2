@@ -29,6 +29,10 @@ export const ChallengeVerifyPage: React.FC<ChallengeVerifyPageProps> = ({ token 
 
   // Remote browser viewport (Playwright mode)
   const [frameSrc, setFrameSrc] = useState<string | null>(null);
+  const [frameDims, setFrameDims] = useState<{ width: number; height: number }>({
+    width: 1024,
+    height: 640,
+  });
   const [wsConnected, setWsConnected] = useState(false);
   const [typeBuffer, setTypeBuffer] = useState("");
   const wsRef = useRef<WebSocket | null>(null);
@@ -83,12 +87,21 @@ export const ChallengeVerifyPage: React.FC<ChallengeVerifyPageProps> = ({ token 
       try {
         const msg = JSON.parse(String(ev.data)) as {
           type: string;
+          mime?: string;
           mimeType?: string;
+          dataBase64?: string;
           data?: string;
+          width?: number;
+          height?: number;
           message?: string;
         };
-        if (msg.type === "frame" && msg.data) {
-          setFrameSrc(`data:${msg.mimeType || "image/jpeg"};base64,${msg.data}`);
+        const rawData = msg.dataBase64 || msg.data;
+        const rawMime = msg.mime || msg.mimeType || "image/jpeg";
+        if (msg.type === "frame" && rawData) {
+          setFrameSrc(`data:${rawMime};base64,${rawData}`);
+          if (msg.width && msg.height) {
+            setFrameDims({ width: msg.width, height: msg.height });
+          }
         } else if (msg.type === "saved") {
           setResolvedMessage(
             `Session verified on ${info.providerName}. Your coding agent stream is resuming automatically.`,
@@ -119,8 +132,8 @@ export const ChallengeVerifyPage: React.FC<ChallengeVerifyPageProps> = ({ token 
     const img = imgRef.current;
     if (!img) return;
     const rect = img.getBoundingClientRect();
-    const x = Math.round(((e.clientX - rect.left) / rect.width) * 1280);
-    const y = Math.round(((e.clientY - rect.top) / rect.height) * 800);
+    const x = Math.round(((e.clientX - rect.left) / rect.width) * frameDims.width);
+    const y = Math.round(((e.clientY - rect.top) / rect.height) * frameDims.height);
     sendWs({ type: "click", x, y });
   };
 
