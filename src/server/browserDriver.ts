@@ -2,7 +2,13 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import type { ChatMessage, ProviderResult, StructuredOutputSpec, ToolCall } from "../contract";
 import { decryptSecret } from "./crypto";
-import type { StoredWebProviderConfig } from "./store";
+import type { ModelCapability, StoredWebProviderConfig } from "./store";
+
+export interface DiscoveredModelCandidate {
+  id: string;
+  displayName: string;
+  capabilities: ModelCapability[];
+}
 
 export type BrowserDriverMode = "playwright" | "simulated";
 
@@ -41,6 +47,7 @@ export interface BrowserHealthResult {
 export interface BrowserDriver {
   readonly mode: BrowserDriverMode;
   checkHealth(cfg: StoredWebProviderConfig): Promise<BrowserHealthResult>;
+  discoverModels(cfg: StoredWebProviderConfig): Promise<DiscoveredModelCandidate[]>;
   infer(
     cfg: StoredWebProviderConfig,
     model: string,
@@ -121,6 +128,31 @@ export class SimulatedBrowserDriver implements BrowserDriver {
         : "Sandbox Simulation Mode: simulated persistent profile ready",
       latencyMs: 42,
     };
+  }
+
+  async discoverModels(cfg: StoredWebProviderConfig): Promise<DiscoveredModelCandidate[]> {
+    await new Promise((r) => setTimeout(r, 90));
+    if (cfg.id === "deepseek_web") {
+      return [
+        { id: "deepseek-chat", displayName: "DeepSeek V3 Chat (Web)", capabilities: ["coding", "research", "fast"] },
+        { id: "deepseek-reasoner", displayName: "DeepSeek R1 Reasoner (Web)", capabilities: ["reasoning", "coding"] },
+        { id: "deepseek-v3.2-coder", displayName: "DeepSeek V3.2 Coder (Web)", capabilities: ["coding"] },
+      ];
+    }
+    if (cfg.id === "qwen_web") {
+      return [
+        { id: "qwen3.8-max", displayName: "Qwen 3.8 Max (Web)", capabilities: ["coding", "reasoning", "research"] },
+        { id: "qwen3.7-plus", displayName: "Qwen 3.7 Plus (Web)", capabilities: ["coding", "research", "fast"] },
+        { id: "qwen3.8-coder", displayName: "Qwen 3.8 Coder (Web)", capabilities: ["coding"] },
+        { id: "qwen3.8-omni-flash", displayName: "Qwen 3.8 Omni Flash (Web)", capabilities: ["vision", "fast", "research"] },
+        { id: "qwen-image-3.0", displayName: "Qwen Image 3.0 (Web)", capabilities: ["image_gen"] },
+      ];
+    }
+    return [
+      { id: "gemini-4-hydrogen-web", displayName: "Gemini 4 Hydrogen (AI Studio Web)", capabilities: ["coding", "reasoning", "vision"] },
+      { id: "gemini-3.8-pro-web", displayName: "Gemini 3.8 Pro (AI Studio Web)", capabilities: ["reasoning", "research", "vision"] },
+      { id: "gemini-3.8-flash-web", displayName: "Gemini 3.8 Flash (AI Studio Web)", capabilities: ["fast", "coding", "vision"] },
+    ];
   }
 
   async infer(
@@ -474,6 +506,90 @@ export class PlaywrightDriver implements BrowserDriver {
     } catch {
       return this.fallback.checkHealth(cfg);
     }
+  }
+
+  async discoverModels(cfg: StoredWebProviderConfig): Promise<DiscoveredModelCandidate[]> {
+    const pw = await this.loadPlaywright();
+    if (!pw) {
+      return this.fallback.discoverModels(cfg);
+    }
+    try {
+      if (!fs.existsSync(cfg.profileDir)) {
+        fs.mkdirSync(cfg.profileDir, { recursive: true, mode: 0o700 });
+      }
+      const context = (await pw.chromium.launchPersistentContext(
+        cfg.profileDir,
+        this.buildContextOptions(cfg, true),
+      )) as {
+        newPage: () => Promise<Record<string, unknown>>;
+        pages: () => Array<Record<string, unknown>>;
+        addCookies?: (cookies: unknown[]) => Promise<void>;
+        close: () => Promise<void>;
+      };
+      try {
+        if (cfg.encryptedStorageState && context.addCookies) {
+          const parsed = JSON.parse(decryptSecret(cfg.encryptedStorageState)) as { cookies?: unknown[] };
+          if (Array.isArray(parsed.cookies) && parsed.cookies.length > 0) {
+            await context.addCookies(parsed.cookies);
+          }
+        }
+        const page = (context.pages()[0] ?? (await context.newPage())) as {
+          goto: (url: string, opts?: Record<string, unknown>) => Promise<void>;
+          evaluate: <T>(fn: (providerId: string) => T, arg: string) => Promise<T>;
+        };
+        await page.goto(cfg.loginUrl, { waitUntil: "domcontentloaded", timeout: 20_000 });
+        const domModels = await page.evaluate((pid: string) => {
+          const collected = new Set<string>();
+          const selectors =
+            pid === "deepseek_web"
+              ? ['[data-model-id]', '[class*="model"]', 'button']
+              : pid === "qwen_web"
+                ? ['[data-model]', '[class*="model-selector"] *', 'button']
+                : ['mat-option', '[data-model-id]', '[aria-label*="Gemini"]'];
+          for (const sel of selectors) {
+            for (const el of Array.from(document.querySelectorAll(sel))) {
+              const attr = el.getAttribute("data-model-id") || el.getAttribute("data-model") || "";
+              const txt = (el.textContent || "").trim();
+              const candidate = attr || txt;
+              if (
+                candidate &&
+                candidate.length < 48 &&
+                /deepseek|qwen|gemini/i.test(candidate)
+              ) {
+                collected.add(candidate.toLowerCase().replace(/\s+/g, "-"));
+              }
+            }
+          }
+          return Array.from(collected);
+        }, cfg.id);
+
+        if (domModels.length > 0) {
+          const baseFallback = await this.fallback.discoverModels(cfg);
+          const merged = new Map<string, DiscoveredModelCandidate>();
+          for (const m of baseFallback) merged.set(m.id, m);
+          for (const rawId of domModels) {
+            if (!merged.has(rawId)) {
+              const lower = rawId.toLowerCase();
+              const caps: ModelCapability[] = [];
+              if (lower.includes("image")) caps.push("image_gen");
+              else {
+                if (lower.includes("reason") || lower.includes("r1") || lower.includes("pro")) caps.push("reasoning");
+                if (lower.includes("vl") || lower.includes("omni") || lower.includes("vision")) caps.push("vision");
+                if (lower.includes("flash") || lower.includes("lite")) caps.push("fast");
+                caps.push("coding", "research");
+              }
+              merged.set(rawId, { id: rawId, displayName: `${rawId} (${cfg.name})`, capabilities: caps });
+            }
+          }
+          return Array.from(merged.values());
+        }
+      } finally {
+        await context.close();
+      }
+    } catch {
+      // Fall through cleanly to simulated baseline if Chromium fails
+    }
+    return this.fallback.discoverModels(cfg);
   }
 
   async infer(

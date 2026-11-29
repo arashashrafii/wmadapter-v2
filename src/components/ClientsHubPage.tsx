@@ -21,6 +21,7 @@ interface ClientsHubPageProps {
     model: string;
     prompt: string;
     enableTestTool: boolean;
+    taskHeader?: string;
   }) => Promise<PlaygroundChatResponse>;
 }
 
@@ -47,17 +48,22 @@ export const ClientsHubPage: React.FC<ClientsHubPageProps> = ({
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
   const availableTargets = [
+    { value: "auto/smart", label: "Smart Auto-Route (auto/smart)" },
+    { value: "auto/coding", label: "Task Category: Coding (auto/coding)" },
+    { value: "auto/reasoning", label: "Task Category: Reasoning (auto/reasoning)" },
+    { value: "auto/research", label: "Task Category: Research (auto/research)" },
+    { value: "auto/fast", label: "Task Category: Fast (auto/fast)" },
+    { value: "auto/vision", label: "Task Category: Vision (auto/vision)" },
     ...combos.map((c) => ({ value: c.alias, label: `Combo: ${c.alias}` })),
     ...providers.flatMap((p) =>
       p.models.map((m) => ({ value: m, label: `${p.name} · ${m}` })),
     ),
   ];
 
-  const [testModel, setTestModel] = useState<string>(
-    availableTargets[0]?.value ?? "auto/coding-free",
-  );
+  const [testModel, setTestModel] = useState<string>("auto/smart");
+  const [testTaskHeader, setTestTaskHeader] = useState<string>("");
   const [testPrompt, setTestPrompt] = useState(
-    "Verify gateway routing compatibility and respond concisely.",
+    "Refactor src/server/routerV2.ts to handle rate-limit retries cleanly.",
   );
   const [enableTestTool, setEnableTestTool] = useState(false);
   const [testing, setTesting] = useState(false);
@@ -193,6 +199,7 @@ export const ClientsHubPage: React.FC<ClientsHubPageProps> = ({
         model: testModel,
         prompt: testPrompt.trim(),
         enableTestTool,
+        taskHeader: testTaskHeader || undefined,
       });
       setTestResult(res);
     } catch (err) {
@@ -332,7 +339,7 @@ export const ClientsHubPage: React.FC<ClientsHubPageProps> = ({
                 </select>
               </div>
 
-              <div className="flex items-end">
+              <div className="flex items-end gap-2">
                 <button
                   type="button"
                   onClick={() => setEnableTestTool((v) => !v)}
@@ -346,6 +353,24 @@ export const ClientsHubPage: React.FC<ClientsHubPageProps> = ({
                   Tools: {enableTestTool ? "ON" : "OFF"}
                 </button>
               </div>
+            </div>
+
+            <div>
+              <label className="block text-xs text-slate-400 mb-1">
+                X-WMAdapter-Task Override (optional)
+              </label>
+              <select
+                value={testTaskHeader}
+                onChange={(e) => setTestTaskHeader(e.target.value)}
+                className="w-full rounded border border-slate-700 bg-[#0B101B] px-2.5 py-1.5 font-mono text-xs text-slate-200 focus:border-blue-500 focus:outline-none"
+              >
+                <option value="">Auto-Detect (&lt;1ms deterministic classifier)</option>
+                <option value="coding">coding</option>
+                <option value="reasoning">reasoning</option>
+                <option value="research">research</option>
+                <option value="fast">fast</option>
+                <option value="vision">vision</option>
+              </select>
             </div>
 
             <div>
@@ -375,11 +400,29 @@ export const ClientsHubPage: React.FC<ClientsHubPageProps> = ({
 
             {testResult && (
               <div className="space-y-3 border-t border-slate-800 pt-4 text-xs">
-                <div className="flex flex-wrap items-center justify-between gap-2 font-mono">
-                  <span className="text-emerald-400">
-                    Served by {testResult.resolvedProvider} ({testResult.resolvedModel})
-                  </span>
-                  <span className="text-slate-300 tabular-nums">{testResult.latencyMs}ms</span>
+                {/* Routing Trace */}
+                <div className="rounded border border-blue-500/30 bg-[#0B101B] p-3 space-y-1.5 font-mono text-[11px]">
+                  <div className="text-[10px] font-semibold uppercase tracking-wider text-blue-300">
+                    Routing Trace
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5 text-slate-200">
+                    <span className="text-cyan-300">
+                      {testResult.classification?.category ?? "direct"}
+                    </span>
+                    <span className="text-slate-500">
+                      ({testResult.classification?.reason ?? "Direct model match"})
+                    </span>
+                    <span className="text-slate-600">→</span>
+                    <span className="text-amber-300">
+                      {testResult.distributionPolicy ?? "direct/combo"}
+                    </span>
+                    <span className="text-slate-600">→</span>
+                    <span className="text-emerald-400">
+                      {testResult.resolvedProvider} / {testResult.resolvedModel}
+                    </span>
+                    <span className="text-slate-600">→</span>
+                    <span className="text-slate-200 tabular-nums">{testResult.latencyMs}ms</span>
+                  </div>
                 </div>
 
                 {/* Fallback Hops */}

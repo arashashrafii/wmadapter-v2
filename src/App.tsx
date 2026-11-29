@@ -25,11 +25,15 @@ import {
   type AdminProvider,
   type AntiBotPolicy,
   type AuthStatusResponse,
+  type DistributionPolicy,
+  type DistributionStatsResponse,
   type GatewayLogEntry,
   type LogCategory,
   type ProviderActionRequest,
   type ProviderActionResponse,
   type RoutingCombo,
+  type TaskCategory,
+  type TaskCategoryBucket,
   type WMAdapterSettings,
   wmadapterClient,
 } from "./api/wmadapterClient";
@@ -63,8 +67,10 @@ export const App: React.FC = () => {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   const [overview, setOverview] = useState<AdminOverviewResponse | null>(null);
+  const [distributionStats, setDistributionStats] = useState<DistributionStatsResponse | null>(null);
   const [providers, setProviders] = useState<AdminProvider[]>([]);
   const [combos, setCombos] = useState<RoutingCombo[]>([]);
+  const [categories, setCategories] = useState<TaskCategoryBucket[]>([]);
   const [jobsData, setJobsData] = useState<AdminJobsResponse>({
     jobs: [],
     activeCount: 0,
@@ -111,10 +117,11 @@ export const App: React.FC = () => {
   const fetchAll = useCallback(async () => {
     if (!authStatus?.authenticated) return;
     try {
-      const [ov, provs, cmb, jbs, lgs, stg] = await Promise.all([
+      const [ov, provs, cmb, cats, jbs, lgs, stg] = await Promise.all([
         wmadapterClient.getOverview(),
         wmadapterClient.getProviders(),
         wmadapterClient.getCombos(),
+        wmadapterClient.getCategories(),
         wmadapterClient.getJobs(),
         wmadapterClient.getLogs(logCategory),
         wmadapterClient.getSettings(),
@@ -122,6 +129,8 @@ export const App: React.FC = () => {
       setOverview(ov);
       setProviders(provs.providers);
       setCombos(cmb.combos);
+      setCategories(cats.categories);
+      setDistributionStats(cats.distribution);
       setJobsData(jbs);
       setLogs(lgs.logs);
       setSettings(stg.settings);
@@ -187,6 +196,15 @@ export const App: React.FC = () => {
     await fetchAll();
   };
 
+  const handleUpdateCategory = async (
+    category: TaskCategory,
+    payload: { policy?: DistributionPolicy; modelKeys?: string[] },
+  ) => {
+    const res = await wmadapterClient.updateCategory(category, payload);
+    notify("ok", `Updated task category '${res.category.label}' (${res.category.policy})`);
+    await fetchAll();
+  };
+
   const handleCancelJob = async (jobId: string) => {
     const res = await wmadapterClient.cancelJob(jobId);
     notify("warn", `Cancelled inference job ${res.job.id}`);
@@ -210,6 +228,7 @@ export const App: React.FC = () => {
     model: string;
     prompt: string;
     enableTestTool: boolean;
+    taskHeader?: string;
   }) => {
     const res = await wmadapterClient.sendPlaygroundChat(req);
     await fetchAll();
@@ -497,6 +516,7 @@ export const App: React.FC = () => {
           {activeTab === "overview" && (
             <OverviewPage
               overview={overview}
+              distributionStats={distributionStats}
               loading={loading}
               busyProviderId={busyProviderId}
               onProviderAction={(pid, action) => handleProviderAction(pid, action).then(() => {})}
@@ -521,8 +541,10 @@ export const App: React.FC = () => {
           {activeTab === "routing" && (
             <RoutingCombosPage
               combos={combos}
+              categories={categories}
               providers={providers}
               onSaveCombos={handleSaveCombos}
+              onUpdateCategory={handleUpdateCategory}
               onUpdateAntiBot={(pid, antiBot) => handleUpdateAntiBot(pid, antiBot)}
             />
           )}

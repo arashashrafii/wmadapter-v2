@@ -74,6 +74,82 @@ export interface ProviderResilience {
   activeRequests: number;
 }
 
+export type ModelCapability =
+  | "coding"
+  | "reasoning"
+  | "research"
+  | "fast"
+  | "vision"
+  | "image_gen";
+
+export type TaskCategory = ModelCapability;
+
+export type DistributionPolicy =
+  | "least-loaded"
+  | "sticky-spillover"
+  | "round-robin"
+  | "api-first-then-web";
+
+export interface DiscoveredModel {
+  id: string;
+  displayName: string;
+  providerId: string;
+  capabilities: ModelCapability[];
+  tosRisk: TosRiskClass;
+  isEnabled: boolean;
+  source: "discovered" | "builtin";
+  lastDiscoveredAt: string;
+  stats: {
+    requestsLastHour: number;
+    requestsLastHourResetAt: number;
+    requestsToday: number;
+    consecutiveTurns: number;
+    avgLatencyMs: number;
+  };
+}
+
+export interface TaskCategoryBucket {
+  category: TaskCategory;
+  label: string;
+  description: string;
+  policy: DistributionPolicy;
+  modelKeys: string[];
+  excludedKeys: string[];
+  manualOverride: boolean;
+}
+
+export interface DistributionStatsResponse {
+  windowStartedAt: string;
+  totalRequestsLastHour: number;
+  totalRequestsToday: number;
+  byProvider: Array<{
+    providerId: string;
+    name: string;
+    requestsLastHour: number;
+    requestsToday: number;
+    sharePct: number;
+    avgLatencyMs: number;
+    enabledModels: number;
+  }>;
+  byCategory: Array<{
+    category: TaskCategory;
+    label: string;
+    policy: DistributionPolicy;
+    requestsLastHour: number;
+    requestsToday: number;
+    healthyModels: number;
+    totalModels: number;
+  }>;
+  models: DiscoveredModel[];
+}
+
+export interface ClassificationResult {
+  category: TaskCategory;
+  confidence: number;
+  reason: string;
+  isAutoRoute: boolean;
+}
+
 export interface AdminProvider {
   id: string;
   name: string;
@@ -91,6 +167,7 @@ export interface AdminProvider {
   proxy?: ProxySummary;
   challengeType?: "cloudflare" | "captcha" | "login_wall" | "abuse_banner" | null;
   models: string[];
+  discoveredModels?: DiscoveredModel[];
   activeRequests: number;
   queueDepth: number;
   queueCapacity: number;
@@ -214,7 +291,11 @@ export interface InferenceJobRecord {
   idempotencyKey: string | null;
   client: string;
   model: string;
+  resolvedModel?: string | null;
   comboAlias: string | null;
+  taskCategory?: TaskCategory;
+  classificationReason?: string;
+  distributionPolicy?: DistributionPolicy | null;
   providerId: string;
   status: JobStatus;
   createdAt: string;
@@ -250,6 +331,8 @@ export interface GatewayLogEntry {
   providerId: string;
   eventCode: string;
   message: string;
+  taskCategory?: TaskCategory;
+  resolvedModel?: string;
 }
 
 export interface WMAdapterSettings {
@@ -279,6 +362,8 @@ export interface PlaygroundChatResponse {
   resolvedProvider: string;
   resolvedModel: string;
   latencyMs: number;
+  classification?: ClassificationResult;
+  distributionPolicy?: DistributionPolicy | null;
   fallbackHops: Array<{
     providerId: string;
     modelId: string;
@@ -514,10 +599,51 @@ export class WMAdapterClient {
     });
   }
 
+  discoverModels(
+    providerId: string,
+  ): Promise<{ ok: boolean; providerId: string; discovered: DiscoveredModel[]; newlyAddedCount: number }> {
+    return this.requestJson(`/admin/providers/${encodeURIComponent(providerId)}/discover`, {
+      method: "POST",
+    });
+  }
+
+  toggleModelEnabled(
+    providerId: string,
+    modelId: string,
+  ): Promise<{ ok: boolean; model: DiscoveredModel }> {
+    return this.requestJson(
+      `/admin/providers/${encodeURIComponent(providerId)}/models/${encodeURIComponent(modelId)}/toggle`,
+      { method: "POST" },
+    );
+  }
+
+  getCategories(): Promise<{
+    categories: TaskCategoryBucket[];
+    distribution: DistributionStatsResponse;
+  }> {
+    return this.requestJson("/admin/categories");
+  }
+
+  updateCategory(
+    category: TaskCategory,
+    payload: { policy?: DistributionPolicy; modelKeys?: string[] },
+  ): Promise<{ ok: boolean; category: TaskCategoryBucket }> {
+    return this.requestJson(`/admin/categories/${encodeURIComponent(category)}`, {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  getDistributionStats(): Promise<DistributionStatsResponse> {
+    return this.requestJson<DistributionStatsResponse>("/admin/distribution-stats");
+  }
+
   sendPlaygroundChat(req: {
     model: string;
     prompt: string;
     enableTestTool: boolean;
+    taskHeader?: string;
+    conversationId?: string;
   }): Promise<PlaygroundChatResponse> {
     return this.requestJson<PlaygroundChatResponse>("/admin/playground/chat", {
       method: "POST",

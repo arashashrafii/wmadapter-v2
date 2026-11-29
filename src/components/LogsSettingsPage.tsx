@@ -291,6 +291,11 @@ export const LogsSettingsPage: React.FC<LogsSettingsPageProps> = ({
                   <LogCategoryBadge category={entry.category} />
                   <span className="text-cyan-300 shrink-0">{entry.providerId}</span>
                   <span className="text-slate-500 shrink-0">[{entry.eventCode}]</span>
+                  {(entry.taskCategory || entry.resolvedModel) && (
+                    <span className="text-blue-300 shrink-0">
+                      {[entry.taskCategory, entry.resolvedModel].filter(Boolean).join(" / ")}
+                    </span>
+                  )}
                   <span className="text-slate-200 flex-1 min-w-[240px]">{entry.message}</span>
                 </div>
               ))

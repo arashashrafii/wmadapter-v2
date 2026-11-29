@@ -3,27 +3,44 @@ import {
   ArrowDown,
   ArrowUp,
   GripVertical,
+  Layers,
   Plus,
   Save,
   Shield,
   Sliders,
   Trash2,
+  X,
 } from "lucide-react";
 import type {
   AdminProvider,
   AntiBotPolicy,
   ComboStep,
   ComboStrategy,
+  DistributionPolicy,
   RoutingCombo,
+  TaskCategory,
+  TaskCategoryBucket,
 } from "../api/wmadapterClient";
 import { ProviderStateBadge, TosClassTag } from "./StatusBadge";
 
 interface RoutingCombosPageProps {
   combos: RoutingCombo[];
+  categories: TaskCategoryBucket[];
   providers: AdminProvider[];
   onSaveCombos: (combos: RoutingCombo[]) => Promise<void>;
+  onUpdateCategory: (
+    category: TaskCategory,
+    payload: { policy?: DistributionPolicy; modelKeys?: string[] },
+  ) => Promise<void>;
   onUpdateAntiBot: (providerId: string, antiBot: AntiBotPolicy) => Promise<void>;
 }
+
+const POLICY_OPTIONS: Array<{ value: DistributionPolicy; label: string }> = [
+  { value: "least-loaded", label: "Least Loaded (1h count + latency)" },
+  { value: "sticky-spillover", label: "Sticky + Spillover (conversation pin)" },
+  { value: "round-robin", label: "Round-Robin (even rotation)" },
+  { value: "api-first-then-web", label: "API First, Then Web Fallback" },
+];
 
 const STRATEGY_INFO: Record<ComboStrategy, { label: string; desc: string }> = {
   priority_fallback: {
@@ -46,10 +63,16 @@ const STRATEGY_INFO: Record<ComboStrategy, { label: string; desc: string }> = {
 
 export const RoutingCombosPage: React.FC<RoutingCombosPageProps> = ({
   combos,
+  categories,
   providers,
   onSaveCombos,
+  onUpdateCategory,
   onUpdateAntiBot,
 }) => {
+  const [activeSubTab, setActiveSubTab] = useState<"categories" | "combos">("categories");
+  const [busyCategory, setBusyCategory] = useState<TaskCategory | null>(null);
+  const [categoryAddSelection, setCategoryAddSelection] = useState<Record<string, string>>({});
+
   const [draftCombos, setDraftCombos] = useState<RoutingCombo[]>(combos);
   const [selectedComboId, setSelectedComboId] = useState<string>(combos[0]?.id ?? "");
   const [dirtyCombos, setDirtyCombos] = useState(false);
@@ -182,41 +205,269 @@ export const RoutingCombosPage: React.FC<RoutingCombosPageProps> = ({
     }
   };
 
+  const allDiscoveredModels = providers.flatMap((p) =>
+    (p.discoveredModels ?? []).map((m) => ({
+      key: `${p.id}::${m.id}`,
+      provider: p,
+      model: m,
+    })),
+  );
+
+  const handleCategoryPolicyChange = async (category: TaskCategory, policy: DistributionPolicy) => {
+    setBusyCategory(category);
+    try {
+      await onUpdateCategory(category, { policy });
+    } finally {
+      setBusyCategory(null);
+    }
+  };
+
+  const handleRemoveModelFromCategory = async (bucket: TaskCategoryBucket, keyToRemove: string) => {
+    setBusyCategory(bucket.category);
+    try {
+      await onUpdateCategory(bucket.category, {
+        modelKeys: bucket.modelKeys.filter((k) => k !== keyToRemove),
+      });
+    } finally {
+      setBusyCategory(null);
+    }
+  };
+
+  const handleAddModelToCategory = async (bucket: TaskCategoryBucket, keyToAdd: string) => {
+    if (!keyToAdd || bucket.modelKeys.includes(keyToAdd)) return;
+    setBusyCategory(bucket.category);
+    try {
+      await onUpdateCategory(bucket.category, {
+        modelKeys: [...bucket.modelKeys, keyToAdd],
+      });
+    } finally {
+      setBusyCategory(null);
+    }
+  };
+
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
           <h1 className="text-xl font-semibold tracking-tight text-slate-100">
-            Routing &amp; Combos
+            Routing &amp; Task Categories
           </h1>
           <p className="mt-1 text-sm text-slate-400">
-            Build virtual model failover chains and configure humanized turn jitter &amp; anti-bot caps.
+            Auto-route requests with <code className="font-mono text-cyan-300">auto/smart</code> across task buckets, build virtual combos, and tune anti-bot caps.
           </p>
         </div>
-        <div className="flex items-center gap-2.5">
-          <button
-            type="button"
-            onClick={() => setShowNewCombo((v) => !v)}
-            className="inline-flex items-center gap-1.5 rounded-md border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800 whitespace-nowrap cursor-pointer"
-          >
-            <Plus className="h-3.5 w-3.5 text-blue-400" />
-            New Combo Alias
-          </button>
-          <button
-            type="button"
-            disabled={!dirtyCombos || savingCombos}
-            onClick={() => void handleSaveCombos()}
-            className={`inline-flex items-center gap-1.5 rounded-md px-3.5 py-1.5 text-xs font-semibold whitespace-nowrap cursor-pointer ${
-              dirtyCombos
-                ? "bg-blue-600 text-white hover:bg-blue-500"
-                : "border border-slate-800 bg-slate-900 text-slate-500 cursor-not-allowed"
-            }`}
-          >
-            <Save className="h-3.5 w-3.5" />
-            {savingCombos ? "Saving..." : dirtyCombos ? "Save Combos" : "Combos Synced"}
-          </button>
+
+        <div className="flex flex-wrap items-center gap-2.5">
+          <div className="inline-flex rounded-md border border-slate-800 bg-[#111827] p-1">
+            <button
+              type="button"
+              onClick={() => setActiveSubTab("categories")}
+              className={`inline-flex items-center gap-1.5 rounded px-3 py-1.5 text-xs font-medium whitespace-nowrap cursor-pointer ${
+                activeSubTab === "categories"
+                  ? "bg-blue-600 text-white"
+                  : "text-slate-300 hover:text-slate-100"
+              }`}
+            >
+              <Layers className="h-3.5 w-3.5" />
+              Task Category Routing
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveSubTab("combos")}
+              className={`rounded px-3 py-1.5 text-xs font-medium whitespace-nowrap cursor-pointer ${
+                activeSubTab === "combos"
+                  ? "bg-blue-600 text-white"
+                  : "text-slate-300 hover:text-slate-100"
+              }`}
+            >
+              Custom Combos &amp; Anti-Bot
+            </button>
+          </div>
+
+          {activeSubTab === "combos" && (
+            <>
+              <button
+                type="button"
+                onClick={() => setShowNewCombo((v) => !v)}
+                className="inline-flex items-center gap-1.5 rounded-md border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800 whitespace-nowrap cursor-pointer"
+              >
+                <Plus className="h-3.5 w-3.5 text-blue-400" />
+                New Combo Alias
+              </button>
+              <button
+                type="button"
+                disabled={!dirtyCombos || savingCombos}
+                onClick={() => void handleSaveCombos()}
+                className={`inline-flex items-center gap-1.5 rounded-md px-3.5 py-1.5 text-xs font-semibold whitespace-nowrap cursor-pointer ${
+                  dirtyCombos
+                    ? "bg-blue-600 text-white hover:bg-blue-500"
+                    : "border border-slate-800 bg-slate-900 text-slate-500 cursor-not-allowed"
+                }`}
+              >
+                <Save className="h-3.5 w-3.5" />
+                {savingCombos ? "Saving..." : dirtyCombos ? "Save Combos" : "Combos Synced"}
+              </button>
+            </>
+          )}
         </div>
       </div>
+
+      {activeSubTab === "categories" && (
+        <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+          {categories.map((bucket) => {
+            const availableToAdd = allDiscoveredModels.filter(
+              (item) => !bucket.modelKeys.includes(item.key),
+            );
+            const selectedAdd =
+              categoryAddSelection[bucket.category] &&
+              availableToAdd.some((a) => a.key === categoryAddSelection[bucket.category])
+                ? categoryAddSelection[bucket.category]
+                : availableToAdd[0]?.key ?? "";
+            const isBusy = busyCategory === bucket.category;
+
+            return (
+              <div
+                key={bucket.category}
+                className="rounded-lg border border-slate-800 bg-[#111827] p-5 flex flex-col justify-between space-y-4"
+              >
+                <div className="space-y-3">
+                  <div className="flex flex-wrap items-start justify-between gap-3 border-b border-slate-800 pb-3">
+                    <div>
+                      <div className="flex items-center gap-2">
+                        <h3 className="text-sm font-semibold text-slate-100">{bucket.label}</h3>
+                        <code className="font-mono text-[11px] text-cyan-300">
+                          auto/{bucket.category}
+                        </code>
+                      </div>
+                      <p className="mt-1 text-xs text-slate-400">{bucket.description}</p>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <label className="text-[11px] font-medium uppercase tracking-wider text-slate-400">
+                      Distribution Policy
+                    </label>
+                    <select
+                      disabled={isBusy}
+                      value={bucket.policy}
+                      onChange={(e) =>
+                        void handleCategoryPolicyChange(
+                          bucket.category,
+                          e.target.value as DistributionPolicy,
+                        )
+                      }
+                      className="rounded border border-slate-700 bg-[#0B101B] px-2.5 py-1.5 text-xs text-slate-100 focus:border-blue-500 focus:outline-none"
+                    >
+                      {POLICY_OPTIONS.map((opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <div className="text-[11px] font-medium uppercase tracking-wider text-slate-400">
+                      Assigned Models ({bucket.modelKeys.length})
+                    </div>
+                    {bucket.modelKeys.length === 0 ? (
+                      <div className="rounded border border-dashed border-slate-800 bg-[#0B101B] px-3 py-2.5 text-xs text-slate-500">
+                        No models assigned to this category yet.
+                      </div>
+                    ) : (
+                      <div className="space-y-1.5">
+                        {bucket.modelKeys.map((key) => {
+                          const sep = key.indexOf("::");
+                          const pid = sep > 0 ? key.slice(0, sep) : "";
+                          const mid = sep > 0 ? key.slice(sep + 2) : key;
+                          const prov = providers.find((p) => p.id === pid);
+                          const mod = prov?.discoveredModels?.find((m) => m.id === mid);
+                          const isHealthy =
+                            prov?.state === "HEALTHY" && (mod ? mod.isEnabled : true);
+
+                          return (
+                            <div
+                              key={key}
+                              className="flex items-center justify-between gap-2 rounded border border-slate-800 bg-[#0B101B] px-3 py-2 text-xs"
+                            >
+                              <div className="min-w-0">
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <span
+                                    className={`h-1.5 w-1.5 rounded-full shrink-0 ${
+                                      isHealthy ? "bg-emerald-400" : "bg-amber-400"
+                                    }`}
+                                  />
+                                  <code className="font-mono text-[11px] font-medium text-slate-100">
+                                    {mid}
+                                  </code>
+                                  <span className="font-mono text-[11px] text-slate-400">
+                                    {prov?.name ?? pid}
+                                  </span>
+                                </div>
+                              </div>
+
+                              <div className="flex items-center gap-3 shrink-0">
+                                <span className="font-mono text-[10px] text-slate-400 tabular-nums">
+                                  {mod?.stats.requestsLastHour ?? 0} 1h ·{" "}
+                                  {mod && !mod.isEnabled
+                                    ? "MODEL OFF"
+                                    : prov?.state ?? "UNKNOWN"}
+                                </span>
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() => void handleRemoveModelFromCategory(bucket, key)}
+                                  title="Remove from category"
+                                  className="rounded border border-slate-800 bg-slate-900 p-1 text-slate-400 hover:text-rose-300 cursor-pointer"
+                                >
+                                  <X className="h-3 w-3" />
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                {availableToAdd.length > 0 && (
+                  <div className="flex items-center gap-2 border-t border-slate-800/80 pt-3">
+                    <select
+                      value={selectedAdd}
+                      onChange={(e) =>
+                        setCategoryAddSelection((prev) => ({
+                          ...prev,
+                          [bucket.category]: e.target.value,
+                        }))
+                      }
+                      className="flex-1 min-w-0 rounded border border-slate-700 bg-[#0B101B] px-2.5 py-1.5 font-mono text-[11px] text-slate-200"
+                    >
+                      {availableToAdd.map((item) => (
+                        <option key={item.key} value={item.key}>
+                          {item.provider.name} · {item.model.id}
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      disabled={isBusy || !selectedAdd}
+                      onClick={() => void handleAddModelToCategory(bucket, selectedAdd)}
+                      className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-100 hover:bg-slate-800 whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      <Plus className="h-3.5 w-3.5 text-blue-400" />
+                      Add
+                    </button>
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {activeSubTab === "combos" && (
+        <>
 
       {showNewCombo && (
         <form
@@ -575,6 +826,8 @@ export const RoutingCombosPage: React.FC<RoutingCombosPageProps> = ({
           })}
         </div>
       </section>
+        </>
+      )}
     </div>
   );
 };

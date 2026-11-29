@@ -12,6 +12,7 @@ import {
   Plus,
   RefreshCw,
   RotateCcw,
+  ScanSearch,
   ShieldAlert,
   Stethoscope,
   Trash2,
@@ -58,6 +59,8 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
     Record<string, NonNullable<ProviderActionResponse["doctorChecks"]>>
   >({});
   const [keyDrawerProviderId, setKeyDrawerProviderId] = useState<string | null>(null);
+  const [discoveringProviderId, setDiscoveringProviderId] = useState<string | null>(null);
+  const [togglingModelKey, setTogglingModelKey] = useState<string | null>(null);
 
   // Add Gemini Key form
   const [newProjectLabel, setNewProjectLabel] = useState("");
@@ -98,6 +101,39 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
     const res = await onProviderAction(providerId, "run_doctor");
     if (res && res.doctorChecks) {
       setDoctorReports((prev) => ({ ...prev, [providerId]: res.doctorChecks! }));
+    }
+  };
+
+  const handleDiscoverModels = async (provider: AdminProvider) => {
+    setDiscoveringProviderId(provider.id);
+    try {
+      const res = await wmadapterClient.discoverModels(provider.id);
+      onNotify(
+        "ok",
+        `Discovered ${res.discovered.length} models on ${provider.name} (${res.newlyAddedCount} new)`,
+      );
+      await onRefresh();
+    } catch (err) {
+      onNotify("err", err instanceof Error ? err.message : "Model discovery failed");
+    } finally {
+      setDiscoveringProviderId(null);
+    }
+  };
+
+  const handleToggleModel = async (providerId: string, modelId: string) => {
+    const key = `${providerId}::${modelId}`;
+    setTogglingModelKey(key);
+    try {
+      const res = await wmadapterClient.toggleModelEnabled(providerId, modelId);
+      onNotify(
+        res.model.isEnabled ? "ok" : "warn",
+        `${res.model.isEnabled ? "Enabled" : "Disabled"} ${modelId} on ${providerId}`,
+      );
+      await onRefresh();
+    } catch (err) {
+      onNotify("err", err instanceof Error ? err.message : "Failed to toggle model");
+    } finally {
+      setTogglingModelKey(null);
     }
   };
 
@@ -257,23 +293,66 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
             />
           </div>
 
-          {/* Models & Metrics */}
-          <div className="flex flex-wrap items-center justify-between gap-3 border-y border-slate-800/80 py-2.5 text-xs">
-            <div className="flex flex-wrap items-center gap-1.5">
-              <span className="text-slate-400 mr-1">Models:</span>
-              {provider.models.map((m) => (
-                <code
-                  key={m}
-                  className="rounded border border-slate-800 bg-[#0B101B] px-1.5 py-0.5 font-mono text-[11px] text-slate-200"
-                >
-                  {m}
-                </code>
-              ))}
+          {/* Discovered Models & Metrics */}
+          <div className="space-y-2 border-y border-slate-800/80 py-3 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-[11px] font-medium uppercase tracking-wider text-slate-400">
+                Discovered Models ({provider.discoveredModels?.length ?? provider.models.length})
+              </span>
+              <div className="flex items-center gap-4 font-mono text-xs text-slate-300 tabular-nums">
+                <span>{provider.requestsToday} req today</span>
+                <span>{provider.avgLatencyMs}ms avg</span>
+              </div>
             </div>
-            <div className="flex items-center gap-4 font-mono text-xs text-slate-300 tabular-nums">
-              <span>{provider.requestsToday} req</span>
-              <span>{provider.avgLatencyMs}ms avg</span>
-            </div>
+
+            {provider.discoveredModels && provider.discoveredModels.length > 0 ? (
+              <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+                {provider.discoveredModels.map((m) => {
+                  const toggleKey = `${provider.id}::${m.id}`;
+                  const isToggling = togglingModelKey === toggleKey;
+                  return (
+                    <button
+                      key={m.id}
+                      type="button"
+                      disabled={isToggling}
+                      onClick={() => void handleToggleModel(provider.id, m.id)}
+                      title="Click to enable or disable model in Task Category Load Distributor"
+                      className={`flex items-center justify-between gap-2 rounded border px-2.5 py-1.5 text-left transition-colors cursor-pointer ${
+                        m.isEnabled
+                          ? "border-slate-800 bg-[#0B101B] hover:border-slate-700"
+                          : "border-slate-800/60 bg-[#080B12] opacity-55 hover:opacity-80"
+                      }`}
+                    >
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5">
+                          <span
+                            className={`h-1.5 w-1.5 rounded-full shrink-0 ${
+                              m.isEnabled ? "bg-emerald-400" : "bg-slate-600"
+                            }`}
+                          />
+                          <code className="truncate font-mono text-[11px] text-slate-100">
+                            {m.id}
+                          </code>
+                        </div>
+                        <div className="mt-0.5 truncate font-mono text-[10px] text-slate-400">
+                          {m.capabilities.join(" · ")}
+                        </div>
+                      </div>
+                      <div className="shrink-0 text-right font-mono text-[10px] tabular-nums">
+                        <div className={m.isEnabled ? "text-cyan-300" : "text-slate-500"}>
+                          {m.stats.requestsLastHour} 1h
+                        </div>
+                        <div className="text-slate-500">{m.stats.requestsToday} d</div>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            ) : (
+              <div className="flex flex-wrap items-center gap-2 font-mono text-[11px] text-slate-300">
+                {provider.models.join(" · ")}
+              </div>
+            )}
           </div>
 
           {/* 3-Layer Resilience */}
@@ -403,6 +482,20 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
             >
               <Stethoscope className="h-3.5 w-3.5 text-cyan-400" />
               Doctor
+            </button>
+
+            <button
+              type="button"
+              disabled={discoveringProviderId === provider.id}
+              onClick={() => void handleDiscoverModels(provider)}
+              className="inline-flex items-center gap-1.5 rounded border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800 whitespace-nowrap cursor-pointer"
+            >
+              <ScanSearch
+                className={`h-3.5 w-3.5 text-blue-400 ${
+                  discoveringProviderId === provider.id ? "animate-pulse" : ""
+                }`}
+              />
+              {discoveringProviderId === provider.id ? "Discovering..." : "Discover Models"}
             </button>
 
             {provider.kind === "browser_session" && (

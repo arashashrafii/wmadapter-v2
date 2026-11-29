@@ -13,6 +13,7 @@ import {
 import type {
   AdminOverviewResponse,
   AdminProvider,
+  DistributionStatsResponse,
   ProviderActionType,
 } from "../api/wmadapterClient";
 import {
@@ -24,6 +25,7 @@ import {
 
 interface OverviewPageProps {
   overview: AdminOverviewResponse | null;
+  distributionStats: DistributionStatsResponse | null;
   loading: boolean;
   busyProviderId: string | null;
   onProviderAction: (providerId: string, action: ProviderActionType) => Promise<void>;
@@ -34,6 +36,7 @@ interface OverviewPageProps {
 
 export const OverviewPage: React.FC<OverviewPageProps> = ({
   overview,
+  distributionStats,
   loading,
   busyProviderId,
   onProviderAction,
@@ -425,6 +428,87 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
           </div>
         </div>
       </div>
+
+      {/* Load Distribution Breakdown */}
+      {distributionStats && (
+        <div className="rounded-lg border border-slate-800 bg-[#111827]">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 px-5 py-3.5">
+            <div>
+              <h2 className="text-sm font-semibold text-slate-100">Load Distribution</h2>
+              <p className="text-xs text-slate-400">
+                Rolling 1h &amp; daily request balance across providers and task categories
+              </p>
+            </div>
+            <div className="flex items-center gap-4 font-mono text-xs text-slate-300 tabular-nums">
+              <span>{distributionStats.totalRequestsLastHour} req (1h)</span>
+              <span>{distributionStats.totalRequestsToday} req (today)</span>
+              <button
+                type="button"
+                onClick={() => onNavigate("routing")}
+                className="font-sans font-medium text-blue-400 hover:text-blue-300 cursor-pointer whitespace-nowrap"
+              >
+                Configure Task Buckets →
+              </button>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 gap-6 p-5 lg:grid-cols-2">
+            {/* By Provider Share */}
+            <div className="space-y-3">
+              <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                Provider Share
+              </div>
+              <div className="space-y-2.5">
+                {distributionStats.byProvider.map((row) => (
+                  <div key={row.providerId} className="space-y-1">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="font-medium text-slate-200">{row.name}</span>
+                      <span className="font-mono text-[11px] text-slate-400 tabular-nums">
+                        {row.requestsLastHour} 1h · {row.requestsToday} today ·{" "}
+                        <span className="text-cyan-300">{row.sharePct}%</span>
+                      </span>
+                    </div>
+                    <div className="h-2 w-full rounded bg-slate-800/90 overflow-hidden">
+                      <div
+                        className="h-full rounded bg-blue-500 transition-all duration-300"
+                        style={{ width: `${Math.max(row.sharePct, row.requestsToday > 0 ? 4 : 0)}%` }}
+                      />
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            {/* By Task Category */}
+            <div className="space-y-3">
+              <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                Task Category Breakdown
+              </div>
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                {distributionStats.byCategory.map((cat) => (
+                  <div
+                    key={cat.category}
+                    className="rounded border border-slate-800 bg-[#0B101B] px-3 py-2.5 space-y-1"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-medium text-slate-200">{cat.label}</span>
+                      <span className="font-mono text-[10px] text-emerald-400 tabular-nums">
+                        {cat.healthyModels}/{cat.totalModels} ready
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between font-mono text-[11px] text-slate-400 tabular-nums">
+                      <span>{cat.policy}</span>
+                      <span className="text-slate-200">
+                        {cat.requestsLastHour} 1h · {cat.requestsToday} d
+                      </span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

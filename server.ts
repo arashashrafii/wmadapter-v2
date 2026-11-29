@@ -42,13 +42,16 @@ import { createAutoBrowserDriver, SimulatedBrowserDriver } from "./src/server/br
 import { detectClientFromHeaders } from "./src/server/providersV2";
 import { ResilienceManager } from "./src/server/resilience";
 import { type RoutedExecutionResult, SmartGatewayRouter } from "./src/server/routerV2";
+import { classifyTask } from "./src/server/routing/taskClassifier";
 import {
   buildMaskedKeyRecord,
+  type DistributionPolicy,
   FileStoreRepository,
   type LogCategory,
   type StoreSettings,
   type StoredAntiBotConfig,
   type StoredCombo,
+  type TaskCategory,
 } from "./src/server/store";
 
 const config = loadConfig();
@@ -499,7 +502,12 @@ app.post("/admin/providers/:id/action", async (req, res) => {
     });
     resilience.resumeProvider("gemini_api");
     store.appendLog("info", "gemini_api", "api_key_added", `Added project key (${maskSecret(rawKey)})`);
-    return res.json({ ok: true, message: "Gemini API key added to pool (encrypted at rest)" });
+    const discovery = await gatewayRouter.discovery.discoverForProvider("gemini_api").catch(() => null);
+    return res.json({
+      ok: true,
+      message: "Gemini API key added to pool (encrypted at rest)",
+      discoveredCount: discovery?.discovered.length ?? 0,
+    });
   }
 
   if (action === "remove_api_key" && payload.keyId) {
@@ -682,7 +690,7 @@ app.get("/admin/providers/:id/storage-state", (req, res) => {
   res.json({ storageStateJson: stateJson });
 });
 
-app.post("/admin/providers/:id/storage-state", (req, res) => {
+app.post("/admin/providers/:id/storage-state", async (req, res) => {
   const providerId = req.params.id as "deepseek_web" | "qwen_web" | "ai_studio_web";
   const wp = store.get().webProviders[providerId];
   if (!wp) throw new HttpError(404, `Unknown browser provider: ${providerId}`);
@@ -698,10 +706,98 @@ app.post("/admin/providers/:id/storage-state", (req, res) => {
   });
   resilience.resumeProvider(providerId);
   store.appendLog("info", providerId, "storage_state_imported", `Encrypted storageState imported for ${providerId}`);
-  res.json({ ok: true });
+  const discovery = await gatewayRouter.discovery.discoverForProvider(providerId).catch(() => null);
+  res.json({ ok: true, discoveredCount: discovery?.discovered.length ?? 0 });
 });
 
-app.post("/admin/custom-apis", (req, res) => {
+app.post("/admin/providers/:id/discover", async (req, res) => {
+  const providerId = String(req.params.id ?? "").trim();
+  if (!providerId) throw new HttpError(400, "Provider id is required");
+  try {
+    const result = await gatewayRouter.discovery.discoverForProvider(providerId);
+    res.json({ ok: true, ...result });
+  } catch (err) {
+    throw new HttpError(404, err instanceof Error ? err.message : `Discovery failed for ${providerId}`);
+  }
+});
+
+app.post("/admin/providers/:id/models/:modelId/toggle", (req, res) => {
+  const providerId = String(req.params.id ?? "").trim();
+  const modelId = String(req.params.modelId ?? "").trim();
+  try {
+    const model = gatewayRouter.discovery.toggleModelEnabled(providerId, modelId);
+    res.json({ ok: true, model });
+  } catch (err) {
+    throw new HttpError(404, err instanceof Error ? err.message : "Model not found");
+  }
+});
+
+app.get("/admin/categories", (_req, res) => {
+  const cats = store.get().categories;
+  res.json({
+    categories: Object.values(cats),
+    distribution: gatewayRouter.loadDistributor.getDistributionStats(),
+  });
+});
+
+app.put("/admin/categories/:category", (req, res) => {
+  const category = String(req.params.category ?? "").trim() as TaskCategory;
+  const data = store.get();
+  if (!(category in data.categories)) {
+    throw new HttpError(404, `Unknown task category: ${category}`);
+  }
+
+  const body = (req.body ?? {}) as {
+    policy?: DistributionPolicy;
+    modelKeys?: string[];
+  };
+
+  const validPolicies = new Set<DistributionPolicy>([
+    "least-loaded",
+    "sticky-spillover",
+    "round-robin",
+    "api-first-then-web",
+  ]);
+  if (body.policy && !validPolicies.has(body.policy)) {
+    throw new HttpError(400, `Invalid distribution policy: ${body.policy}`);
+  }
+
+  store.update((draft) => {
+    const bucket = draft.categories[category];
+    if (body.policy) {
+      bucket.policy = body.policy;
+    }
+    if (Array.isArray(body.modelKeys)) {
+      const normalized = Array.from(
+        new Set(body.modelKeys.map((k) => String(k).trim()).filter((k) => k.includes("::"))),
+      );
+      bucket.modelKeys = normalized;
+      bucket.manualOverride = true;
+
+      // Track user removals so future discovery passes do not re-inject excluded models
+      const matchingNaturalKeys = draft.discoveredModels
+        .filter((m) => m.capabilities.includes(category))
+        .map((m) => `${m.providerId}::${m.id}`);
+      bucket.excludedKeys = matchingNaturalKeys.filter((k) => !normalized.includes(k));
+    }
+  });
+
+  store.appendLog(
+    "info",
+    "router",
+    "category_updated",
+    `Updated task category '${category}' (policy=${store.get().categories[category].policy}, models=${store.get().categories[category].modelKeys.length})`,
+    { taskCategory: category },
+  );
+
+  res.json({ ok: true, category: store.get().categories[category] });
+});
+
+app.get("/admin/distribution-stats", (_req, res) => {
+  res.json(gatewayRouter.loadDistributor.getDistributionStats());
+});
+
+app.post("/admin/custom-apis", async (req, res) => {
   const body = (req.body ?? {}) as {
     name?: string;
     baseUrl?: string;
@@ -736,13 +832,19 @@ app.post("/admin/custom-apis", (req, res) => {
     });
   });
   store.appendLog("info", id, "custom_api_added", `Added Custom OpenAI-Compatible provider ${name} (${baseUrl})`);
+  await gatewayRouter.discovery.discoverForProvider(id).catch(() => null);
   res.json({ ok: true, id });
 });
 
 app.delete("/admin/custom-apis/:id", (req, res) => {
-  const id = req.params.id;
+  const id = String(req.params.id ?? "");
   store.update((draft) => {
     draft.customApis = draft.customApis.filter((c) => c.id !== id);
+    draft.discoveredModels = draft.discoveredModels.filter((m) => m.providerId !== id);
+    for (const cat of Object.values(draft.categories)) {
+      cat.modelKeys = cat.modelKeys.filter((k) => !k.startsWith(`${id}::`));
+      cat.excludedKeys = cat.excludedKeys.filter((k) => !k.startsWith(`${id}::`));
+    }
   });
   store.appendLog("warning", id, "custom_api_removed", `Removed custom provider ${id}`);
   res.json({ ok: true });
@@ -869,8 +971,10 @@ app.post("/admin/playground/chat", async (req, res) => {
     model?: string;
     prompt?: string;
     enableTestTool?: boolean;
+    taskHeader?: string;
+    conversationId?: string;
   };
-  const model = String(body.model ?? "auto/coding-free");
+  const model = String(body.model ?? "auto/smart");
   const prompt = String(body.prompt ?? "").trim();
   if (!prompt) throw new HttpError(400, "Prompt is required");
 
@@ -903,7 +1007,8 @@ app.post("/admin/playground/chat", async (req, res) => {
       stream: false,
     },
     structuredOutput: null,
-    conversationId: `playground:${Date.now()}`,
+    conversationId: body.conversationId || `playground:${Date.now()}`,
+    taskHeader: body.taskHeader || null,
   });
 
   res.json({
@@ -912,6 +1017,8 @@ app.post("/admin/playground/chat", async (req, res) => {
     resolvedProvider: execRes.resolvedProvider,
     resolvedModel: execRes.resolvedModel,
     latencyMs: execRes.latencyMs,
+    classification: execRes.classification,
+    distributionPolicy: execRes.distributionPolicy,
     fallbackHops: execRes.fallbackHops,
     content: execRes.result.content ?? "",
     toolCalls: execRes.result.tool_calls ?? null,
@@ -970,6 +1077,9 @@ async function handleChatCompletion(req: Request, res: Response, payload: ChatRe
     (typeof req.headers["x-wmadapter-request-key"] === "string" && req.headers["x-wmadapter-request-key"]) ||
     null;
 
+  const taskHeader =
+    typeof req.headers["x-wmadapter-task"] === "string" ? req.headers["x-wmadapter-task"] : null;
+
   let job: InferenceJob<RoutedExecutionResult>;
   try {
     const createdJob = inferenceJobs.create<RoutedExecutionResult>(
@@ -985,6 +1095,14 @@ async function handleChatCompletion(req: Request, res: Response, payload: ChatRe
             result: { content: localTitle(payload.messages), finish_reason: "stop" },
             latencyMs: 1,
             fallbackHops: [],
+            classification: classifyTask({
+              requestedModel: model,
+              messages: payload.messages,
+              client,
+              endpoint: "chat",
+              taskHeader,
+            }),
+            distributionPolicy: null,
             budget: { promptChars: 0, budgetChars: null, truncatedChars: 0 },
           };
         }
@@ -995,6 +1113,7 @@ async function handleChatCompletion(req: Request, res: Response, payload: ChatRe
           chat: { ...payload, model },
           structuredOutput,
           conversationId,
+          taskHeader,
         });
         if (structuredOutput) {
           validateStructuredOutput(exec.result.content ?? "", structuredOutput);
@@ -1137,6 +1256,8 @@ app.post("/v1/completions", async (req, res) => {
     throw new HttpError(400, "Legacy completions prompt must be a string");
   }
   const model = typeof body.model === "string" ? body.model : "auto/coding-free";
+  const taskHeader =
+    typeof req.headers["x-wmadapter-task"] === "string" ? req.headers["x-wmadapter-task"] : null;
   const exec = await gatewayRouter.executeChat({
     jobId: `cmpl-${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`,
     idempotencyKey: null,
@@ -1144,6 +1265,7 @@ app.post("/v1/completions", async (req, res) => {
     chat: { model, messages: [{ role: "user", content: body.prompt }], stream: false },
     structuredOutput: null,
     conversationId: `cmpl:${Date.now()}`,
+    taskHeader,
   });
   res.json({
     id: exec.jobId,
@@ -1183,6 +1305,8 @@ app.post("/v1/responses", async (req, res) => {
   }
   if (!conversationId) conversationId = `resp-${crypto.randomUUID().replace(/-/g, "")}`;
 
+  const taskHeader =
+    typeof req.headers["x-wmadapter-task"] === "string" ? req.headers["x-wmadapter-task"] : null;
   const exec = await gatewayRouter.executeChat({
     jobId: `resp_${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`,
     idempotencyKey: null,
@@ -1190,6 +1314,7 @@ app.post("/v1/responses", async (req, res) => {
     chat: { model, messages: [{ role: "user", content: body.input }], stream: false },
     structuredOutput: null,
     conversationId,
+    taskHeader,
   });
   responseState.remember(exec.jobId, conversationId);
   const text = exec.result.content ?? "";
@@ -1225,10 +1350,33 @@ async function handleImages(req: Request, res: Response) {
     });
     qwenImageAspectForSize(normalizedSize);
   }
-  const wp = store.get().webProviders.qwen_web;
+  const dist = gatewayRouter.loadDistributor.selectCandidatesForCategory("image_gen", "images");
+  const chosen = dist.candidates[0];
+  const targetProvider =
+    (chosen?.providerId as "deepseek_web" | "qwen_web" | "ai_studio_web" | undefined) ?? "qwen_web";
+  const targetModel = chosen?.modelId ?? model;
+  const wp = store.get().webProviders[targetProvider] ?? store.get().webProviders.qwen_web;
+  const started = Date.now();
   const { buffer, mimeType } = await gatewayRouter.getBrowserDriver().generateImage(wp, prompt);
+  const latencyMs = Date.now() - started;
+  gatewayRouter.loadDistributor.recordModelExecution(
+    wp.id,
+    targetModel,
+    latencyMs,
+    true,
+    "images",
+    "image_gen",
+  );
+  store.appendLog(
+    "info",
+    wp.id,
+    "image_generated",
+    `Image generation [image_gen] -> ${wp.id}/${targetModel} (${latencyMs}ms)`,
+    { taskCategory: "image_gen", resolvedModel: targetModel },
+  );
   res.json({
     created: Math.floor(Date.now() / 1000),
+    model: targetModel,
     data: [{ b64_json: buffer.toString("base64"), mime_type: mimeType }],
   });
 }
@@ -1323,7 +1471,14 @@ wsBrowserAuth.on("connection", async (ws: WebSocket, _req: http.IncomingMessage,
           "remote_browser_auth_saved",
           `Interactive remote browser auth saved storageState & resumed ${providerId}`,
         );
-        ws.send(JSON.stringify({ type: "saved", ok: true }));
+        const discovery = await gatewayRouter.discovery.discoverForProvider(providerId).catch(() => null);
+        ws.send(
+          JSON.stringify({
+            type: "saved",
+            ok: true,
+            discoveredCount: discovery?.discovered.length ?? 0,
+          }),
+        );
       }
     } catch (err) {
       ws.send(

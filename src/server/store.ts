@@ -12,6 +12,50 @@ import {
 export type ProviderKind = "official_api_pool" | "custom_openai_api" | "browser_session";
 export type TosRiskClass = "safe" | "experimental/web";
 
+export type ModelCapability =
+  | "coding"
+  | "reasoning"
+  | "research"
+  | "fast"
+  | "vision"
+  | "image_gen";
+
+export type TaskCategory = ModelCapability;
+
+export type DistributionPolicy =
+  | "least-loaded"
+  | "sticky-spillover"
+  | "round-robin"
+  | "api-first-then-web";
+
+export interface DiscoveredModelRecord {
+  id: string;
+  displayName: string;
+  providerId: string;
+  capabilities: ModelCapability[];
+  tosRisk: TosRiskClass;
+  isEnabled: boolean;
+  source: "discovered" | "builtin";
+  lastDiscoveredAt: string;
+  stats: {
+    requestsLastHour: number;
+    requestsLastHourResetAt: number;
+    requestsToday: number;
+    consecutiveTurns: number;
+    avgLatencyMs: number;
+  };
+}
+
+export interface TaskCategoryBucket {
+  category: TaskCategory;
+  label: string;
+  description: string;
+  policy: DistributionPolicy;
+  modelKeys: string[]; // `${providerId}::${modelId}`
+  excludedKeys: string[];
+  manualOverride: boolean;
+}
+
 export interface StoredGeminiKey {
   id: string;
   projectLabel: string;
@@ -109,6 +153,8 @@ export interface StoredLogEntry {
   providerId: string;
   eventCode: string;
   message: string;
+  taskCategory?: TaskCategory;
+  resolvedModel?: string;
 }
 
 export interface StoreSettings {
@@ -148,6 +194,8 @@ export interface WMAdapterStoreData {
   customApis: StoredCustomApiProvider[];
   webProviders: Record<"deepseek_web" | "qwen_web" | "ai_studio_web", StoredWebProviderConfig>;
   combos: StoredCombo[];
+  discoveredModels: DiscoveredModelRecord[];
+  categories: Record<TaskCategory, TaskCategoryBucket>;
   settings: StoreSettings;
   logs: StoredLogEntry[];
   hourlyTraffic: Array<{
@@ -166,16 +214,161 @@ export interface StoreRepository {
     providerId: string,
     eventCode: string,
     message: string,
+    extra?: { taskCategory?: TaskCategory; resolvedModel?: string },
   ): void;
   getGatewayApiKeyPlaintext(): string;
   exportBackup(): Record<string, unknown>;
   restoreBackup(raw: Record<string, unknown>): WMAdapterStoreData;
 }
 
+export function inferCapabilitiesFromModelId(modelId: string): ModelCapability[] {
+  const m = modelId.toLowerCase();
+  const caps = new Set<ModelCapability>();
+  if (m.includes("image") || m.includes("imagen") || m.includes("flux")) {
+    caps.add("image_gen");
+    return [...caps];
+  }
+  if (m.includes("vl") || m.includes("vision") || m.includes("omni")) {
+    caps.add("vision");
+  }
+  if (m.includes("reason") || m.includes("r1") || m.includes("pro") || m.includes("hydrogen") || m.includes("max")) {
+    caps.add("reasoning");
+  }
+  if (m.includes("code") || m.includes("chat") || m.includes("hydrogen") || m.includes("flash") || m.includes("max") || m.includes("plus")) {
+    caps.add("coding");
+  }
+  if (m.includes("flash") || m.includes("lite") || m.includes("mini") || m.includes("turbo") || m.includes("haiku")) {
+    caps.add("fast");
+  }
+  if (m.includes("chat") || m.includes("plus") || m.includes("pro") || m.includes("hydrogen") || m.includes("flash") || m.includes("max")) {
+    caps.add("research");
+  }
+  if (caps.size === 0) {
+    caps.add("coding");
+    caps.add("research");
+    caps.add("fast");
+  }
+  return [...caps];
+}
+
+export function createDefaultDiscoveredModels(): DiscoveredModelRecord[] {
+  const nowIso = new Date().toISOString();
+  const nowMs = Date.now();
+  const mk = (
+    providerId: string,
+    id: string,
+    displayName: string,
+    capabilities: ModelCapability[],
+    tosRisk: TosRiskClass,
+    avgLatencyMs: number,
+  ): DiscoveredModelRecord => ({
+    id,
+    displayName,
+    providerId,
+    capabilities,
+    tosRisk,
+    isEnabled: true,
+    source: "builtin",
+    lastDiscoveredAt: nowIso,
+    stats: {
+      requestsLastHour: 0,
+      requestsLastHourResetAt: nowMs,
+      requestsToday: 0,
+      consecutiveTurns: 0,
+      avgLatencyMs,
+    },
+  });
+
+  return [
+    mk("gemini_api", "gemini-4-hydrogen", "Gemini 4 Hydrogen (Free API)", ["coding", "reasoning", "research", "vision"], "safe", 520),
+    mk("gemini_api", "gemini-3.8-flash", "Gemini 3.8 Flash (Free API)", ["coding", "fast", "research", "vision"], "safe", 340),
+    mk("gemini_api", "gemini-3.6-flash", "Gemini 3.6 Flash (Free API)", ["fast", "research"], "safe", 290),
+    mk("gemini_api", "gemini-3.5-flash-lite", "Gemini 3.5 Flash Lite (Free API)", ["fast"], "safe", 210),
+
+    mk("deepseek_web", "deepseek-chat", "DeepSeek V3 Chat (Web)", ["coding", "research", "fast"], "experimental/web", 2400),
+    mk("deepseek_web", "deepseek-reasoner", "DeepSeek R1 Reasoner (Web)", ["reasoning", "coding"], "experimental/web", 3600),
+
+    mk("qwen_web", "qwen3.8-max", "Qwen 3.8 Max (Web)", ["coding", "reasoning", "research"], "experimental/web", 2800),
+    mk("qwen_web", "qwen3.7-plus", "Qwen 3.7 Plus (Web)", ["coding", "research", "fast"], "experimental/web", 2200),
+    mk("qwen_web", "qwen3.8-omni-flash", "Qwen 3.8 Omni Flash (Web)", ["vision", "fast", "research"], "experimental/web", 1900),
+    mk("qwen_web", "qwen-image-3.0", "Qwen Image 3.0 (Web)", ["image_gen"], "experimental/web", 4500),
+
+    mk("ai_studio_web", "gemini-4-hydrogen-web", "Gemini 4 Hydrogen (AI Studio Web)", ["coding", "reasoning", "vision"], "experimental/web", 2600),
+    mk("ai_studio_web", "gemini-3.8-pro-web", "Gemini 3.8 Pro (AI Studio Web)", ["reasoning", "research", "vision"], "experimental/web", 2900),
+  ];
+}
+
+export function createDefaultCategories(
+  models: DiscoveredModelRecord[] = createDefaultDiscoveredModels(),
+): Record<TaskCategory, TaskCategoryBucket> {
+  const keysFor = (cat: TaskCategory) =>
+    models
+      .filter((m) => m.capabilities.includes(cat))
+      .map((m) => `${m.providerId}::${m.id}`);
+
+  return {
+    coding: {
+      category: "coding",
+      label: "Coding & Tools",
+      description: "Tool-calling agent loops, code patches, diffs, file path debugging.",
+      policy: "sticky-spillover",
+      modelKeys: keysFor("coding"),
+      excludedKeys: [],
+      manualOverride: false,
+    },
+    reasoning: {
+      category: "reasoning",
+      label: "Deep Reasoning",
+      description: "Architecture design, complex multi-step planning, math & logic.",
+      policy: "api-first-then-web",
+      modelKeys: keysFor("reasoning"),
+      excludedKeys: [],
+      manualOverride: false,
+    },
+    research: {
+      category: "research",
+      label: "Research & Search",
+      description: "Summarization, documentation analysis, and comparative synthesis.",
+      policy: "least-loaded",
+      modelKeys: keysFor("research"),
+      excludedKeys: [],
+      manualOverride: false,
+    },
+    fast: {
+      category: "fast",
+      label: "Fast / Light",
+      description: "Short queries, quick rewrites, and lightweight conversational turns.",
+      policy: "least-loaded",
+      modelKeys: keysFor("fast"),
+      excludedKeys: [],
+      manualOverride: false,
+    },
+    vision: {
+      category: "vision",
+      label: "Vision & Multimodal",
+      description: "Requests containing screenshot attachments, UI mockups, or images.",
+      policy: "api-first-then-web",
+      modelKeys: keysFor("vision"),
+      excludedKeys: [],
+      manualOverride: false,
+    },
+    image_gen: {
+      category: "image_gen",
+      label: "Image Gen",
+      description: "Image generation requests routed to /v1/images/generations.",
+      policy: "least-loaded",
+      modelKeys: keysFor("image_gen"),
+      excludedKeys: [],
+      manualOverride: false,
+    },
+  };
+}
+
 function createInitialStore(): WMAdapterStoreData {
   const profilesRoot = getProfilesDir();
   const initialGatewayKey =
     process.env.WMADAPTER_API_KEY?.trim() || generateGatewayApiKey();
+  const defaultDiscovered = createDefaultDiscoveredModels();
 
   return {
     version: 2,
@@ -223,7 +416,6 @@ function createInitialStore(): WMAdapterStoreData {
         enabled: true,
         loginUrl: "https://chat.qwen.ai/",
         models: [
-          "qwen-chat",
           "qwen3.7-plus",
           "qwen3.8-max",
           "qwen3.8-omni-flash",
@@ -337,6 +529,8 @@ function createInitialStore(): WMAdapterStoreData {
         ],
       },
     ],
+    discoveredModels: defaultDiscovered,
+    categories: createDefaultCategories(defaultDiscovered),
     settings: {
       streamHeartbeatSeconds: 5,
       streamWatchdogSeconds: 900,
@@ -364,7 +558,7 @@ function createInitialStore(): WMAdapterStoreData {
         category: "info",
         providerId: "gateway",
         eventCode: "v2_store_initialized",
-        message: "WMAdapter v2 atomic JSON store initialized with AES-256-GCM secret vault",
+        message: "WMAdapter v2 atomic JSON store initialized with Auto-Discovery & Task Category Router",
       },
     ],
     hourlyTraffic: [
@@ -389,12 +583,33 @@ export class FileStoreRepository implements StoreRepository {
         const parsed = JSON.parse(raw) as Partial<WMAdapterStoreData>;
         if (parsed && parsed.version === 2) {
           const base = createInitialStore();
+          const discoveredModels =
+            Array.isArray(parsed.discoveredModels) && parsed.discoveredModels.length > 0
+              ? parsed.discoveredModels
+              : base.discoveredModels;
+          const defaultCats = createDefaultCategories(discoveredModels);
+          const mergedCats = { ...defaultCats };
+          if (parsed.categories && typeof parsed.categories === "object") {
+            for (const catKey of Object.keys(defaultCats) as TaskCategory[]) {
+              const incoming = (parsed.categories as Partial<Record<TaskCategory, TaskCategoryBucket>>)[catKey];
+              if (incoming) {
+                mergedCats[catKey] = {
+                  ...defaultCats[catKey],
+                  ...incoming,
+                  modelKeys: Array.isArray(incoming.modelKeys) ? incoming.modelKeys : defaultCats[catKey].modelKeys,
+                  excludedKeys: Array.isArray(incoming.excludedKeys) ? incoming.excludedKeys : [],
+                };
+              }
+            }
+          }
           return {
             ...base,
             ...parsed,
             auth: { ...base.auth, ...(parsed.auth ?? {}) },
             geminiPool: { ...base.geminiPool, ...(parsed.geminiPool ?? {}) },
             webProviders: { ...base.webProviders, ...(parsed.webProviders ?? {}) },
+            discoveredModels,
+            categories: mergedCats,
             settings: {
               ...base.settings,
               ...(parsed.settings ?? {}),
@@ -442,6 +657,7 @@ export class FileStoreRepository implements StoreRepository {
     providerId: string,
     eventCode: string,
     message: string,
+    extra?: { taskCategory?: TaskCategory; resolvedModel?: string },
   ): void {
     this.update((draft) => {
       draft.logs.unshift({
@@ -451,6 +667,8 @@ export class FileStoreRepository implements StoreRepository {
         providerId,
         eventCode,
         message,
+        ...(extra?.taskCategory ? { taskCategory: extra.taskCategory } : {}),
+        ...(extra?.resolvedModel ? { resolvedModel: extra.resolvedModel } : {}),
       });
       if (draft.logs.length > 500) {
         draft.logs.length = 500;
@@ -465,11 +683,12 @@ export class FileStoreRepository implements StoreRepository {
   }
 
   exportBackup(): Record<string, unknown> {
-    // Export sanitized backup (secrets masked unless explicitly exported separately)
     return {
       exportedAt: new Date().toISOString(),
       version: 2,
       combos: this.data.combos,
+      discoveredModels: this.data.discoveredModels,
+      categories: this.data.categories,
       settings: this.data.settings,
       geminiPool: {
         enabled: this.data.geminiPool.enabled,
@@ -510,6 +729,12 @@ export class FileStoreRepository implements StoreRepository {
     return this.update((draft) => {
       if (Array.isArray(raw.combos)) {
         draft.combos = raw.combos as StoredCombo[];
+      }
+      if (Array.isArray(raw.discoveredModels)) {
+        draft.discoveredModels = raw.discoveredModels as DiscoveredModelRecord[];
+      }
+      if (raw.categories && typeof raw.categories === "object") {
+        draft.categories = raw.categories as Record<TaskCategory, TaskCategoryBucket>;
       }
       if (raw.settings && typeof raw.settings === "object") {
         const s = raw.settings as Partial<StoreSettings>;

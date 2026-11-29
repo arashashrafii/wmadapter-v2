@@ -160,10 +160,16 @@ export const LiveQueuePage: React.FC<LiveQueuePageProps> = ({
                         {job.client}
                       </td>
                       <td className="px-4 py-3">
-                        <div className="font-mono text-xs text-cyan-300">{job.model}</div>
+                        <div className="font-mono text-xs text-cyan-300">
+                          {job.model}
+                          {job.resolvedModel && job.resolvedModel !== job.model
+                            ? ` → ${job.resolvedModel}`
+                            : ""}
+                        </div>
                         <div className="mt-0.5 font-mono text-[11px] text-slate-500">
                           via {job.providerId}
-                          {job.comboAlias ? ` · combo` : ""}
+                          {job.taskCategory ? ` · ${job.taskCategory}` : ""}
+                          {job.distributionPolicy ? ` (${job.distributionPolicy})` : ""}
                         </div>
                       </td>
                       <td className="px-4 py-3">
@@ -238,8 +244,21 @@ export const LiveQueuePage: React.FC<LiveQueuePageProps> = ({
                   />
                 </div>
                 <div className="mt-1 font-mono text-xs text-slate-400">
-                  {inspectedJob.client} → {inspectedJob.model} ({inspectedJob.providerId})
+                  {inspectedJob.client} → {inspectedJob.model}
+                  {inspectedJob.resolvedModel ? ` / ${inspectedJob.resolvedModel}` : ""} (
+                  {inspectedJob.providerId})
                 </div>
+                {inspectedJob.taskCategory && (
+                  <div className="mt-1 font-mono text-[11px] text-cyan-300">
+                    Category: {inspectedJob.taskCategory}
+                    {inspectedJob.classificationReason
+                      ? ` (${inspectedJob.classificationReason})`
+                      : ""}
+                    {inspectedJob.distributionPolicy
+                      ? ` · ${inspectedJob.distributionPolicy}`
+                      : ""}
+                  </div>
+                )}
               </div>
               <button
                 type="button"
