@@ -1,0 +1,27 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "commonjs",
+    "outDir": "dist",
+    "rootDir": ".",
+    "strict": true,
+    "esModuleInterop": true,
+    "skipLibCheck": true,
+    "forceConsistentCasingInFileNames": true,
+    "resolveJsonModule": true,
+    "sourceMap": true
+  },
+  "include": [
+    "server.ts",
+    "src/config.ts",
+    "src/contract.ts",
+    "src/jobs.ts",
+    "src/providers.ts",
+    "src/scheduler.ts",
+    "src/security.ts",
+    "src/state.ts",
+    "src/validation.ts",
+    "src/server/**/*.ts"
+  ],
+  "exclude": ["node_modules", "dist", "e2e"]
+}

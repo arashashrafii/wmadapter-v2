@@ -1,0 +1,25 @@
+services:
+  wmadapter:
+    build: .
+    container_name: wmadapter-v2
+    restart: unless-stopped
+    ports:
+      # Map external port (3000 or 11555) to container port 3000
+      - "3000:3000"
+      # - "11555:3000"
+    environment:
+      NODE_ENV: production
+      PORT: "3000"
+      HOST: "0.0.0.0"
+      WMADAPTER_DATA_DIR: /app/data
+      WMADAPTER_PROFILES_DIR: /app/profiles
+      # Set a 32+ char master key in .env on your VPS, or omit to auto-generate /app/data/.master.key
+      WMADAPTER_MASTER_KEY: ${WMADAPTER_MASTER_KEY:-}
+      WMADAPTER_SESSION_SECRET: ${WMADAPTER_SESSION_SECRET:-}
+      # Optional headless overrides (if omitted, configured via First-Run UI Onboarding Wizard)
+      WMADAPTER_ADMIN_PASSWORD: ${WMADAPTER_ADMIN_PASSWORD:-}
+      WMADAPTER_API_KEY: ${WMADAPTER_API_KEY:-}
+    volumes:
+      - ./data:/app/data
+      - ./profiles:/app/profiles
+    shm_size: "1gb"

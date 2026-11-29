@@ -1,0 +1,68 @@
+server:
+  host: 127.0.0.1
+  port: 11556
+  api_key: null
+  async_job_retention_ms: 3600000
+browser:
+  mode: managed
+  headless: true
+  profile_dir: /tmp/opencode/wmadapter-test/profiles/deepseek
+  executable_path: /usr/bin/google-chrome
+  cdp_endpoint: null
+  restart_retries: 1
+  max_pages: 2
+  idle_timeout_ms: 60000
+deepseek:
+  transport: web
+  chat_url: https://chat.deepseek.com/
+  timeout_ms: 180000
+  recovery_timeout_ms: 120000
+  recovery_enabled: true
+  recovery_max_attempts: 2
+  recovery_backoff_base_ms: 250
+  recovery_backoff_max_ms: 5000
+  login_timeout_ms: 30000
+  system_prompt: Absolute mode. Answer briefly. No fluff, no hedging, no follow-up
+    questions unless required.
+  proxy: null
+qwen:
+  chat_url: https://chat.qwen.ai/auth
+  auth: google
+  profile_dir: /tmp/opencode/wmadapter-test/profiles/qwen
+  headless: true
+  timeout_ms: 180000
+  recovery_timeout_ms: 120000
+  recovery_enabled: true
+  recovery_max_attempts: 2
+  recovery_backoff_base_ms: 250
+  recovery_backoff_max_ms: 5000
+  models:
+  - qwen-chat
+  - qwen3.7-plus
+  - qwen3.8-max
+  - qwen3.8-omni-flash
+  image_generation_verified: false
+  image_generation_verified_models: null
+  proxy: http://localhost:2080
+providers:
+  default: qwen
+  enabled:
+  - qwen
+  enabled_models:
+  - qwen-chat
+  - qwen3.7-plus
+  - qwen3.8-max
+  - qwen3.8-omni-flash
+  queue_capacity: 32
+  queue_wait_timeout_ms: 30000
+limits:
+  max_input_chars: null
+  max_output_chars: null
+  context_budget_chars: 24000
+  context_budget_profiles:
+    deepseek-chat: 48000
+logging:
+  level: INFO
+  file: /tmp/opencode/wmadapter-test/wmadapter-test.log
+  max_bytes: 1000000
+  backup_count: 3

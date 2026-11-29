@@ -1,0 +1,581 @@
+import React, { useCallback, useEffect, useState } from "react";
+import {
+  Activity,
+  CheckCircle2,
+  Cpu,
+  FileCode2,
+  GitFork,
+  LayoutDashboard,
+  ListChecks,
+  LogOut,
+  Menu,
+  PanelLeftClose,
+  PanelLeftOpen,
+  PauseOctagon,
+  PlayCircle,
+  Radio,
+  ScrollText,
+  Server,
+  ShieldAlert,
+  X,
+} from "lucide-react";
+import {
+  type AdminJobsResponse,
+  type AdminOverviewResponse,
+  type AdminProvider,
+  type AntiBotPolicy,
+  type AuthStatusResponse,
+  type GatewayLogEntry,
+  type LogCategory,
+  type ProviderActionRequest,
+  type ProviderActionResponse,
+  type RoutingCombo,
+  type WMAdapterSettings,
+  wmadapterClient,
+} from "./api/wmadapterClient";
+import { ClientsHubPage } from "./components/ClientsHubPage";
+import { LiveQueuePage } from "./components/LiveQueuePage";
+import { LoginScreen } from "./components/LoginScreen";
+import { LogsSettingsPage } from "./components/LogsSettingsPage";
+import { OnboardingWizard } from "./components/OnboardingWizard";
+import { OverviewPage } from "./components/OverviewPage";
+import { ProvidersPage } from "./components/ProvidersPage";
+import { RemoteBrowserModal } from "./components/RemoteBrowserModal";
+import { RoutingCombosPage } from "./components/RoutingCombosPage";
+
+type NavTab = "overview" | "providers" | "routing" | "jobs" | "clients" | "logs";
+
+const NAV_ITEMS: Array<{ id: NavTab; label: string; icon: React.FC<{ className?: string }> }> = [
+  { id: "overview", label: "Overview", icon: LayoutDashboard },
+  { id: "providers", label: "Providers & Auth", icon: Server },
+  { id: "routing", label: "Routing & Combos", icon: GitFork },
+  { id: "jobs", label: "Live Queue & Jobs", icon: ListChecks },
+  { id: "clients", label: "Clients & Snippets", icon: FileCode2 },
+  { id: "logs", label: "Logs & Settings", icon: ScrollText },
+];
+
+export const App: React.FC = () => {
+  const [authStatus, setAuthStatus] = useState<AuthStatusResponse | null>(null);
+  const [authChecked, setAuthChecked] = useState(false);
+
+  const [activeTab, setActiveTab] = useState<NavTab>("overview");
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+
+  const [overview, setOverview] = useState<AdminOverviewResponse | null>(null);
+  const [providers, setProviders] = useState<AdminProvider[]>([]);
+  const [combos, setCombos] = useState<RoutingCombo[]>([]);
+  const [jobsData, setJobsData] = useState<AdminJobsResponse>({
+    jobs: [],
+    activeCount: 0,
+    queuedCount: 0,
+  });
+  const [logs, setLogs] = useState<GatewayLogEntry[]>([]);
+  const [logCategory, setLogCategory] = useState<LogCategory | "all">("all");
+  const [settings, setSettings] = useState<WMAdapterSettings | null>(null);
+  const [gatewayApiKey, setGatewayApiKey] = useState<string>("");
+
+  const [loading, setLoading] = useState(true);
+  const [busyProviderId, setBusyProviderId] = useState<string | null>(null);
+  const [remoteAuthProvider, setRemoteAuthProvider] = useState<AdminProvider | null>(null);
+  const [toast, setToast] = useState<{ kind: "ok" | "warn" | "err"; text: string } | null>(null);
+
+  const notify = useCallback((kind: "ok" | "warn" | "err", text: string) => {
+    setToast({ kind, text });
+  }, []);
+
+  useEffect(() => {
+    if (!toast) return;
+    const t = window.setTimeout(() => setToast(null), 3800);
+    return () => window.clearTimeout(t);
+  }, [toast]);
+
+  const checkAuth = useCallback(async () => {
+    try {
+      const status = await wmadapterClient.getAuthStatus();
+      setAuthStatus(status);
+    } catch {
+      setAuthStatus(null);
+    } finally {
+      setAuthChecked(true);
+    }
+  }, []);
+
+  useEffect(() => {
+    wmadapterClient.setUnauthorizedHandler(() => {
+      setAuthStatus((prev) => (prev ? { ...prev, authenticated: false } : prev));
+    });
+    void checkAuth();
+  }, [checkAuth]);
+
+  const fetchAll = useCallback(async () => {
+    if (!authStatus?.authenticated) return;
+    try {
+      const [ov, provs, cmb, jbs, lgs, stg] = await Promise.all([
+        wmadapterClient.getOverview(),
+        wmadapterClient.getProviders(),
+        wmadapterClient.getCombos(),
+        wmadapterClient.getJobs(),
+        wmadapterClient.getLogs(logCategory),
+        wmadapterClient.getSettings(),
+      ]);
+      setOverview(ov);
+      setProviders(provs.providers);
+      setCombos(cmb.combos);
+      setJobsData(jbs);
+      setLogs(lgs.logs);
+      setSettings(stg.settings);
+      setGatewayApiKey(stg.gatewayApiKey);
+    } catch (err) {
+      notify("err", err instanceof Error ? err.message : "Failed to load gateway telemetry");
+    } finally {
+      setLoading(false);
+    }
+  }, [authStatus?.authenticated, logCategory, notify]);
+
+  useEffect(() => {
+    if (authStatus?.authenticated) {
+      void fetchAll();
+    }
+  }, [authStatus?.authenticated, fetchAll]);
+
+  useEffect(() => {
+    if (!authStatus?.authenticated) return;
+    const timer = window.setInterval(() => {
+      void fetchAll();
+    }, 3000);
+    return () => window.clearInterval(timer);
+  }, [authStatus?.authenticated, fetchAll]);
+
+  const handleProviderAction = async (
+    providerId: string,
+    action: ProviderActionRequest["action"],
+    payload?: ProviderActionRequest["payload"],
+  ): Promise<ProviderActionResponse | void> => {
+    setBusyProviderId(providerId);
+    try {
+      const res = await wmadapterClient.performProviderAction(providerId, { action, payload });
+      notify(res.ok ? "ok" : "warn", res.message);
+      await fetchAll();
+      return res;
+    } catch (err) {
+      notify("err", err instanceof Error ? err.message : "Provider action failed");
+    } finally {
+      setBusyProviderId(null);
+    }
+  };
+
+  const handleUpdateAntiBot = async (providerId: string, antiBot: AntiBotPolicy) => {
+    await handleProviderAction(providerId, "update_antibot", { antiBot });
+  };
+
+  const handleEmergencyPause = async () => {
+    const currentlyPaused = overview?.allWebProvidersPaused ?? false;
+    try {
+      const res = await wmadapterClient.emergencyToggleWebProviders(!currentlyPaused);
+      notify(res.paused ? "warn" : "ok", res.message);
+      await fetchAll();
+    } catch (err) {
+      notify("err", err instanceof Error ? err.message : "Emergency toggle failed");
+    }
+  };
+
+  const handleSaveCombos = async (nextCombos: RoutingCombo[]) => {
+    const res = await wmadapterClient.saveCombos(nextCombos);
+    setCombos(res.combos);
+    notify("ok", `Saved ${res.combos.length} routing combo definitions`);
+    await fetchAll();
+  };
+
+  const handleCancelJob = async (jobId: string) => {
+    const res = await wmadapterClient.cancelJob(jobId);
+    notify("warn", `Cancelled inference job ${res.job.id}`);
+    await fetchAll();
+  };
+
+  const handleClearLogs = async () => {
+    await wmadapterClient.clearLogs();
+    notify("ok", "Cleared gateway event logs");
+    await fetchAll();
+  };
+
+  const handleSaveSettings = async (next: WMAdapterSettings) => {
+    const saved = await wmadapterClient.saveSettings(next);
+    setSettings(saved.settings);
+    notify("ok", "Saved runtime & context budget settings");
+    await fetchAll();
+  };
+
+  const handleSendPlaygroundChat = async (req: {
+    model: string;
+    prompt: string;
+    enableTestTool: boolean;
+  }) => {
+    const res = await wmadapterClient.sendPlaygroundChat(req);
+    await fetchAll();
+    return res;
+  };
+
+  const handleLogout = async () => {
+    await wmadapterClient.logout();
+    setAuthStatus((prev) => (prev ? { ...prev, authenticated: false } : prev));
+  };
+
+  if (!authChecked) {
+    return (
+      <div className="min-h-screen bg-[#080B12] text-slate-300 flex items-center justify-center text-xs font-mono">
+        Connecting to WMAdapter v2 Control Plane...
+      </div>
+    );
+  }
+
+  if (authStatus?.onboardingRequired) {
+    return (
+      <OnboardingWizard
+        driverMode={authStatus.driverMode}
+        onComplete={async () => {
+          await checkAuth();
+        }}
+      />
+    );
+  }
+
+  if (!authStatus?.authenticated) {
+    return (
+      <LoginScreen
+        onSuccess={async () => {
+          await checkAuth();
+        }}
+      />
+    );
+  }
+
+  const antiBotAlerts = overview?.kpis.antiBotAlerts ?? 0;
+  const activeRequests = overview?.kpis.activeRequests ?? 0;
+  const gatewayHealthy = overview?.gatewayHealth === "ok";
+  const gatewayReady = overview?.gatewayReady ?? false;
+  const webPaused = overview?.allWebProvidersPaused ?? false;
+  const driverMode = overview?.driverMode ?? authStatus.driverMode;
+
+  return (
+    <div className="min-h-screen bg-[#080B12] text-slate-100 flex">
+      {/* Desktop Sidebar */}
+      <aside
+        className={`hidden md:flex flex-col border-r border-slate-800/90 bg-[#0B101B] transition-all duration-150 shrink-0 ${
+          sidebarCollapsed ? "w-[68px]" : "w-[240px]"
+        }`}
+      >
+        <div className="flex h-14 items-center justify-between border-b border-slate-800/90 px-4">
+          {!sidebarCollapsed && (
+            <div className="flex items-center gap-2.5 min-w-0">
+              <div className="flex h-7 w-7 items-center justify-center rounded-md border border-blue-500/40 bg-blue-600/20 text-blue-300 shrink-0">
+                <Cpu className="h-4 w-4" />
+              </div>
+              <div className="truncate">
+                <div className="text-sm font-bold tracking-tight text-slate-100">WMAdapter v2</div>
+                <div className="font-mono text-[10px] text-slate-400">GATEWAY CONTROL</div>
+              </div>
+            </div>
+          )}
+          <button
+            type="button"
+            onClick={() => setSidebarCollapsed((c) => !c)}
+            title={sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"}
+            className="rounded p-1.5 text-slate-400 hover:bg-slate-800 hover:text-slate-100 cursor-pointer"
+          >
+            {sidebarCollapsed ? (
+              <PanelLeftOpen className="h-4 w-4" />
+            ) : (
+              <PanelLeftClose className="h-4 w-4" />
+            )}
+          </button>
+        </div>
+
+        <nav className="flex-1 space-y-1 p-2.5">
+          {NAV_ITEMS.map((item) => {
+            const Icon = item.icon;
+            const active = activeTab === item.id;
+            const badge =
+              item.id === "providers" && antiBotAlerts > 0
+                ? antiBotAlerts
+                : item.id === "jobs" && activeRequests > 0
+                  ? activeRequests
+                  : null;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => setActiveTab(item.id)}
+                title={sidebarCollapsed ? item.label : undefined}
+                className={`w-full flex items-center justify-between rounded-md px-3 py-2 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                  active
+                    ? "bg-blue-600/15 text-blue-200 border border-blue-500/30"
+                    : "text-slate-400 hover:bg-slate-900 hover:text-slate-100 border border-transparent"
+                }`}
+              >
+                <span className="flex items-center gap-2.5 min-w-0">
+                  <Icon className={`h-4 w-4 shrink-0 ${active ? "text-blue-400" : "text-slate-400"}`} />
+                  {!sidebarCollapsed && <span className="truncate">{item.label}</span>}
+                </span>
+                {!sidebarCollapsed && badge !== null && (
+                  <span
+                    className={`font-mono text-[10px] px-1.5 py-0.5 rounded tabular-nums ${
+                      item.id === "providers"
+                        ? "bg-rose-500/20 text-rose-300"
+                        : "bg-cyan-500/20 text-cyan-300"
+                    }`}
+                  >
+                    {badge}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </nav>
+
+        {!sidebarCollapsed && (
+          <div className="border-t border-slate-800/90 p-3.5 text-[11px] text-slate-400 space-y-1.5">
+            <div className="flex items-center justify-between font-mono">
+              <span>API Base</span>
+              <span className="text-slate-200">/v1</span>
+            </div>
+            <div className="flex items-center justify-between font-mono">
+              <span>Driver</span>
+              <span className={driverMode === "playwright" ? "text-emerald-300" : "text-amber-300"}>
+                {driverMode === "playwright" ? "Playwright" : "Simulated"}
+              </span>
+            </div>
+          </div>
+        )}
+      </aside>
+
+      {/* Mobile Drawer */}
+      {mobileMenuOpen && (
+        <div className="fixed inset-0 z-50 flex md:hidden bg-black/75">
+          <div className="w-64 bg-[#0B101B] border-r border-slate-800 flex flex-col">
+            <div className="flex h-14 items-center justify-between border-b border-slate-800 px-4">
+              <span className="text-sm font-bold text-slate-100">WMAdapter v2</span>
+              <button
+                type="button"
+                onClick={() => setMobileMenuOpen(false)}
+                className="p-1 text-slate-400 hover:text-slate-100"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <nav className="flex-1 p-3 space-y-1">
+              {NAV_ITEMS.map((item) => {
+                const Icon = item.icon;
+                const active = activeTab === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => {
+                      setActiveTab(item.id);
+                      setMobileMenuOpen(false);
+                    }}
+                    className={`w-full flex items-center gap-2.5 rounded-md px-3 py-2 text-xs font-medium ${
+                      active ? "bg-blue-600/20 text-blue-200" : "text-slate-300"
+                    }`}
+                  >
+                    <Icon className="h-4 w-4" />
+                    {item.label}
+                  </button>
+                );
+              })}
+            </nav>
+          </div>
+        </div>
+      )}
+
+      {/* Main Content Shell */}
+      <div className="flex-1 flex flex-col min-w-0">
+        {/* Top Status Bar */}
+        <header className="sticky top-0 z-30 flex flex-wrap items-center justify-between gap-3 border-b border-slate-800/90 bg-[#0B101B]/95 backdrop-blur px-4 sm:px-6 py-2.5">
+          <div className="flex flex-wrap items-center gap-3">
+            <button
+              type="button"
+              onClick={() => setMobileMenuOpen(true)}
+              className="md:hidden rounded border border-slate-800 p-1.5 text-slate-300"
+            >
+              <Menu className="h-4 w-4" />
+            </button>
+
+            <div className="flex items-center gap-2 rounded border border-slate-800 bg-[#111827] px-2.5 py-1 text-xs whitespace-nowrap shrink-0">
+              {gatewayHealthy ? (
+                <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" />
+              ) : (
+                <ShieldAlert className="h-3.5 w-3.5 text-rose-400" />
+              )}
+              <span className="font-mono text-slate-300">/health:</span>
+              <span className="font-mono font-semibold text-emerald-300">
+                {gatewayHealthy ? "ok" : "err"}
+              </span>
+              <span className="text-slate-700">|</span>
+              <span className="font-mono text-slate-300">/ready:</span>
+              <span
+                className={`font-mono font-semibold ${
+                  gatewayReady ? "text-emerald-300" : "text-amber-300"
+                }`}
+              >
+                {gatewayReady ? "ready" : "degraded"}
+              </span>
+            </div>
+
+            <div className="flex items-center gap-1.5 rounded border border-slate-800 bg-[#111827] px-2.5 py-1 text-xs whitespace-nowrap shrink-0 tabular-nums">
+              <Activity className="h-3.5 w-3.5 text-cyan-400" />
+              <span className="text-slate-400">Active Requests:</span>
+              <span className="font-mono font-semibold text-slate-100">{activeRequests}</span>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2.5">
+            <div
+              className={`inline-flex items-center gap-1.5 rounded border px-2.5 py-1 text-xs font-medium whitespace-nowrap shrink-0 ${
+                driverMode === "playwright"
+                  ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-200"
+                  : "border-amber-500/40 bg-amber-500/15 text-amber-200"
+              }`}
+            >
+              <Radio className="h-3.5 w-3.5" />
+              {driverMode === "playwright" ? "Playwright Live Browser" : "Sandbox Simulation Mode"}
+            </div>
+
+            <button
+              type="button"
+              onClick={() => void handleEmergencyPause()}
+              className={`inline-flex items-center gap-1.5 rounded px-3 py-1 text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer ${
+                webPaused
+                  ? "border border-emerald-500/40 bg-emerald-600 text-white hover:bg-emerald-500"
+                  : "border border-rose-500/50 bg-rose-600/20 text-rose-200 hover:bg-rose-600/35"
+              }`}
+            >
+              {webPaused ? (
+                <>
+                  <PlayCircle className="h-3.5 w-3.5" />
+                  Resume Web Providers
+                </>
+              ) : (
+                <>
+                  <PauseOctagon className="h-3.5 w-3.5" />
+                  Pause All Web Providers
+                </>
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => void handleLogout()}
+              title="Sign Out"
+              className="inline-flex items-center gap-1 rounded border border-slate-800 bg-[#111827] px-2.5 py-1 text-xs text-slate-300 hover:bg-slate-800 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <LogOut className="h-3.5 w-3.5 text-slate-400" />
+              Sign Out
+            </button>
+          </div>
+        </header>
+
+        {/* Operator Toast */}
+        {toast && (
+          <div className="fixed bottom-4 right-4 z-50 max-w-md rounded-lg border border-slate-700 bg-[#111827] px-4 py-2.5 shadow-2xl flex items-center gap-2.5 text-xs">
+            <span
+              className={`h-2 w-2 rounded-full shrink-0 ${
+                toast.kind === "ok"
+                  ? "bg-emerald-400"
+                  : toast.kind === "warn"
+                    ? "bg-amber-400"
+                    : "bg-rose-400"
+              }`}
+            />
+            <span className="text-slate-100">{toast.text}</span>
+          </div>
+        )}
+
+        {/* Active Page Canvas */}
+        <main className="flex-1 p-4 sm:p-6 max-w-[1480px] w-full mx-auto">
+          {activeTab === "overview" && (
+            <OverviewPage
+              overview={overview}
+              loading={loading}
+              busyProviderId={busyProviderId}
+              onProviderAction={(pid, action) => handleProviderAction(pid, action).then(() => {})}
+              onOpenRemoteAuth={(p) => setRemoteAuthProvider(p)}
+              onNavigate={setActiveTab}
+              onRefresh={() => void fetchAll()}
+            />
+          )}
+
+          {activeTab === "providers" && (
+            <ProvidersPage
+              providers={providers}
+              driverMode={driverMode}
+              busyProviderId={busyProviderId}
+              onProviderAction={handleProviderAction}
+              onOpenRemoteAuth={(p) => setRemoteAuthProvider(p)}
+              onRefresh={fetchAll}
+              onNotify={notify}
+            />
+          )}
+
+          {activeTab === "routing" && (
+            <RoutingCombosPage
+              combos={combos}
+              providers={providers}
+              onSaveCombos={handleSaveCombos}
+              onUpdateAntiBot={(pid, antiBot) => handleUpdateAntiBot(pid, antiBot)}
+            />
+          )}
+
+          {activeTab === "jobs" && (
+            <LiveQueuePage
+              jobs={jobsData.jobs}
+              activeCount={jobsData.activeCount}
+              queuedCount={jobsData.queuedCount}
+              onCancelJob={handleCancelJob}
+              onRefresh={() => void fetchAll()}
+            />
+          )}
+
+          {activeTab === "clients" && (
+            <ClientsHubPage
+              gatewayBaseUrl={window.location.origin}
+              gatewayApiKey={gatewayApiKey}
+              providers={providers}
+              combos={combos}
+              onSendPlaygroundChat={handleSendPlaygroundChat}
+            />
+          )}
+
+          {activeTab === "logs" && (
+            <LogsSettingsPage
+              logs={logs}
+              settings={settings}
+              gatewayApiKey={gatewayApiKey}
+              logCategory={logCategory}
+              onChangeLogCategory={setLogCategory}
+              onClearLogs={handleClearLogs}
+              onSaveSettings={handleSaveSettings}
+              onRefresh={fetchAll}
+              onNotify={notify}
+            />
+          )}
+        </main>
+      </div>
+
+      {/* Remote Browser Interactive Auth Modal */}
+      {remoteAuthProvider && (
+        <RemoteBrowserModal
+          provider={remoteAuthProvider}
+          onClose={() => setRemoteAuthProvider(null)}
+          onSessionSaved={async () => {
+            notify("ok", `Saved encrypted storageState & resumed ${remoteAuthProvider.name}`);
+            await fetchAll();
+          }}
+        />
+      )}
+    </div>
+  );
+};
+
+export default App;

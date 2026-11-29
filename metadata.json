@@ -1,0 +1,5 @@
+{
+  "name": "Web Model Adapter",
+  "description": "Web Model Adapter — OpenAI-compatible gateway for browser-backed AI providers (DeepSeek Web and Qwen Web).",
+  "requestFramePermissions": []
+}
