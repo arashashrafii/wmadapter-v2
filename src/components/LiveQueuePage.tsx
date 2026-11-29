@@ -31,7 +31,9 @@ export const LiveQueuePage: React.FC<LiveQueuePageProps> = ({
 
   const filteredJobs = jobs.filter((job) => {
     if (statusFilter === "active") {
-      if (!["queued", "running", "streaming_heartbeat"].includes(job.status)) return false;
+      if (!["queued", "running", "streaming_heartbeat", "awaiting_verification"].includes(job.status)) {
+        return false;
+      }
     } else if (statusFilter !== "all" && job.status !== statusFilter) {
       return false;
     }
@@ -91,6 +93,7 @@ export const LiveQueuePage: React.FC<LiveQueuePageProps> = ({
             { id: "all", label: "All Jobs" },
             { id: "active", label: "In-Flight / Queued" },
             { id: "streaming_heartbeat", label: "Streaming Heartbeat" },
+            { id: "awaiting_verification", label: "Awaiting Verify" },
             { id: "completed", label: "Completed" },
             { id: "failed", label: "Failed" },
           ].map((tab) => (
@@ -145,7 +148,12 @@ export const LiveQueuePage: React.FC<LiveQueuePageProps> = ({
                 </tr>
               ) : (
                 filteredJobs.map((job) => {
-                  const canCancel = ["queued", "running", "streaming_heartbeat"].includes(job.status);
+                  const canCancel = [
+                    "queued",
+                    "running",
+                    "streaming_heartbeat",
+                    "awaiting_verification",
+                  ].includes(job.status);
                   return (
                     <tr key={job.id} className="hover:bg-slate-900/50">
                       <td className="px-4 py-3">

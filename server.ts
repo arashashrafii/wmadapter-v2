@@ -33,25 +33,38 @@ import {
   generateGatewayApiKey,
   hashPassword,
   isValidOutboundEndpoint,
+  isValidPublicBaseUrl,
   maskSecret,
   signSessionToken,
   verifyPassword,
   verifySessionToken,
 } from "./src/server/crypto";
+import { sanitizeSelectorMap } from "./src/server/browser/selectorHealer";
 import { createAutoBrowserDriver, SimulatedBrowserDriver } from "./src/server/browserDriver";
-import { detectClientFromHeaders } from "./src/server/providersV2";
+import { detectClientFromHeaders, ZAI_FREE_MODELS } from "./src/server/providersV2";
 import { ResilienceManager } from "./src/server/resilience";
-import { type RoutedExecutionResult, SmartGatewayRouter } from "./src/server/routerV2";
+import { ChallengeHoldExpiredError } from "./src/server/resilience/challengeLinks";
+import {
+  DomDriftReportError,
+  type RoutedExecutionResult,
+  SmartGatewayRouter,
+} from "./src/server/routerV2";
 import { classifyTask } from "./src/server/routing/taskClassifier";
 import {
+  type AiStudioPlaygroundConfig,
   buildMaskedKeyRecord,
+  createDefaultAiStudioPlaygroundConfig,
+  createDefaultSelectorProfile,
   type DistributionPolicy,
+  type EvolutionConstitution,
   FileStoreRepository,
   type LogCategory,
   type StoreSettings,
   type StoredAntiBotConfig,
   type StoredCombo,
   type TaskCategory,
+  WEB_PROVIDER_IDS,
+  type WebProviderId,
 } from "./src/server/store";
 
 const config = loadConfig();
@@ -257,6 +270,20 @@ function requestFingerprint(payload: unknown): string {
   return crypto.createHash("sha256").update(JSON.stringify(payload)).digest("hex");
 }
 
+function resolveRequestOrigin(req: Request): string {
+  const protoHeader = req.headers["x-forwarded-proto"];
+  const proto =
+    typeof protoHeader === "string" && protoHeader.trim()
+      ? protoHeader.split(",")[0].trim()
+      : req.protocol || "http";
+  const hostHeader = req.headers["x-forwarded-host"] || req.headers.host;
+  const hostVal =
+    typeof hostHeader === "string" && hostHeader.trim()
+      ? hostHeader.split(",")[0].trim()
+      : `127.0.0.1:${Number(process.env.PORT) || 3000}`;
+  return `${proto}://${hostVal}`;
+}
+
 const app = express();
 app.set("trust proxy", true);
 app.use(
@@ -351,9 +378,11 @@ app.post("/api/onboarding/complete", (req, res) => {
     adminPassword?: string;
     gatewayApiKey?: string;
     geminiApiKeys?: Array<{ projectLabel?: string; apiKey?: string }>;
+    zaiApiKeys?: Array<{ projectLabel?: string; apiKey?: string }>;
     enableDeepSeekWeb?: boolean;
     enableQwenWeb?: boolean;
     enableAiStudioWeb?: boolean;
+    enableZaiWeb?: boolean;
   };
 
   const password = String(body.adminPassword ?? "");
@@ -374,6 +403,21 @@ app.post("/api/onboarding/complete", (req, res) => {
         }
       }
     }
+    if (Array.isArray(body.zaiApiKeys)) {
+      for (const k of body.zaiApiKeys) {
+        if (k.apiKey && k.apiKey.trim()) {
+          draft.zaiPool.keys.push(
+            buildMaskedKeyRecord(
+              k.projectLabel || "zai-free-project",
+              k.apiKey,
+              20,
+              2000,
+              [...ZAI_FREE_MODELS],
+            ),
+          );
+        }
+      }
+    }
     if (typeof body.enableDeepSeekWeb === "boolean") {
       draft.webProviders.deepseek_web.enabled = body.enableDeepSeekWeb;
     }
@@ -382,6 +426,9 @@ app.post("/api/onboarding/complete", (req, res) => {
     }
     if (typeof body.enableAiStudioWeb === "boolean") {
       draft.webProviders.ai_studio_web.enabled = body.enableAiStudioWeb;
+    }
+    if (typeof body.enableZaiWeb === "boolean") {
+      draft.webProviders.z_ai_web.enabled = body.enableZaiWeb;
     }
   });
   store.appendLog("info", "gateway", "onboarding_completed", "First-run VPS onboarding completed via Web UI");
@@ -429,6 +476,45 @@ app.post("/api/auth/logout", (req, res) => {
 });
 
 /* -------------------------------------------------------------------------- */
+/* Scoped One-Time Human Challenge Verification Endpoints (/challenge/:token) */
+/* -------------------------------------------------------------------------- */
+
+app.get("/api/challenge/:token", (req, res) => {
+  const token = String(req.params.token ?? "").trim();
+  const info = gatewayRouter.challengeLinks.getPublicChallengeInfo(token);
+  if (!info) {
+    throw new HttpError(404, "Challenge verification link is invalid or expired");
+  }
+  res.json({ ok: true, challenge: info });
+});
+
+app.post("/api/challenge/:token/verify", async (req, res) => {
+  const token = String(req.params.token ?? "").trim();
+  const body = (req.body ?? {}) as { pin?: string; confirmSolved?: boolean };
+  const valid = gatewayRouter.challengeLinks.validateTokenForProvider(token);
+  if (!valid) {
+    throw new HttpError(410, "Verification link is invalid, expired, or already used");
+  }
+  if (!gatewayRouter.challengeLinks.verifyPinIfRequired(body.pin)) {
+    throw new HttpError(403, "Invalid verification PIN");
+  }
+  const resolved = gatewayRouter.challengeLinks.resolveToken(token);
+  if (!resolved) {
+    throw new HttpError(410, "Verification link was already consumed");
+  }
+  resilience.resumeProvider(resolved.providerId);
+  if (WEB_PROVIDER_IDS.includes(resolved.providerId as WebProviderId)) {
+    await gatewayRouter.discovery.discoverForProvider(resolved.providerId).catch(() => null);
+  }
+  res.json({
+    ok: true,
+    providerId: resolved.providerId,
+    jobId: resolved.jobId,
+    message: `Challenge cleared on ${resolved.providerId}; stream resuming`,
+  });
+});
+
+/* -------------------------------------------------------------------------- */
 /* Protected /admin/* Control Plane Endpoints                                 */
 /* -------------------------------------------------------------------------- */
 
@@ -439,8 +525,9 @@ app.get("/admin/overview", (_req, res) => {
   const providers = gatewayRouter.getAllProviderViews();
   const healthyCount = providers.filter((p) => p.state === "HEALTHY").length;
   const antiBotAlerts = providers.filter(
-    (p) => p.state === "CHALLENGE_PAUSED" || p.state === "NEEDS_AUTH",
+    (p) => p.state === "CHALLENGE_PAUSED" || p.state === "NEEDS_AUTH" || p.state === "DOM_DRIFT",
   ).length;
+  const domDriftAlerts = providers.filter((p) => p.state === "DOM_DRIFT").length;
   const totalRequests = providers.reduce((s, p) => s + Number(p.requestsToday || 0), 0);
   const avgLatencyMs = Math.round(
     providers.reduce((s, p) => s + Number(p.avgLatencyMs || 0), 0) / Math.max(1, providers.length),
@@ -459,6 +546,7 @@ app.get("/admin/overview", (_req, res) => {
       totalProviders: providers.length,
       requestsToday: totalRequests,
       antiBotAlerts,
+      domDriftAlerts,
       avgLatencyMs,
       activeQueueDepth: jobSnap.queuedCount,
       activeRequests: jobSnap.activeCount,
@@ -487,40 +575,51 @@ app.post("/admin/providers/:id/action", async (req, res) => {
   if (action === "add_api_key") {
     const rawKey = String(payload.apiKey ?? "").trim();
     if (!rawKey) throw new HttpError(400, "API key is required");
+    const isZai = providerId === "z_ai_api";
     store.update((draft) => {
-      draft.geminiPool.keys.push(
+      const targetPool = isZai ? draft.zaiPool : draft.geminiPool;
+      targetPool.keys.push(
         buildMaskedKeyRecord(
-          String(payload.projectLabel ?? "gemini-project"),
+          String(payload.projectLabel ?? (isZai ? "zai-free-project" : "gemini-project")),
           rawKey,
-          Number(payload.rpmLimit ?? 15),
-          Number(payload.rpdLimit ?? 1500),
+          Number(payload.rpmLimit ?? (isZai ? 20 : 15)),
+          Number(payload.rpdLimit ?? (isZai ? 2000 : 1500)),
           Array.isArray(payload.assignedModels)
             ? (payload.assignedModels as string[])
-            : ["gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.6-flash"],
+            : isZai
+              ? [...ZAI_FREE_MODELS]
+              : ["gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.6-flash"],
         ),
       );
     });
-    resilience.resumeProvider("gemini_api");
-    store.appendLog("info", "gemini_api", "api_key_added", `Added project key (${maskSecret(rawKey)})`);
-    const discovery = await gatewayRouter.discovery.discoverForProvider("gemini_api").catch(() => null);
+    resilience.resumeProvider(providerId);
+    store.appendLog("info", providerId, "api_key_added", `Added project key (${maskSecret(rawKey)})`);
+    const discovery = await gatewayRouter.discovery.discoverForProvider(providerId).catch(() => null);
     return res.json({
       ok: true,
-      message: "Gemini API key added to pool (encrypted at rest)",
+      message: `${isZai ? "Z.ai" : "Gemini"} API key added to pool (encrypted at rest)`,
       discoveredCount: discovery?.discovered.length ?? 0,
     });
   }
 
   if (action === "remove_api_key" && payload.keyId) {
+    const isZai = providerId === "z_ai_api";
     store.update((draft) => {
-      draft.geminiPool.keys = draft.geminiPool.keys.filter((k) => k.id !== payload.keyId);
+      if (isZai) {
+        draft.zaiPool.keys = draft.zaiPool.keys.filter((k) => k.id !== payload.keyId);
+      } else {
+        draft.geminiPool.keys = draft.geminiPool.keys.filter((k) => k.id !== payload.keyId);
+      }
     });
-    store.appendLog("warning", "gemini_api", "api_key_removed", `Removed key ${String(payload.keyId)}`);
-    return res.json({ ok: true, message: "Gemini API key removed" });
+    store.appendLog("warning", providerId, "api_key_removed", `Removed key ${String(payload.keyId)}`);
+    return res.json({ ok: true, message: "API key removed" });
   }
 
   if (action === "toggle_api_key" && payload.keyId) {
+    const isZai = providerId === "z_ai_api";
     store.update((draft) => {
-      const k = draft.geminiPool.keys.find((x) => x.id === payload.keyId);
+      const keys = isZai ? draft.zaiPool.keys : draft.geminiPool.keys;
+      const k = keys.find((x) => x.id === payload.keyId);
       if (k) {
         k.status = k.status === "DISABLED" ? "ACTIVE" : "DISABLED";
         k.cooldownUntilMs = 0;
@@ -530,42 +629,63 @@ app.post("/admin/providers/:id/action", async (req, res) => {
   }
 
   if (action === "rotate_key") {
+    const isZai = providerId === "z_ai_api";
     store.update((draft) => {
-      if (draft.geminiPool.keys.length > 1) {
-        const first = draft.geminiPool.keys.shift();
-        if (first) draft.geminiPool.keys.push(first);
+      const keys = isZai ? draft.zaiPool.keys : draft.geminiPool.keys;
+      if (keys.length > 1) {
+        const first = keys.shift();
+        if (first) keys.push(first);
       }
     });
     return res.json({ ok: true, message: "Key priority queue rotated" });
   }
 
   if (action === "update_antibot" && payload.antiBot) {
-    const wp = data.webProviders[providerId as "deepseek_web" | "qwen_web" | "ai_studio_web"];
-    if (!wp) throw new HttpError(404, `Unknown web provider ${providerId}`);
+    if (!WEB_PROVIDER_IDS.includes(providerId as WebProviderId)) {
+      throw new HttpError(404, `Unknown web provider ${providerId}`);
+    }
+    const wpId = providerId as WebProviderId;
     store.update((draft) => {
-      draft.webProviders[wp.id].antiBot = payload.antiBot as StoredAntiBotConfig;
+      draft.webProviders[wpId].antiBot = payload.antiBot as StoredAntiBotConfig;
     });
     store.appendLog("info", providerId, "antibot_updated", `Updated anti-bot jitter & turn caps for ${providerId}`);
     return res.json({ ok: true, message: "Anti-bot configuration saved" });
   }
 
   if (action === "toggle_enabled") {
+    let nowEnabled = true;
     if (providerId === "gemini_api") {
       store.update((d) => {
         d.geminiPool.enabled = !d.geminiPool.enabled;
+        nowEnabled = d.geminiPool.enabled;
+      });
+    } else if (providerId === "z_ai_api") {
+      store.update((d) => {
+        d.zaiPool.enabled = !d.zaiPool.enabled;
+        nowEnabled = d.zaiPool.enabled;
       });
     } else if (providerId in data.webProviders) {
       store.update((d) => {
-        const target = d.webProviders[providerId as "deepseek_web" | "qwen_web" | "ai_studio_web"];
+        const target = d.webProviders[providerId as WebProviderId];
         target.enabled = !target.enabled;
+        nowEnabled = target.enabled;
       });
     } else {
       store.update((d) => {
         const c = d.customApis.find((x) => x.id === providerId);
-        if (c) c.enabled = !c.enabled;
+        if (c) {
+          c.enabled = !c.enabled;
+          nowEnabled = c.enabled;
+        }
       });
     }
-    return res.json({ ok: true, message: `Toggled enabled state for ${providerId}` });
+    if (nowEnabled) {
+      resilience.resumeProvider(providerId);
+    }
+    return res.json({
+      ok: true,
+      message: `${nowEnabled ? "Enabled" : "Disabled"} ${providerId}`,
+    });
   }
 
   if (action === "pause") {
@@ -574,6 +694,15 @@ app.post("/admin/providers/:id/action", async (req, res) => {
   }
 
   if (action === "resume" || action === "solve_challenge") {
+    store.update((d) => {
+      if (providerId === "gemini_api") d.geminiPool.enabled = true;
+      else if (providerId === "z_ai_api") d.zaiPool.enabled = true;
+      else if (providerId in d.webProviders) d.webProviders[providerId as WebProviderId].enabled = true;
+      else {
+        const c = d.customApis.find((x) => x.id === providerId);
+        if (c) c.enabled = true;
+      }
+    });
     resilience.resumeProvider(providerId);
     return res.json({ ok: true, message: `Resumed ${providerId}` });
   }
@@ -593,8 +722,8 @@ app.post("/admin/providers/:id/action", async (req, res) => {
   }
 
   if (action === "run_doctor") {
-    const wp = data.webProviders[providerId as "deepseek_web" | "qwen_web" | "ai_studio_web"];
-    if (wp) {
+    if (WEB_PROVIDER_IDS.includes(providerId as WebProviderId)) {
+      const wp = data.webProviders[providerId as WebProviderId];
       const check = await gatewayRouter.getBrowserDriver().checkHealth(wp);
       if (!check.ok && check.challengeType) {
         resilience.freezeOnChallenge(wp.id, check.challengeType, check.detail);
@@ -634,6 +763,21 @@ app.post("/admin/providers/:id/action", async (req, res) => {
       });
     }
 
+    if (providerId === "z_ai_api") {
+      const activeKeys = data.zaiPool.keys.filter((k) => k.status === "ACTIVE").length;
+      return res.json({
+        ok: activeKeys > 0,
+        message:
+          activeKeys > 0
+            ? `Z.ai Official Free Pool ready (${activeKeys} active keys)`
+            : "Add at least one Z.ai API key",
+        doctorChecks: [
+          { check: "Endpoint", status: "pass", detail: "api.z.ai/api/paas/v4" },
+          { check: "Active Keys", status: activeKeys > 0 ? "pass" : "warn", detail: `${activeKeys} keys` },
+        ],
+      });
+    }
+
     return res.json({
       ok: true,
       message: `${providerId} passed diagnostic check`,
@@ -645,9 +789,9 @@ app.post("/admin/providers/:id/action", async (req, res) => {
 });
 
 app.put("/admin/providers/:id/proxy", (req, res) => {
-  const providerId = req.params.id as "deepseek_web" | "qwen_web" | "ai_studio_web";
+  const providerId = req.params.id as WebProviderId;
   const data = store.get();
-  if (!(providerId in data.webProviders)) {
+  if (!WEB_PROVIDER_IDS.includes(providerId) || !(providerId in data.webProviders)) {
     throw new HttpError(404, `Unknown browser provider: ${providerId}`);
   }
   const body = (req.body ?? {}) as {
@@ -683,7 +827,7 @@ app.put("/admin/providers/:id/proxy", (req, res) => {
 });
 
 app.get("/admin/providers/:id/storage-state", (req, res) => {
-  const providerId = req.params.id as "deepseek_web" | "qwen_web" | "ai_studio_web";
+  const providerId = req.params.id as WebProviderId;
   const wp = store.get().webProviders[providerId];
   if (!wp) throw new HttpError(404, `Unknown browser provider: ${providerId}`);
   const stateJson = wp.encryptedStorageState ? decryptSecret(wp.encryptedStorageState) : "{}";
@@ -691,7 +835,7 @@ app.get("/admin/providers/:id/storage-state", (req, res) => {
 });
 
 app.post("/admin/providers/:id/storage-state", async (req, res) => {
-  const providerId = req.params.id as "deepseek_web" | "qwen_web" | "ai_studio_web";
+  const providerId = req.params.id as WebProviderId;
   const wp = store.get().webProviders[providerId];
   if (!wp) throw new HttpError(404, `Unknown browser provider: ${providerId}`);
   const raw = String((req.body as { storageStateJson?: string } | undefined)?.storageStateJson ?? "").trim();
@@ -732,6 +876,121 @@ app.post("/admin/providers/:id/models/:modelId/toggle", (req, res) => {
   }
 });
 
+app.get("/admin/providers/:id/selectors", (req, res) => {
+  const providerId = req.params.id as WebProviderId;
+  if (!WEB_PROVIDER_IDS.includes(providerId)) {
+    throw new HttpError(404, `Unknown browser provider: ${providerId}`);
+  }
+  const wp = store.get().webProviders[providerId];
+  const snap = resilience.getSnapshot(wp.id, true, wp.enabled);
+  res.json({
+    ok: true,
+    providerId,
+    state: snap.state,
+    reasonCode: snap.reasonCode,
+    selectorProfile: wp.selectorProfile,
+    selectorHealMode: store.get().settings.selectorHealMode,
+  });
+});
+
+app.put("/admin/providers/:id/selectors", async (req, res) => {
+  const providerId = req.params.id as WebProviderId;
+  if (!WEB_PROVIDER_IDS.includes(providerId)) {
+    throw new HttpError(404, `Unknown browser provider: ${providerId}`);
+  }
+  const body = (req.body ?? {}) as {
+    selectors?: Record<string, unknown>;
+    resetDefaults?: boolean;
+    verify?: boolean;
+  };
+  const wp = store.get().webProviders[providerId];
+  const nextSelectors = body.resetDefaults
+    ? createDefaultSelectorProfile(providerId).selectors
+    : sanitizeSelectorMap(body.selectors ?? {}, wp.selectorProfile.selectors);
+
+  const verifications = body.verify
+    ? await gatewayRouter.getBrowserDriver().verifySelectors(wp, nextSelectors)
+    : [];
+  const nowIso = new Date().toISOString();
+
+  store.update((draft) => {
+    const target = draft.webProviders[providerId];
+    target.selectorProfile = {
+      ...target.selectorProfile,
+      version: (target.selectorProfile.version || 1) + 1,
+      updatedAt: nowIso,
+      ...(body.verify ? { lastVerifiedAt: nowIso } : {}),
+      source: body.resetDefaults ? "default" : "manual",
+      selectors: nextSelectors,
+    };
+  });
+  resilience.clearDomDrift(providerId);
+  store.appendLog(
+    "info",
+    providerId,
+    "selectors_updated",
+    `Updated ${body.resetDefaults ? "default " : ""}DOM selector fallback chains on ${providerId}`,
+  );
+  res.json({
+    ok: true,
+    selectorProfile: store.get().webProviders[providerId].selectorProfile,
+    verifications,
+  });
+});
+
+app.post("/admin/providers/:id/selectors/heal", async (req, res) => {
+  const providerId = req.params.id as WebProviderId;
+  if (!WEB_PROVIDER_IDS.includes(providerId)) {
+    throw new HttpError(404, `Unknown browser provider: ${providerId}`);
+  }
+  const body = (req.body ?? {}) as { reason?: string };
+  const result = await gatewayRouter.runHealProviderSelectors(
+    providerId,
+    body.reason || "Operator triggered Test & Heal Selectors",
+  );
+  res.json({ ok: true, ...result });
+});
+
+app.put("/admin/providers/:id/ai-studio-config", (req, res) => {
+  const providerId = req.params.id;
+  if (providerId !== "ai_studio_web") {
+    throw new HttpError(404, "AI Studio Playground config is only supported for ai_studio_web");
+  }
+  const body = (req.body ?? {}) as Partial<AiStudioPlaygroundConfig>;
+  const validLevels = new Set(["low", "medium", "high"]);
+  if (body.thinkingLevel && !validLevels.has(body.thinkingLevel)) {
+    throw new HttpError(400, "Invalid thinkingLevel (must be low, medium, or high)");
+  }
+
+  store.update((draft) => {
+    const current =
+      draft.webProviders.ai_studio_web.playgroundConfig ?? createDefaultAiStudioPlaygroundConfig();
+    draft.webProviders.ai_studio_web.playgroundConfig = {
+      enableGoogleSearchGrounding:
+        typeof body.enableGoogleSearchGrounding === "boolean"
+          ? body.enableGoogleSearchGrounding
+          : current.enableGoogleSearchGrounding,
+      enableUrlContext:
+        typeof body.enableUrlContext === "boolean"
+          ? body.enableUrlContext
+          : current.enableUrlContext,
+      enableCodeExecution:
+        typeof body.enableCodeExecution === "boolean"
+          ? body.enableCodeExecution
+          : current.enableCodeExecution,
+      thinkingLevel: body.thinkingLevel ?? current.thinkingLevel,
+    };
+  });
+  const saved = store.get().webProviders.ai_studio_web.playgroundConfig!;
+  store.appendLog(
+    "info",
+    "ai_studio_web",
+    "ai_studio_config_updated",
+    `Updated AI Studio Playground flags (Search=${saved.enableGoogleSearchGrounding}, UrlContext=${saved.enableUrlContext}, CodeExec=${saved.enableCodeExecution}, Thinking=${saved.thinkingLevel})`,
+  );
+  res.json({ ok: true, playgroundConfig: saved });
+});
+
 app.get("/admin/categories", (_req, res) => {
   const cats = store.get().categories;
   res.json({
@@ -750,6 +1009,7 @@ app.put("/admin/categories/:category", (req, res) => {
   const body = (req.body ?? {}) as {
     policy?: DistributionPolicy;
     modelKeys?: string[];
+    preferGroundedSearch?: boolean;
   };
 
   const validPolicies = new Set<DistributionPolicy>([
@@ -766,6 +1026,9 @@ app.put("/admin/categories/:category", (req, res) => {
     const bucket = draft.categories[category];
     if (body.policy) {
       bucket.policy = body.policy;
+    }
+    if (typeof body.preferGroundedSearch === "boolean") {
+      bucket.preferGroundedSearch = body.preferGroundedSearch;
     }
     if (Array.isArray(body.modelKeys)) {
       const normalized = Array.from(
@@ -898,29 +1161,128 @@ app.delete("/admin/logs", (_req, res) => {
 });
 
 app.get("/admin/settings", (_req, res) => {
+  const s = store.get().settings;
   res.json({
-    settings: store.get().settings,
+    settings: {
+      ...s,
+      challengePinHash: null,
+    },
+    challengePinConfigured: Boolean(s.challengePinHash),
     gatewayApiKey: store.getGatewayApiKeyPlaintext(),
   });
 });
 
 app.put("/admin/settings", (req, res) => {
-  const settings = (req.body as { settings?: Partial<StoreSettings> } | undefined)?.settings;
+  const body = (req.body ?? {}) as {
+    settings?: Partial<StoreSettings>;
+    newChallengePin?: string;
+    clearChallengePin?: boolean;
+  };
+  const settings = body.settings;
   if (!settings || typeof settings !== "object") {
     throw new HttpError(400, "settings object is required");
   }
+  if (typeof settings.publicBaseUrl === "string" && !isValidPublicBaseUrl(settings.publicBaseUrl)) {
+    throw new HttpError(400, "Invalid publicBaseUrl (must be http:// or https://)");
+  }
+  if (body.newChallengePin && body.newChallengePin.trim().length < 4) {
+    throw new HttpError(400, "Challenge PIN must be at least 4 characters");
+  }
+
   store.update((draft) => {
+    const { challengePinHash: _ignoredHash, ...safePatch } = settings;
     draft.settings = {
       ...draft.settings,
-      ...settings,
+      ...safePatch,
+      publicBaseUrl:
+        typeof safePatch.publicBaseUrl === "string"
+          ? safePatch.publicBaseUrl.trim().replace(/\/$/, "")
+          : draft.settings.publicBaseUrl,
       contextBudgets: {
         ...draft.settings.contextBudgets,
-        ...(settings.contextBudgets ?? {}),
+        ...(safePatch.contextBudgets ?? {}),
       },
     };
+    if (body.clearChallengePin) {
+      draft.settings.challengePinHash = null;
+      draft.settings.challengePinEnabled = false;
+    } else if (body.newChallengePin && body.newChallengePin.trim()) {
+      draft.settings.challengePinHash = hashPassword(body.newChallengePin.trim());
+    }
   });
   store.appendLog("info", "gateway", "settings_updated", "Saved runtime settings to data/store.json");
-  res.json({ settings: store.get().settings });
+  const updated = store.get().settings;
+  res.json({
+    settings: { ...updated, challengePinHash: null },
+    challengePinConfigured: Boolean(updated.challengePinHash),
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+/* Goal-Driven Evolution Center Admin Endpoints                               */
+/* -------------------------------------------------------------------------- */
+
+app.get("/admin/evolution", (_req, res) => {
+  const data = store.get();
+  const fitness = gatewayRouter.telemetry.computeFitness();
+  res.json({
+    constitution: data.evolutionConstitution,
+    fitness,
+    telemetrySummary: fitness.metrics,
+    recentEvents: data.telemetryEvents.slice(0, 60),
+    proposals: data.evolutionProposals,
+    snapshots: data.evolutionSnapshots.map((s) => ({
+      id: s.id,
+      createdAt: s.createdAt,
+      proposalId: s.proposalId,
+      proposalTitle: s.proposalTitle,
+    })),
+    activeChallengeHolds: gatewayRouter.challengeLinks.listActiveHolds(),
+  });
+});
+
+app.put("/admin/evolution/constitution", (req, res) => {
+  const body = (req.body ?? {}) as { constitution?: EvolutionConstitution };
+  if (!body.constitution || !body.constitution.weights || !body.constitution.targets) {
+    throw new HttpError(400, "constitution weights and targets are required");
+  }
+  const updated = gatewayRouter.evolution.updateConstitution(body.constitution);
+  res.json({ ok: true, constitution: updated });
+});
+
+app.post("/admin/evolution/analyze", async (_req, res) => {
+  const result = await gatewayRouter.runEvolutionAnalysis();
+  res.json({ ok: true, ...result });
+});
+
+app.post("/admin/evolution/proposals/:id/approve", (req, res) => {
+  const id = String(req.params.id ?? "").trim();
+  try {
+    const out = gatewayRouter.evolution.approveProposal(id);
+    res.json({ ok: true, ...out });
+  } catch (err) {
+    throw new HttpError(400, err instanceof Error ? err.message : "Failed to approve proposal");
+  }
+});
+
+app.post("/admin/evolution/proposals/:id/reject", (req, res) => {
+  const id = String(req.params.id ?? "").trim();
+  try {
+    const proposal = gatewayRouter.evolution.rejectProposal(id);
+    res.json({ ok: true, proposal });
+  } catch (err) {
+    throw new HttpError(404, err instanceof Error ? err.message : "Proposal not found");
+  }
+});
+
+app.post("/admin/evolution/rollback/:snapshotId", (req, res) => {
+  const snapshotId = String(req.params.snapshotId ?? "").trim();
+  try {
+    const snapshot = gatewayRouter.evolution.rollbackSnapshot(snapshotId);
+    res.json({ ok: true, snapshotId: snapshot.id, proposalTitle: snapshot.proposalTitle });
+  } catch (err) {
+    throw new HttpError(404, err instanceof Error ? err.message : "Snapshot not found");
+  }
 });
 
 app.post("/admin/security/rotate", (req, res) => {
@@ -973,6 +1335,8 @@ app.post("/admin/playground/chat", async (req, res) => {
     enableTestTool?: boolean;
     taskHeader?: string;
     conversationId?: string;
+    simulateChallenge?: boolean;
+    simulateDomDrift?: boolean;
   };
   const model = String(body.model ?? "auto/smart");
   const prompt = String(body.prompt ?? "").trim();
@@ -995,35 +1359,175 @@ app.post("/admin/playground/chat", async (req, res) => {
       ]
     : undefined;
 
-  const execRes = await gatewayRouter.executeChat({
-    jobId: `chatcmpl-play-${crypto.randomUUID().replace(/-/g, "").slice(0, 10)}`,
-    idempotencyKey: null,
-    client: "TestConsole",
-    chat: {
-      model,
-      messages: [{ role: "user", content: prompt }],
-      tools,
-      tool_choice: tools ? "auto" : undefined,
-      stream: false,
-    },
-    structuredOutput: null,
-    conversationId: body.conversationId || `playground:${Date.now()}`,
-    taskHeader: body.taskHeader || null,
-  });
+  try {
+    const execRes = await gatewayRouter.executeChat({
+      jobId: `chatcmpl-play-${crypto.randomUUID().replace(/-/g, "").slice(0, 10)}`,
+      idempotencyKey: null,
+      client: "TestConsole",
+      chat: {
+        model,
+        messages: [{ role: "user", content: prompt }],
+        tools,
+        tool_choice: tools ? "auto" : undefined,
+        stream: false,
+      },
+      structuredOutput: null,
+      conversationId: body.conversationId || `playground:${Date.now()}`,
+      taskHeader: body.taskHeader || null,
+      requestOriginUrl: resolveRequestOrigin(req),
+      simulateChallenge: Boolean(body.simulateChallenge),
+      simulateDomDrift: Boolean(body.simulateDomDrift),
+    });
 
-  res.json({
-    id: execRes.jobId,
-    model,
-    resolvedProvider: execRes.resolvedProvider,
-    resolvedModel: execRes.resolvedModel,
-    latencyMs: execRes.latencyMs,
-    classification: execRes.classification,
-    distributionPolicy: execRes.distributionPolicy,
-    fallbackHops: execRes.fallbackHops,
-    content: execRes.result.content ?? "",
-    toolCalls: execRes.result.tool_calls ?? null,
-    rawMetadata: completedChatResponse(execRes.jobId, execRes.resolvedModel, execRes.result),
-  });
+    res.json({
+      id: execRes.jobId,
+      model,
+      resolvedProvider: execRes.resolvedProvider,
+      resolvedModel: execRes.resolvedModel,
+      latencyMs: execRes.latencyMs,
+      classification: execRes.classification,
+      distributionPolicy: execRes.distributionPolicy,
+      fallbackHops: execRes.fallbackHops,
+      domDriftHealReport: execRes.domDriftHealReport ?? null,
+      content: execRes.result.content ?? "",
+      toolCalls: execRes.result.tool_calls ?? null,
+      rawMetadata: completedChatResponse(execRes.jobId, execRes.resolvedModel, execRes.result),
+    });
+  } catch (err) {
+    if (err instanceof DomDriftReportError) {
+      res.status(200).json({
+        id: `chatcmpl-drift-${Date.now()}`,
+        model,
+        resolvedProvider: err.healReport.providerId,
+        resolvedModel: model,
+        latencyMs: 0,
+        fallbackHops: [],
+        domDriftPaused: true,
+        domDriftHealReport: err.healReport,
+        content: err.message,
+        toolCalls: null,
+      });
+      return;
+    }
+    if (err instanceof ChallengeHoldExpiredError) {
+      throw new HttpError(err.httpStatus, err.message);
+    }
+    throw err;
+  }
+});
+
+app.post("/admin/playground/chat/stream", async (req, res) => {
+  const body = (req.body ?? {}) as {
+    model?: string;
+    prompt?: string;
+    enableTestTool?: boolean;
+    taskHeader?: string;
+    conversationId?: string;
+    simulateChallenge?: boolean;
+    simulateDomDrift?: boolean;
+  };
+  const model = String(body.model ?? "auto/smart");
+  const prompt = String(body.prompt ?? "").trim();
+  if (!prompt) throw new HttpError(400, "Prompt is required");
+
+  const tools = body.enableTestTool
+    ? [
+        {
+          type: "function",
+          function: {
+            name: "read_workspace_status",
+            description: "Inspect gateway or file status",
+            parameters: {
+              type: "object",
+              properties: { target: { type: "string" } },
+              required: ["target"],
+            },
+          },
+        },
+      ]
+    : undefined;
+
+  res.status(200);
+  res.setHeader("Content-Type", "text/event-stream");
+  res.setHeader("Cache-Control", "no-cache");
+  res.setHeader("Connection", "close");
+  res.setHeader("X-Accel-Buffering", "no");
+
+  const writeEvent = (eventName: string, data: unknown) => {
+    if (!res.writableEnded) {
+      res.write(`event: ${eventName}\ndata: ${JSON.stringify(data)}\n\n`);
+    }
+  };
+
+  const keepalive = setInterval(() => {
+    if (!res.writableEnded) {
+      res.write(`: heartbeat\n\n`);
+    }
+  }, 10_000);
+
+  try {
+    const execRes = await gatewayRouter.executeChat({
+      jobId: `chatcmpl-play-${crypto.randomUUID().replace(/-/g, "").slice(0, 10)}`,
+      idempotencyKey: null,
+      client: "TestConsole",
+      chat: {
+        model,
+        messages: [{ role: "user", content: prompt }],
+        tools,
+        tool_choice: tools ? "auto" : undefined,
+        stream: true,
+      },
+      structuredOutput: null,
+      conversationId: body.conversationId || `playground:${Date.now()}`,
+      taskHeader: body.taskHeader || null,
+      requestOriginUrl: resolveRequestOrigin(req),
+      simulateChallenge: Boolean(body.simulateChallenge),
+      simulateDomDrift: Boolean(body.simulateDomDrift),
+      onDomDrift: (report) => {
+        writeEvent("dom_drift", report);
+      },
+      onChallengeLink: (info) => {
+        writeEvent("challenge_link", {
+          ...info,
+          notice: `[WMAdapter] Human verification needed on ${info.providerName}. Open link to verify and auto-resume: ${info.challengeUrl}`,
+        });
+      },
+    });
+
+    clearInterval(keepalive);
+    writeEvent("result", {
+      id: execRes.jobId,
+      model,
+      resolvedProvider: execRes.resolvedProvider,
+      resolvedModel: execRes.resolvedModel,
+      latencyMs: execRes.latencyMs,
+      classification: execRes.classification,
+      distributionPolicy: execRes.distributionPolicy,
+      fallbackHops: execRes.fallbackHops,
+      domDriftHealReport: execRes.domDriftHealReport ?? null,
+      content: execRes.result.content ?? "",
+      toolCalls: execRes.result.tool_calls ?? null,
+      rawMetadata: completedChatResponse(execRes.jobId, execRes.resolvedModel, execRes.result),
+    });
+  } catch (err) {
+    clearInterval(keepalive);
+    if (err instanceof DomDriftReportError) {
+      writeEvent("error", {
+        message: err.message,
+        domDriftHealReport: err.healReport,
+      });
+    } else {
+      writeEvent("error", {
+        message: err instanceof Error ? err.message : "Playground stream failed",
+        challengeUrl: err instanceof ChallengeHoldExpiredError ? err.challengeUrl : undefined,
+      });
+    }
+  }
+
+  if (!res.writableEnded) {
+    res.write("event: done\ndata: [DONE]\n\n");
+    res.end();
+  }
 });
 
 /* -------------------------------------------------------------------------- */
@@ -1079,6 +1583,32 @@ async function handleChatCompletion(req: Request, res: Response, payload: ChatRe
 
   const taskHeader =
     typeof req.headers["x-wmadapter-task"] === "string" ? req.headers["x-wmadapter-task"] : null;
+  const simulateChallenge =
+    String(req.headers["x-wmadapter-simulate-challenge"] ?? "").toLowerCase() === "true";
+  const requestOriginUrl = resolveRequestOrigin(req);
+
+  const created = Math.floor(Date.now() / 1000);
+  const makeChunk = (delta: Record<string, unknown>, finish: string | null = null) => ({
+    id: requestId,
+    object: "chat.completion.chunk",
+    created,
+    model,
+    choices: [{ index: 0, delta, finish_reason: finish }],
+  });
+
+  let streamReadyForLiveWrites = false;
+  const bufferedChallengeNotices: Array<{
+    providerName: string;
+    challengeUrl: string;
+  }> = [];
+
+  const emitChallengeNoticeToSse = (info: { providerName: string; challengeUrl: string }) => {
+    const notice = `[WMAdapter] Human verification needed on ${info.providerName}. Open link to verify and auto-resume: ${info.challengeUrl}`;
+    res.write(sse(makeChunk({ reasoning_content: `${notice}\n` })));
+    if (store.get().settings.challengeEmitContentNote) {
+      res.write(sse(makeChunk({ content: `${notice}\n\n` })));
+    }
+  };
 
   let job: InferenceJob<RoutedExecutionResult>;
   try {
@@ -1114,6 +1644,17 @@ async function handleChatCompletion(req: Request, res: Response, payload: ChatRe
           structuredOutput,
           conversationId,
           taskHeader,
+          requestOriginUrl,
+          simulateChallenge,
+          onChallengeLink: payload.stream
+            ? (info) => {
+                if (streamReadyForLiveWrites && !res.writableEnded) {
+                  emitChallengeNoticeToSse(info);
+                } else {
+                  bufferedChallengeNotices.push(info);
+                }
+              }
+            : undefined,
         });
         if (structuredOutput) {
           validateStructuredOutput(exec.result.content ?? "", structuredOutput);
@@ -1132,6 +1673,9 @@ async function handleChatCompletion(req: Request, res: Response, payload: ChatRe
 
   await new Promise((r) => setTimeout(r, 0));
   if (job.done && job.error !== undefined) {
+    if (job.error instanceof ChallengeHoldExpiredError) {
+      throw new HttpError(job.error.httpStatus, job.error.message);
+    }
     throw new HttpError(503, job.error instanceof Error ? job.error.message : "provider_unavailable");
   }
 
@@ -1153,16 +1697,13 @@ async function handleChatCompletion(req: Request, res: Response, payload: ChatRe
     res.setHeader("Connection", "close");
     res.setHeader("X-Accel-Buffering", "no");
 
-    const created = Math.floor(Date.now() / 1000);
-    const makeChunk = (delta: Record<string, unknown>, finish: string | null = null) => ({
-      id: job.jobId,
-      object: "chat.completion.chunk",
-      created,
-      model,
-      choices: [{ index: 0, delta, finish_reason: finish }],
-    });
-
     res.write(sse(makeChunk({ role: "assistant", content: "" })));
+    streamReadyForLiveWrites = true;
+    while (bufferedChallengeNotices.length > 0) {
+      const info = bufferedChallengeNotices.shift()!;
+      emitChallengeNoticeToSse(info);
+    }
+
     const hbMs = Math.max(1, store.get().settings.streamHeartbeatSeconds) * 1000;
     const heartbeat = setInterval(() => {
       if (!res.writableEnded) {
@@ -1170,10 +1711,16 @@ async function handleChatCompletion(req: Request, res: Response, payload: ChatRe
         res.write(sse(makeChunk({})));
       }
     }, hbMs);
+    const sseCommentKeepalive = setInterval(() => {
+      if (!res.writableEnded) {
+        res.write(": heartbeat\n\n");
+      }
+    }, 10_000);
 
     try {
       const exec = await job.wait();
       clearInterval(heartbeat);
+      clearInterval(sseCommentKeepalive);
       const delta =
         exec.result.tool_calls && exec.result.tool_calls.length > 0
           ? { tool_calls: exec.result.tool_calls.map((call, index) => ({ index, ...call })) }
@@ -1194,12 +1741,13 @@ async function handleChatCompletion(req: Request, res: Response, payload: ChatRe
       }
     } catch (err) {
       clearInterval(heartbeat);
+      clearInterval(sseCommentKeepalive);
       res.write(
         sse(
           errorEnvelope(
             err instanceof Error ? err.message : "provider_error",
             "server_error",
-            "provider_error",
+            err instanceof ChallengeHoldExpiredError ? "challenge_verification_timeout" : "provider_error",
           ),
         ),
       );
@@ -1213,6 +1761,9 @@ async function handleChatCompletion(req: Request, res: Response, payload: ChatRe
     const exec = await job.wait();
     res.json(completedChatResponse(job.jobId, exec.resolvedModel, exec.result));
   } catch (err) {
+    if (err instanceof ChallengeHoldExpiredError) {
+      throw new HttpError(err.httpStatus, err.message);
+    }
     throw new HttpError(503, err instanceof Error ? err.message : "provider_unavailable");
   }
 }
@@ -1391,6 +1942,7 @@ app.post("/v1/images/generations", handleImages);
 const server = http.createServer(app);
 const wsRealtime = new WebSocketServer({ noServer: true });
 const wsBrowserAuth = new WebSocketServer({ noServer: true });
+const wsChallengeAuth = new WebSocketServer({ noServer: true });
 
 server.on("upgrade", (req, socket, head) => {
   const urlStr = req.url || "/";
@@ -1417,14 +1969,25 @@ server.on("upgrade", (req, socket, head) => {
     return;
   }
 
+  if (parsed.pathname.startsWith("/ws/challenge-auth/")) {
+    const challengeToken = parsed.pathname.replace("/ws/challenge-auth/", "").trim();
+    const valid = gatewayRouter.challengeLinks.validateTokenForProvider(challengeToken);
+    if (!valid) {
+      socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
+      socket.destroy();
+      return;
+    }
+    wsChallengeAuth.handleUpgrade(req, socket, head, (ws) => {
+      wsChallengeAuth.emit("connection", ws, req, challengeToken, valid.providerId);
+    });
+    return;
+  }
+
   socket.destroy();
 });
 
 wsBrowserAuth.on("connection", async (ws: WebSocket, _req: http.IncomingMessage, parsedUrl: URL) => {
-  const providerId = parsedUrl.pathname.replace("/ws/browser-auth/", "") as
-    | "deepseek_web"
-    | "qwen_web"
-    | "ai_studio_web";
+  const providerId = parsedUrl.pathname.replace("/ws/browser-auth/", "") as WebProviderId;
   const wp = store.get().webProviders[providerId];
   if (!wp) {
     ws.send(JSON.stringify({ type: "error", message: `Unknown provider ${providerId}` }));
@@ -1495,8 +2058,95 @@ wsBrowserAuth.on("connection", async (ws: WebSocket, _req: http.IncomingMessage,
   });
 });
 
+wsChallengeAuth.on(
+  "connection",
+  async (
+    ws: WebSocket,
+    _req: http.IncomingMessage,
+    challengeToken: string,
+    providerId: string,
+  ) => {
+    const wp = store.get().webProviders[providerId as WebProviderId];
+    if (!wp) {
+      ws.send(JSON.stringify({ type: "error", message: `Unknown provider ${providerId}` }));
+      ws.close();
+      return;
+    }
+
+    const session = await gatewayRouter.getBrowserDriver().openInteractiveStream(wp, (frame) => {
+      if (ws.readyState === ws.OPEN) {
+        ws.send(JSON.stringify(frame));
+      }
+    });
+
+    ws.on("message", async (raw: Buffer | ArrayBuffer | Buffer[]) => {
+      try {
+        const msg = JSON.parse(raw.toString("utf8")) as {
+          type: string;
+          x?: number;
+          y?: number;
+          deltaY?: number;
+          text?: string;
+          key?: string;
+          pin?: string;
+        };
+        if (msg.type === "click" && typeof msg.x === "number" && typeof msg.y === "number") {
+          await session.click(msg.x, msg.y);
+        } else if (msg.type === "scroll" && typeof msg.deltaY === "number") {
+          await session.scroll(msg.deltaY);
+        } else if (msg.type === "type" && typeof msg.text === "string") {
+          await session.typeText(msg.text);
+        } else if (msg.type === "key" && typeof msg.key === "string") {
+          await session.pressKey(msg.key);
+        } else if (msg.type === "finish") {
+          if (!gatewayRouter.challengeLinks.verifyPinIfRequired(msg.pin)) {
+            ws.send(JSON.stringify({ type: "error", message: "Invalid verification PIN" }));
+            return;
+          }
+          const exported = await session.exportStorageState();
+          store.update((draft) => {
+            draft.webProviders[providerId as WebProviderId].encryptedStorageState =
+              encryptSecret(exported);
+          });
+          const resolved = gatewayRouter.challengeLinks.resolveToken(challengeToken);
+          if (!resolved) {
+            ws.send(JSON.stringify({ type: "error", message: "Verification link expired or used" }));
+            return;
+          }
+          resilience.resumeProvider(providerId);
+          await gatewayRouter.discovery.discoverForProvider(providerId).catch(() => null);
+          ws.send(JSON.stringify({ type: "saved", ok: true, providerId }));
+        }
+      } catch (err) {
+        ws.send(
+          JSON.stringify({
+            type: "error",
+            message: err instanceof Error ? err.message : "Challenge verification action failed",
+          }),
+        );
+      }
+    });
+
+    ws.on("close", () => {
+      void session.close();
+    });
+  },
+);
+
 const port = Number(process.env.PORT) || 3000;
 const host = process.env.HOST || "0.0.0.0";
+
+// Optional periodic Evolution Center self-reflection scheduler
+let lastAutoAnalysisMs = 0;
+const evolutionTicker = setInterval(() => {
+  const s = store.get().settings;
+  if (!s.evolutionScheduleEnabled) return;
+  const intervalMs = Math.max(5, s.evolutionIntervalMinutes || 60) * 60_000;
+  if (Date.now() - lastAutoAnalysisMs >= intervalMs) {
+    lastAutoAnalysisMs = Date.now();
+    void gatewayRouter.runEvolutionAnalysis().catch(() => {});
+  }
+}, 60_000);
 
 async function startServer() {
   const autoDriver = await createAutoBrowserDriver();
@@ -1546,6 +2196,7 @@ async function startServer() {
 void startServer();
 
 process.on("SIGTERM", () => {
+  clearInterval(evolutionTicker);
   responseState.clear();
   inferenceJobs.clear();
   server.close();

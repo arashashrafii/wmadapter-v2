@@ -80,6 +80,13 @@ export const ProviderStateBadge: React.FC<{
           CHALLENGE_PAUSED
         </span>
       );
+    case "DOM_DRIFT":
+      return (
+        <span className="inline-flex items-center gap-1.5 rounded border border-orange-500/40 bg-orange-500/15 px-2 py-0.5 text-xs font-medium text-orange-200 whitespace-nowrap shrink-0">
+          <AlertTriangle className="h-3.5 w-3.5 text-orange-400" />
+          DOM_DRIFT
+        </span>
+      );
     case "NEEDS_AUTH":
       return (
         <span className="inline-flex items-center gap-1.5 rounded border border-amber-500/35 bg-amber-500/15 px-2 py-0.5 text-xs font-medium text-amber-200 whitespace-nowrap shrink-0">
@@ -165,6 +172,13 @@ export const JobStatusBadge: React.FC<{ status: JobStatus; heartbeatCount?: numb
           Streaming HB{typeof heartbeatCount === "number" ? ` (${heartbeatCount})` : ""}
         </span>
       );
+    case "awaiting_verification":
+      return (
+        <span className="inline-flex items-center gap-1.5 rounded border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 text-xs font-medium text-amber-200 whitespace-nowrap">
+          <ShieldAlert className="h-3 w-3 text-amber-400" />
+          Awaiting Verify
+        </span>
+      );
     case "completed":
       return (
         <span className="inline-flex items-center gap-1.5 rounded border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-xs font-medium text-emerald-300 whitespace-nowrap">
@@ -207,6 +221,12 @@ export const LogCategoryBadge: React.FC<{ category: LogCategory }> = ({ category
       return (
         <span className="inline-flex items-center font-mono text-[11px] font-semibold text-rose-300 whitespace-nowrap">
           ANTI-BOT
+        </span>
+      );
+    case "dom_drift":
+      return (
+        <span className="inline-flex items-center font-mono text-[11px] font-semibold text-orange-300 whitespace-nowrap">
+          DOM DRIFT
         </span>
       );
     case "rate_limit_429":

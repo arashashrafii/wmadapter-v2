@@ -1,10 +1,12 @@
 import type { ResilienceManager } from "../resilience";
-import type {
-  DiscoveredModelRecord,
-  DistributionPolicy,
-  StoreRepository,
-  TaskCategory,
-  TosRiskClass,
+import {
+  type DiscoveredModelRecord,
+  type DistributionPolicy,
+  type StoreRepository,
+  type TaskCategory,
+  type TosRiskClass,
+  WEB_PROVIDER_IDS,
+  type WebProviderId,
 } from "../store";
 
 export interface DistributedCandidate {
@@ -76,8 +78,16 @@ export class LoadDistributor {
         maxTurns: 12,
       };
     }
-    if (providerId === "deepseek_web" || providerId === "qwen_web" || providerId === "ai_studio_web") {
-      const wp = data.webProviders[providerId];
+    if (providerId === "z_ai_api") {
+      return {
+        isBrowser: false,
+        enabled: data.zaiPool.enabled && data.zaiPool.keys.length > 0,
+        name: "Z.ai Official Free API Pool",
+        maxTurns: 12,
+      };
+    }
+    if (WEB_PROVIDER_IDS.includes(providerId as WebProviderId)) {
+      const wp = data.webProviders[providerId as WebProviderId];
       return {
         isBrowser: true,
         enabled: wp.enabled,
@@ -154,8 +164,19 @@ export class LoadDistributor {
       });
     }
 
+    const applyGroundedPreference = (list: DistributedCandidate[]): DistributedCandidate[] => {
+      if (category === "research" && bucket.preferGroundedSearch) {
+        const grounded = list.filter((c) => c.providerId === "ai_studio_web");
+        if (grounded.length > 0) {
+          const rest = list.filter((c) => c.providerId !== "ai_studio_web");
+          return [...grounded, ...rest];
+        }
+      }
+      return list;
+    };
+
     if (eligible.length <= 1) {
-      return { category, policy: bucket.policy, candidates: eligible };
+      return { category, policy: bucket.policy, candidates: applyGroundedPreference(eligible) };
     }
 
     const loadScore = (c: DistributedCandidate) => {
@@ -167,7 +188,7 @@ export class LoadDistributor {
     const sortedLeastLoaded = [...eligible].sort((a, b) => loadScore(a) - loadScore(b));
 
     if (bucket.policy === "least-loaded") {
-      return { category, policy: bucket.policy, candidates: sortedLeastLoaded };
+      return { category, policy: bucket.policy, candidates: applyGroundedPreference(sortedLeastLoaded) };
     }
 
     if (bucket.policy === "round-robin") {
@@ -177,7 +198,7 @@ export class LoadDistributor {
       return {
         category,
         policy: bucket.policy,
-        candidates: [...eligible.slice(idx), ...eligible.slice(0, idx)],
+        candidates: applyGroundedPreference([...eligible.slice(idx), ...eligible.slice(0, idx)]),
       };
     }
 
@@ -187,7 +208,7 @@ export class LoadDistributor {
       return {
         category,
         policy: bucket.policy,
-        candidates: [...safe, ...web],
+        candidates: applyGroundedPreference([...safe, ...web]),
       };
     }
 
@@ -203,12 +224,12 @@ export class LoadDistributor {
         return {
           category,
           policy: bucket.policy,
-          candidates: [
+          candidates: applyGroundedPreference([
             matched,
             ...sortedLeastLoaded.filter(
               (c) => !(c.providerId === matched.providerId && c.modelId === matched.modelId),
             ),
-          ],
+          ]),
         };
       }
     }
@@ -219,7 +240,7 @@ export class LoadDistributor {
       modelId: chosen.modelId,
       turns: 0,
     });
-    return { category, policy: bucket.policy, candidates: sortedLeastLoaded };
+    return { category, policy: bucket.policy, candidates: applyGroundedPreference(sortedLeastLoaded) };
   }
 
   recordModelExecution(
@@ -303,9 +324,11 @@ export class LoadDistributor {
     };
 
     ensureProv("gemini_api");
+    ensureProv("z_ai_api");
     ensureProv("deepseek_web");
     ensureProv("qwen_web");
     ensureProv("ai_studio_web");
+    ensureProv("z_ai_web");
     for (const c of data.customApis) ensureProv(c.id);
 
     const normalizedModels = data.discoveredModels.map((m) => {

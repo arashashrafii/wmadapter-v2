@@ -54,6 +54,7 @@ export interface TaskCategoryBucket {
   modelKeys: string[]; // `${providerId}::${modelId}`
   excludedKeys: string[];
   manualOverride: boolean;
+  preferGroundedSearch?: boolean;
 }
 
 export interface StoredGeminiKey {
@@ -102,8 +103,54 @@ export interface StoredAntiBotConfig {
   };
 }
 
+export type SelectorSlotKey =
+  | "promptInput"
+  | "sendButton"
+  | "modelPickerTrigger"
+  | "modelOptionList"
+  | "stopButton"
+  | "responseContainer"
+  | "challengeIndicator";
+
+export const SELECTOR_SLOT_KEYS: readonly SelectorSlotKey[] = [
+  "promptInput",
+  "sendButton",
+  "modelPickerTrigger",
+  "modelOptionList",
+  "stopButton",
+  "responseContainer",
+  "challengeIndicator",
+] as const;
+
+export interface SelectorProfile {
+  version: number;
+  updatedAt: string;
+  lastVerifiedAt: string | null;
+  source: "default" | "healed" | "manual";
+  driftCount: number;
+  lastDriftReason: string | null;
+  lastSnapshotPreview: string | null;
+  selectors: Record<SelectorSlotKey, string[]>;
+}
+
+export interface AiStudioPlaygroundConfig {
+  enableGoogleSearchGrounding: boolean;
+  enableUrlContext: boolean;
+  enableCodeExecution: boolean;
+  thinkingLevel: "low" | "medium" | "high";
+}
+
+export type WebProviderId = "deepseek_web" | "qwen_web" | "ai_studio_web" | "z_ai_web";
+
+export const WEB_PROVIDER_IDS: readonly WebProviderId[] = [
+  "deepseek_web",
+  "qwen_web",
+  "ai_studio_web",
+  "z_ai_web",
+] as const;
+
 export interface StoredWebProviderConfig {
-  id: "deepseek_web" | "qwen_web" | "ai_studio_web";
+  id: WebProviderId;
   name: string;
   enabled: boolean;
   loginUrl: string;
@@ -112,12 +159,15 @@ export interface StoredWebProviderConfig {
   proxy: StoredProxyConfig;
   encryptedStorageState: string;
   antiBot: StoredAntiBotConfig;
+  selectorProfile: SelectorProfile;
+  playgroundConfig?: AiStudioPlaygroundConfig;
   requestsToday: number;
   avgLatencyMs: number;
   successRatePct: number;
 }
 
 export type ComboStrategy = "priority_fallback" | "round_robin" | "quota_aware" | "sticky_session";
+export type ChallengeRoutingPolicy = "spillover_first" | "hold_and_link";
 
 export interface StoredComboStep {
   id: string;
@@ -133,6 +183,7 @@ export interface StoredCombo {
   description: string;
   strategy: ComboStrategy;
   allowExperimentalWeb: boolean;
+  challengePolicy?: ChallengeRoutingPolicy;
   enabled: boolean;
   steps: StoredComboStep[];
   requestsToday: number;
@@ -144,7 +195,8 @@ export type LogCategory =
   | "warning"
   | "antibot_challenge"
   | "rate_limit_429"
-  | "breaker_tripped";
+  | "breaker_tripped"
+  | "dom_drift";
 
 export interface StoredLogEntry {
   id: string;
@@ -168,6 +220,19 @@ export interface StoreSettings {
   idleTimeoutMs: number;
   failureThreshold: number;
   breakerResetSeconds: number;
+  publicBaseUrl: string;
+  challengeHoldTimeoutSeconds: number;
+  challengePolicy: ChallengeRoutingPolicy;
+  challengeEmitContentNote: boolean;
+  challengeFallbackStatus: 503 | 429;
+  challengePinEnabled: boolean;
+  challengePinHash: string | null;
+  webToolBridgePromptSuffix: string;
+  evolutionScheduleEnabled: boolean;
+  evolutionIntervalMinutes: number;
+  evolutionModel: string;
+  selectorHealMode: "require_approval" | "auto_apply_verified";
+  selectorHealModel: string;
   contextBudgets: {
     opencode: number;
     openclaw: number;
@@ -176,6 +241,98 @@ export interface StoreSettings {
     pi: number;
     omp: number;
   };
+}
+
+export interface EvolutionConstitution {
+  weights: {
+    antiBotSafety: number; // e.g. 35
+    toolCallAccuracy: number; // e.g. 30
+    latencySpeed: number; // e.g. 20
+    tosCompliance: number; // e.g. 15
+  };
+  targets: {
+    maxChallengeRatePct: number;
+    minToolSuccessPct: number;
+    targetMedianLatencyMs: number;
+  };
+}
+
+export type TelemetryOutcome =
+  | "success"
+  | "malformed_tool_call"
+  | "rate_limit_429"
+  | "challenge_triggered"
+  | "dom_drift"
+  | "error";
+
+export interface TelemetryEventRecord {
+  id: string;
+  timestamp: string;
+  outcome: TelemetryOutcome;
+  clientName: string;
+  providerId: string;
+  modelId: string;
+  category: TaskCategory;
+  latencyMs: number;
+  contextTrimmed: boolean;
+  tosRisk: TosRiskClass;
+  detail?: string;
+}
+
+export type EvolutionProposalTier =
+  | "config_tuning"
+  | "prompt_tuning"
+  | "selector_patch"
+  | "code_patch";
+export type EvolutionProposalStatus = "pending" | "applied" | "rejected";
+
+export interface SelectorVerificationSummary {
+  slot: SelectorSlotKey;
+  selector: string;
+  matchedCount: number;
+  visible: boolean;
+  enabled: boolean;
+  passed: boolean;
+}
+
+export interface EvolutionProposalRecord {
+  id: string;
+  createdAt: string;
+  resolvedAt?: string;
+  tier: EvolutionProposalTier;
+  title: string;
+  summary: string;
+  evidence: string[];
+  beforeState: Record<string, unknown>;
+  afterState: Record<string, unknown>;
+  predictedImpact: string;
+  riskLevel: "low" | "medium" | "high";
+  status: EvolutionProposalStatus;
+  patchPayload?: {
+    kind:
+      | "antibot"
+      | "category_policy"
+      | "context_budget"
+      | "prompt_suffix"
+      | "challenge_policy"
+      | "selector_patch";
+    targetId?: string;
+    patch: Record<string, unknown>;
+  };
+  selectorVerification?: SelectorVerificationSummary[];
+  unifiedDiff?: string;
+  generatedByModel: string;
+}
+
+export interface EvolutionConfigSnapshot {
+  id: string;
+  createdAt: string;
+  proposalId: string;
+  proposalTitle: string;
+  settings: StoreSettings;
+  categories: Record<TaskCategory, TaskCategoryBucket>;
+  webAntiBot: Record<WebProviderId, StoredAntiBotConfig>;
+  webSelectorProfiles?: Record<WebProviderId, SelectorProfile>;
 }
 
 export interface WMAdapterStoreData {
@@ -191,8 +348,14 @@ export interface WMAdapterStoreData {
     avgLatencyMs: number;
     keys: StoredGeminiKey[];
   };
+  zaiPool: {
+    enabled: boolean;
+    requestsToday: number;
+    avgLatencyMs: number;
+    keys: StoredGeminiKey[];
+  };
   customApis: StoredCustomApiProvider[];
-  webProviders: Record<"deepseek_web" | "qwen_web" | "ai_studio_web", StoredWebProviderConfig>;
+  webProviders: Record<WebProviderId, StoredWebProviderConfig>;
   combos: StoredCombo[];
   discoveredModels: DiscoveredModelRecord[];
   categories: Record<TaskCategory, TaskCategoryBucket>;
@@ -204,6 +367,10 @@ export interface WMAdapterStoreData {
     avgLatencyMs: number;
     errors: number;
   }>;
+  evolutionConstitution: EvolutionConstitution;
+  telemetryEvents: TelemetryEventRecord[];
+  evolutionProposals: EvolutionProposalRecord[];
+  evolutionSnapshots: EvolutionConfigSnapshot[];
 }
 
 export interface StoreRepository {
@@ -228,19 +395,51 @@ export function inferCapabilitiesFromModelId(modelId: string): ModelCapability[]
     caps.add("image_gen");
     return [...caps];
   }
-  if (m.includes("vl") || m.includes("vision") || m.includes("omni")) {
+  if (m.includes("vl") || m.includes("vision") || m.includes("omni") || m.includes("4.6v")) {
     caps.add("vision");
   }
-  if (m.includes("reason") || m.includes("r1") || m.includes("pro") || m.includes("hydrogen") || m.includes("max")) {
+  if (
+    m.includes("reason") ||
+    m.includes("r1") ||
+    m.includes("pro") ||
+    m.includes("hydrogen") ||
+    m.includes("max") ||
+    m.includes("qwq") ||
+    m === "glm-5.3"
+  ) {
     caps.add("reasoning");
   }
-  if (m.includes("code") || m.includes("chat") || m.includes("hydrogen") || m.includes("flash") || m.includes("max") || m.includes("plus")) {
+  if (
+    m.includes("code") ||
+    m.includes("chat") ||
+    m.includes("hydrogen") ||
+    m.includes("flash") ||
+    m.includes("max") ||
+    m.includes("plus") ||
+    m.includes("glm") ||
+    m.includes("deepseek")
+  ) {
     caps.add("coding");
   }
-  if (m.includes("flash") || m.includes("lite") || m.includes("mini") || m.includes("turbo") || m.includes("haiku")) {
+  if (
+    m.includes("flash") ||
+    m.includes("lite") ||
+    m.includes("mini") ||
+    m.includes("turbo") ||
+    m.includes("haiku")
+  ) {
     caps.add("fast");
   }
-  if (m.includes("chat") || m.includes("plus") || m.includes("pro") || m.includes("hydrogen") || m.includes("flash") || m.includes("max")) {
+  if (
+    m.includes("chat") ||
+    m.includes("plus") ||
+    m.includes("pro") ||
+    m.includes("hydrogen") ||
+    m.includes("flash") ||
+    m.includes("max") ||
+    m.includes("glm-5") ||
+    m.includes("versatile")
+  ) {
     caps.add("research");
   }
   if (caps.size === 0) {
@@ -285,6 +484,10 @@ export function createDefaultDiscoveredModels(): DiscoveredModelRecord[] {
     mk("gemini_api", "gemini-3.6-flash", "Gemini 3.6 Flash (Free API)", ["fast", "research"], "safe", 290),
     mk("gemini_api", "gemini-3.5-flash-lite", "Gemini 3.5 Flash Lite (Free API)", ["fast"], "safe", 210),
 
+    mk("z_ai_api", "glm-4.7-flash", "GLM-4.7 Flash (Z.ai Free API)", ["fast", "coding"], "safe", 310),
+    mk("z_ai_api", "glm-4.5-flash", "GLM-4.5 Flash (Z.ai Free API)", ["fast"], "safe", 260),
+    mk("z_ai_api", "glm-4.6v-flash", "GLM-4.6V Flash (Z.ai Free Vision)", ["vision", "fast"], "safe", 410),
+
     mk("deepseek_web", "deepseek-chat", "DeepSeek V3 Chat (Web)", ["coding", "research", "fast"], "experimental/web", 2400),
     mk("deepseek_web", "deepseek-reasoner", "DeepSeek R1 Reasoner (Web)", ["reasoning", "coding"], "experimental/web", 3600),
 
@@ -293,9 +496,224 @@ export function createDefaultDiscoveredModels(): DiscoveredModelRecord[] {
     mk("qwen_web", "qwen3.8-omni-flash", "Qwen 3.8 Omni Flash (Web)", ["vision", "fast", "research"], "experimental/web", 1900),
     mk("qwen_web", "qwen-image-3.0", "Qwen Image 3.0 (Web)", ["image_gen"], "experimental/web", 4500),
 
-    mk("ai_studio_web", "gemini-4-hydrogen-web", "Gemini 4 Hydrogen (AI Studio Web)", ["coding", "reasoning", "vision"], "experimental/web", 2600),
+    mk("ai_studio_web", "gemini-4-hydrogen-web", "Gemini 4 Hydrogen (AI Studio Web)", ["coding", "reasoning", "research", "vision"], "experimental/web", 2600),
     mk("ai_studio_web", "gemini-3.8-pro-web", "Gemini 3.8 Pro (AI Studio Web)", ["reasoning", "research", "vision"], "experimental/web", 2900),
+    mk("ai_studio_web", "gemini-3.8-flash-web", "Gemini 3.8 Flash (AI Studio Web)", ["fast", "coding", "research", "vision"], "experimental/web", 1950),
+
+    mk("z_ai_web", "glm-5.3", "GLM-5.3 (Z.ai Web)", ["coding", "reasoning", "research"], "experimental/web", 2300),
+    mk("z_ai_web", "glm-5.3-flash", "GLM-5.3 Flash (Z.ai Web)", ["fast", "coding"], "experimental/web", 1700),
+    mk("z_ai_web", "glm-5.2", "GLM-5.2 (Z.ai Web)", ["coding", "research"], "experimental/web", 2500),
   ];
+}
+
+export function createDefaultAiStudioPlaygroundConfig(): AiStudioPlaygroundConfig {
+  return {
+    enableGoogleSearchGrounding: true,
+    enableUrlContext: false,
+    enableCodeExecution: false,
+    thinkingLevel: "medium",
+  };
+}
+
+export function createDefaultSelectorProfile(providerId: WebProviderId): SelectorProfile {
+  const now = new Date().toISOString();
+  if (providerId === "deepseek_web") {
+    return {
+      version: 1,
+      updatedAt: now,
+      lastVerifiedAt: null,
+      source: "default",
+      driftCount: 0,
+      lastDriftReason: null,
+      lastSnapshotPreview: null,
+      selectors: {
+        promptInput: [
+          'textarea[placeholder*="DeepSeek" i]',
+          'textarea[placeholder*="Message" i]',
+          'div[role="textbox"][contenteditable="true"]',
+          "main textarea",
+        ],
+        sendButton: [
+          'button[aria-label*="Send" i]',
+          'div[role="button"][aria-label*="Send" i]',
+          'button[data-testid="send-button"]',
+          'form button[type="submit"]',
+        ],
+        modelPickerTrigger: [
+          'button[aria-label*="DeepThink" i]',
+          'button[aria-label*="Model" i]',
+          '[role="combobox"]',
+        ],
+        modelOptionList: [
+          '[role="listbox"] [role="option"]',
+          '[role="menu"] [role="menuitem"]',
+          "[data-model-id]",
+        ],
+        stopButton: [
+          'button[aria-label*="Stop" i]',
+          'button[data-testid="stop-button"]',
+        ],
+        responseContainer: [
+          '[data-message-author-role="assistant"]',
+          ".ds-markdown",
+          'main [role="article"]',
+        ],
+        challengeIndicator: [
+          'iframe[src*="challenges.cloudflare.com"]',
+          '[class*="cf-turnstile"]',
+          'iframe[src*="captcha"]',
+        ],
+      },
+    };
+  }
+
+  if (providerId === "qwen_web") {
+    return {
+      version: 1,
+      updatedAt: now,
+      lastVerifiedAt: null,
+      source: "default",
+      driftCount: 0,
+      lastDriftReason: null,
+      lastSnapshotPreview: null,
+      selectors: {
+        promptInput: [
+          'textarea[placeholder*="Qwen" i]',
+          'textarea[placeholder*="Ask" i]',
+          'div[role="textbox"][contenteditable="true"]',
+          "main textarea",
+        ],
+        sendButton: [
+          'button[aria-label*="Send" i]',
+          'button[type="submit"]',
+          'button:has(svg[data-icon="send"])',
+        ],
+        modelPickerTrigger: [
+          'button[aria-label*="model" i]',
+          '[data-testid="model-selector"]',
+          '[role="combobox"]',
+        ],
+        modelOptionList: [
+          '[role="listbox"] [role="option"]',
+          "[data-model]",
+          '[class*="model-selector"] button',
+        ],
+        stopButton: [
+          'button[aria-label*="Stop" i]',
+          'button:has-text("Stop")',
+        ],
+        responseContainer: [
+          '[data-role="assistant"]',
+          ".qwen-markdown",
+          'main [class*="message-content"]',
+        ],
+        challengeIndicator: [
+          'iframe[src*="challenges.cloudflare.com"]',
+          '[class*="captcha"]',
+          'iframe[src*="aliyun"]',
+        ],
+      },
+    };
+  }
+
+  if (providerId === "z_ai_web") {
+    return {
+      version: 1,
+      updatedAt: now,
+      lastVerifiedAt: null,
+      source: "default",
+      driftCount: 0,
+      lastDriftReason: null,
+      lastSnapshotPreview: null,
+      selectors: {
+        promptInput: [
+          'textarea[placeholder*="GLM" i]',
+          'textarea[placeholder*="Ask" i]',
+          'div[role="textbox"][contenteditable="true"]',
+          "main textarea",
+        ],
+        sendButton: [
+          'button[aria-label*="Send" i]',
+          'button[data-testid="send-button"]',
+          'button[type="submit"]',
+        ],
+        modelPickerTrigger: [
+          'button[aria-label*="Model" i]',
+          '[role="combobox"]',
+          '[data-testid="model-picker"]',
+        ],
+        modelOptionList: [
+          '[role="listbox"] [role="option"]',
+          "[data-model-id]",
+          '[class*="model-select"] button',
+        ],
+        stopButton: [
+          'button[aria-label*="Stop" i]',
+          'button[data-testid="stop-generation"]',
+        ],
+        responseContainer: [
+          '[data-message-role="assistant"]',
+          ".markdown-body",
+          'main [role="article"]',
+        ],
+        challengeIndicator: [
+          'iframe[src*="challenges.cloudflare.com"]',
+          '[class*="cf-turnstile"]',
+          'iframe[src*="captcha"]',
+        ],
+      },
+    };
+  }
+
+  // ai_studio_web (Angular / Material semantics)
+  return {
+    version: 1,
+    updatedAt: now,
+    lastVerifiedAt: null,
+    source: "default",
+    driftCount: 0,
+    lastDriftReason: null,
+    lastSnapshotPreview: null,
+    selectors: {
+      promptInput: [
+        'textarea[aria-label*="Type something" i]',
+        'textarea[placeholder*="Type something" i]',
+        'ms-autosize-textarea textarea',
+        'div[role="textbox"][contenteditable="true"]',
+      ],
+      sendButton: [
+        'button[aria-label*="Run" i]',
+        'run-button button',
+        'button:has-text("Run")',
+        'button[type="submit"]',
+      ],
+      modelPickerTrigger: [
+        'ms-model-selector button',
+        'button[aria-label*="Model" i]',
+        'mat-select[aria-label*="Model" i]',
+        '[role="combobox"]',
+      ],
+      modelOptionList: [
+        'mat-option',
+        '[role="listbox"] [role="option"]',
+        'ms-model-selector [role="menuitem"]',
+      ],
+      stopButton: [
+        'button[aria-label*="Stop" i]',
+        'run-button button:has-text("Stop")',
+      ],
+      responseContainer: [
+        'ms-chat-turn [data-turn-role="Model"]',
+        '[data-message-role="model"]',
+        'ms-text-chunk',
+      ],
+      challengeIndicator: [
+        'iframe[src*="accounts.google.com"]',
+        'iframe[src*="recaptcha"]',
+        'input[type="password"]',
+      ],
+    },
+  };
 }
 
 export function createDefaultCategories(
@@ -328,11 +746,12 @@ export function createDefaultCategories(
     research: {
       category: "research",
       label: "Research & Search",
-      description: "Summarization, documentation analysis, and comparative synthesis.",
+      description: "Summarization, documentation analysis, and grounded web synthesis.",
       policy: "least-loaded",
       modelKeys: keysFor("research"),
       excludedKeys: [],
       manualOverride: false,
+      preferGroundedSearch: true,
     },
     fast: {
       category: "fast",
@@ -383,6 +802,12 @@ function createInitialStore(): WMAdapterStoreData {
       avgLatencyMs: 480,
       keys: [],
     },
+    zaiPool: {
+      enabled: true,
+      requestsToday: 0,
+      avgLatencyMs: 320,
+      keys: [],
+    },
     customApis: [],
     webProviders: {
       deepseek_web: {
@@ -406,6 +831,7 @@ function createInitialStore(): WMAdapterStoreData {
           turnCooldownSeconds: 45,
           contextBudgetTrimming: { opencode: true, openclaw: true, dsh: true },
         },
+        selectorProfile: createDefaultSelectorProfile("deepseek_web"),
         requestsToday: 0,
         avgLatencyMs: 2850,
         successRatePct: 99.0,
@@ -436,6 +862,7 @@ function createInitialStore(): WMAdapterStoreData {
           turnCooldownSeconds: 60,
           contextBudgetTrimming: { opencode: true, openclaw: true, dsh: false },
         },
+        selectorProfile: createDefaultSelectorProfile("qwen_web"),
         requestsToday: 0,
         avgLatencyMs: 3120,
         successRatePct: 97.5,
@@ -445,7 +872,7 @@ function createInitialStore(): WMAdapterStoreData {
         name: "Google AI Studio Web",
         enabled: false,
         loginUrl: "https://aistudio.google.com/",
-        models: ["gemini-4-hydrogen-web", "gemini-3.8-pro-web"],
+        models: ["gemini-4-hydrogen-web", "gemini-3.8-pro-web", "gemini-3.8-flash-web"],
         profileDir: path.join(profilesRoot, "ai_studio_web"),
         proxy: {
           enabled: false,
@@ -461,9 +888,37 @@ function createInitialStore(): WMAdapterStoreData {
           turnCooldownSeconds: 60,
           contextBudgetTrimming: { opencode: true, openclaw: true, dsh: true },
         },
+        selectorProfile: createDefaultSelectorProfile("ai_studio_web"),
+        playgroundConfig: createDefaultAiStudioPlaygroundConfig(),
         requestsToday: 0,
         avgLatencyMs: 2640,
         successRatePct: 96.0,
+      },
+      z_ai_web: {
+        id: "z_ai_web",
+        name: "Z.ai Web Chat",
+        enabled: true,
+        loginUrl: "https://chat.z.ai/",
+        models: ["glm-5.3", "glm-5.3-flash", "glm-5.2"],
+        profileDir: path.join(profilesRoot, "z_ai_web"),
+        proxy: {
+          enabled: false,
+          url: "",
+          username: "",
+          encryptedPassword: "",
+        },
+        encryptedStorageState: "",
+        antiBot: {
+          minJitterMs: 2500,
+          maxJitterMs: 6500,
+          maxConsecutiveTurns: 12,
+          turnCooldownSeconds: 45,
+          contextBudgetTrimming: { opencode: true, openclaw: true, dsh: true },
+        },
+        selectorProfile: createDefaultSelectorProfile("z_ai_web"),
+        requestsToday: 0,
+        avgLatencyMs: 2180,
+        successRatePct: 98.5,
       },
     },
     combos: [
@@ -542,6 +997,19 @@ function createInitialStore(): WMAdapterStoreData {
       idleTimeoutMs: 300_000,
       failureThreshold: 3,
       breakerResetSeconds: 60,
+      publicBaseUrl: process.env.WMADAPTER_PUBLIC_BASE_URL?.trim() || "",
+      challengeHoldTimeoutSeconds: 180,
+      challengePolicy: "spillover_first",
+      challengeEmitContentNote: true,
+      challengeFallbackStatus: 503,
+      challengePinEnabled: false,
+      challengePinHash: null,
+      webToolBridgePromptSuffix: "",
+      evolutionScheduleEnabled: false,
+      evolutionIntervalMinutes: 60,
+      evolutionModel: "gemini-4-hydrogen",
+      selectorHealMode: "require_approval",
+      selectorHealModel: "gemini-4-hydrogen",
       contextBudgets: {
         opencode: Number(process.env.WMADAPTER_OPENCODE_CONTEXT_BUDGET_CHARS) || 48_000,
         openclaw: Number(process.env.WMADAPTER_OPENCLAW_CONTEXT_BUDGET_CHARS) || 24_000,
@@ -558,12 +1026,28 @@ function createInitialStore(): WMAdapterStoreData {
         category: "info",
         providerId: "gateway",
         eventCode: "v2_store_initialized",
-        message: "WMAdapter v2 atomic JSON store initialized with Auto-Discovery & Task Category Router",
+        message: "WMAdapter v2 atomic JSON store initialized with Auto-Discovery, Challenge Links & Evolution Engine",
       },
     ],
     hourlyTraffic: [
       { hourLabel: "00:00", requests: 0, avgLatencyMs: 0, errors: 0 },
     ],
+    evolutionConstitution: {
+      weights: {
+        antiBotSafety: 35,
+        toolCallAccuracy: 30,
+        latencySpeed: 20,
+        tosCompliance: 15,
+      },
+      targets: {
+        maxChallengeRatePct: 5,
+        minToolSuccessPct: 95,
+        targetMedianLatencyMs: 1500,
+      },
+    },
+    telemetryEvents: [],
+    evolutionProposals: [],
+    evolutionSnapshots: [],
   };
 }
 
@@ -602,12 +1086,50 @@ export class FileStoreRepository implements StoreRepository {
               }
             }
           }
+          const mergedWebProviders = { ...base.webProviders };
+          if (parsed.webProviders && typeof parsed.webProviders === "object") {
+            for (const id of WEB_PROVIDER_IDS) {
+              const incoming = (parsed.webProviders as Partial<Record<WebProviderId, StoredWebProviderConfig>>)[id];
+              if (incoming) {
+                const defaultProfile = base.webProviders[id].selectorProfile;
+                mergedWebProviders[id] = {
+                  ...base.webProviders[id],
+                  ...incoming,
+                  proxy: {
+                    ...base.webProviders[id].proxy,
+                    ...(incoming.proxy ?? {}),
+                  },
+                  antiBot: {
+                    ...base.webProviders[id].antiBot,
+                    ...(incoming.antiBot ?? {}),
+                  },
+                  selectorProfile: {
+                    ...defaultProfile,
+                    ...(incoming.selectorProfile ?? {}),
+                    selectors: {
+                      ...defaultProfile.selectors,
+                      ...(incoming.selectorProfile?.selectors ?? {}),
+                    },
+                  },
+                  ...(id === "ai_studio_web"
+                    ? {
+                        playgroundConfig: {
+                          ...createDefaultAiStudioPlaygroundConfig(),
+                          ...(incoming.playgroundConfig ?? {}),
+                        },
+                      }
+                    : {}),
+                };
+              }
+            }
+          }
           return {
             ...base,
             ...parsed,
             auth: { ...base.auth, ...(parsed.auth ?? {}) },
             geminiPool: { ...base.geminiPool, ...(parsed.geminiPool ?? {}) },
-            webProviders: { ...base.webProviders, ...(parsed.webProviders ?? {}) },
+            zaiPool: { ...base.zaiPool, ...(parsed.zaiPool ?? {}) },
+            webProviders: mergedWebProviders,
             discoveredModels,
             categories: mergedCats,
             settings: {
@@ -625,6 +1147,25 @@ export class FileStoreRepository implements StoreRepository {
               Array.isArray(parsed.hourlyTraffic) && parsed.hourlyTraffic.length > 0
                 ? parsed.hourlyTraffic
                 : base.hourlyTraffic,
+            evolutionConstitution: parsed.evolutionConstitution
+              ? {
+                  weights: {
+                    ...base.evolutionConstitution.weights,
+                    ...(parsed.evolutionConstitution.weights ?? {}),
+                  },
+                  targets: {
+                    ...base.evolutionConstitution.targets,
+                    ...(parsed.evolutionConstitution.targets ?? {}),
+                  },
+                }
+              : base.evolutionConstitution,
+            telemetryEvents: Array.isArray(parsed.telemetryEvents) ? parsed.telemetryEvents : [],
+            evolutionProposals: Array.isArray(parsed.evolutionProposals)
+              ? parsed.evolutionProposals
+              : [],
+            evolutionSnapshots: Array.isArray(parsed.evolutionSnapshots)
+              ? parsed.evolutionSnapshots
+              : [],
           };
         }
       } catch {
@@ -701,6 +1242,17 @@ export class FileStoreRepository implements StoreRepository {
           assignedModels: k.assignedModels,
         })),
       },
+      zaiPool: {
+        enabled: this.data.zaiPool.enabled,
+        keys: this.data.zaiPool.keys.map((k) => ({
+          id: k.id,
+          projectLabel: k.projectLabel,
+          maskedKey: k.maskedKey,
+          rpmLimit: k.rpmLimit,
+          rpdLimit: k.rpdLimit,
+          assignedModels: k.assignedModels,
+        })),
+      },
       customApis: this.data.customApis.map((c) => ({
         id: c.id,
         name: c.name,
@@ -719,9 +1271,12 @@ export class FileStoreRepository implements StoreRepository {
             models: p.models,
             proxy: { enabled: p.proxy.enabled, url: p.proxy.url, username: p.proxy.username },
             antiBot: p.antiBot,
+            selectorProfile: p.selectorProfile,
+            ...(p.playgroundConfig ? { playgroundConfig: p.playgroundConfig } : {}),
           },
         ]),
       ),
+      evolutionConstitution: this.data.evolutionConstitution,
     };
   }
 
@@ -749,10 +1304,26 @@ export class FileStoreRepository implements StoreRepository {
       }
       if (raw.webProviders && typeof raw.webProviders === "object") {
         const wp = raw.webProviders as Record<string, Partial<StoredWebProviderConfig>>;
-        for (const key of ["deepseek_web", "qwen_web", "ai_studio_web"] as const) {
+        for (const key of WEB_PROVIDER_IDS) {
           if (wp[key]) {
             if (typeof wp[key].enabled === "boolean") draft.webProviders[key].enabled = wp[key].enabled!;
             if (wp[key].antiBot) draft.webProviders[key].antiBot = wp[key].antiBot!;
+            if (wp[key].selectorProfile) {
+              draft.webProviders[key].selectorProfile = {
+                ...draft.webProviders[key].selectorProfile,
+                ...wp[key].selectorProfile,
+                selectors: {
+                  ...draft.webProviders[key].selectorProfile.selectors,
+                  ...(wp[key].selectorProfile?.selectors ?? {}),
+                },
+              };
+            }
+            if (key === "ai_studio_web" && wp[key].playgroundConfig) {
+              draft.webProviders[key].playgroundConfig = {
+                ...createDefaultAiStudioPlaygroundConfig(),
+                ...wp[key].playgroundConfig,
+              };
+            }
             if (wp[key].proxy) {
               draft.webProviders[key].proxy = {
                 ...draft.webProviders[key].proxy,

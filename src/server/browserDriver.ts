@@ -1,8 +1,27 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import type { ChatMessage, ProviderResult, StructuredOutputSpec, ToolCall } from "../contract";
+import {
+  attachResponseInterceptor,
+  buildSimulatedDriftedSnapshot,
+  type CompactDomSnapshot,
+  extractPlaywrightInteractiveSnapshot,
+  type PlaywrightLikePage,
+  resolveFallbackChain,
+  verifySelectorsAgainstSnapshot,
+} from "./browser/selectorHealer";
 import { decryptSecret } from "./crypto";
-import type { ModelCapability, StoredWebProviderConfig } from "./store";
+import {
+  AI_STUDIO_WEB_PLAYGROUND_MODELS,
+  AiStudioWebAdapter,
+  buildGoogleHardenedLaunchArgs,
+} from "./providers/aiStudioWeb";
+import type {
+  ModelCapability,
+  SelectorSlotKey,
+  SelectorVerificationSummary,
+  StoredWebProviderConfig,
+} from "./store";
 
 export interface DiscoveredModelCandidate {
   id: string;
@@ -48,6 +67,12 @@ export interface BrowserDriver {
   readonly mode: BrowserDriverMode;
   checkHealth(cfg: StoredWebProviderConfig): Promise<BrowserHealthResult>;
   discoverModels(cfg: StoredWebProviderConfig): Promise<DiscoveredModelCandidate[]>;
+  extractInteractiveSnapshot(cfg: StoredWebProviderConfig): Promise<CompactDomSnapshot>;
+  verifySelectors(
+    cfg: StoredWebProviderConfig,
+    selectors: Record<SelectorSlotKey, string[]>,
+    snapshotHint?: CompactDomSnapshot,
+  ): Promise<SelectorVerificationSummary[]>;
   infer(
     cfg: StoredWebProviderConfig,
     model: string,
@@ -116,6 +141,7 @@ function synthesizeSchema(schema: Record<string, unknown> | undefined): unknown 
  */
 export class SimulatedBrowserDriver implements BrowserDriver {
   readonly mode: BrowserDriverMode = "simulated";
+  private readonly aiStudioAdapter = new AiStudioWebAdapter();
 
   async checkHealth(cfg: StoredWebProviderConfig): Promise<BrowserHealthResult> {
     const hasState = Boolean(cfg.encryptedStorageState);
@@ -148,11 +174,28 @@ export class SimulatedBrowserDriver implements BrowserDriver {
         { id: "qwen-image-3.0", displayName: "Qwen Image 3.0 (Web)", capabilities: ["image_gen"] },
       ];
     }
-    return [
-      { id: "gemini-4-hydrogen-web", displayName: "Gemini 4 Hydrogen (AI Studio Web)", capabilities: ["coding", "reasoning", "vision"] },
-      { id: "gemini-3.8-pro-web", displayName: "Gemini 3.8 Pro (AI Studio Web)", capabilities: ["reasoning", "research", "vision"] },
-      { id: "gemini-3.8-flash-web", displayName: "Gemini 3.8 Flash (AI Studio Web)", capabilities: ["fast", "coding", "vision"] },
-    ];
+    if (cfg.id === "z_ai_web") {
+      return [
+        { id: "glm-5.3", displayName: "GLM-5.3 (Z.ai Web)", capabilities: ["coding", "reasoning", "research"] },
+        { id: "glm-5.3-flash", displayName: "GLM-5.3 Flash (Z.ai Web)", capabilities: ["fast", "coding"] },
+        { id: "glm-5.2", displayName: "GLM-5.2 (Z.ai Web)", capabilities: ["coding", "research"] },
+      ];
+    }
+    return AI_STUDIO_WEB_PLAYGROUND_MODELS;
+  }
+
+  async extractInteractiveSnapshot(cfg: StoredWebProviderConfig): Promise<CompactDomSnapshot> {
+    await new Promise((r) => setTimeout(r, 50));
+    return buildSimulatedDriftedSnapshot(cfg);
+  }
+
+  async verifySelectors(
+    cfg: StoredWebProviderConfig,
+    selectors: Record<SelectorSlotKey, string[]>,
+    snapshotHint?: CompactDomSnapshot,
+  ): Promise<SelectorVerificationSummary[]> {
+    const snap = snapshotHint ?? buildSimulatedDriftedSnapshot(cfg);
+    return verifySelectorsAgainstSnapshot(snap, selectors);
   }
 
   async infer(
@@ -162,6 +205,10 @@ export class SimulatedBrowserDriver implements BrowserDriver {
     structuredOutput: StructuredOutputSpec | null,
   ): Promise<ProviderResult> {
     await new Promise((r) => setTimeout(r, 180));
+
+    if (cfg.id === "ai_studio_web" && (!messages.some((m) => m.role === "system" && msgText(m.content).includes("<wmadapter_tools>")))) {
+      return this.aiStudioAdapter.simulatePlaygroundResponse(cfg, model, messages, structuredOutput);
+    }
 
     if (structuredOutput) {
       const payload =
@@ -199,6 +246,10 @@ export class SimulatedBrowserDriver implements BrowserDriver {
       } catch {
         // Fallback to plain reply if schema wasn't valid JSON
       }
+    }
+
+    if (cfg.id === "ai_studio_web") {
+      return this.aiStudioAdapter.simulatePlaygroundResponse(cfg, model, messages, structuredOutput);
     }
 
     const reply = lastTool
@@ -379,6 +430,7 @@ export class SimulatedBrowserDriver implements BrowserDriver {
 export class PlaywrightDriver implements BrowserDriver {
   readonly mode: BrowserDriverMode = "playwright";
   private readonly fallback = new SimulatedBrowserDriver();
+  private readonly aiStudioAdapter = new AiStudioWebAdapter();
 
   private async loadPlaywright(): Promise<{
     chromium: {
@@ -407,14 +459,15 @@ export class PlaywrightDriver implements BrowserDriver {
   }
 
   private buildContextOptions(cfg: StoredWebProviderConfig, headless: boolean): Record<string, unknown> {
+    const baseArgs = [
+      "--disable-blink-features=AutomationControlled",
+      "--no-sandbox",
+      "--disable-dev-shm-usage",
+    ];
     const opts: Record<string, unknown> = {
       headless,
       viewport: { width: 1024, height: 640 },
-      args: [
-        "--disable-blink-features=AutomationControlled",
-        "--no-sandbox",
-        "--disable-dev-shm-usage",
-      ],
+      args: cfg.id === "ai_studio_web" ? buildGoogleHardenedLaunchArgs(baseArgs) : baseArgs,
     };
     if (cfg.proxy.enabled && cfg.proxy.url.trim()) {
       const proxyCfg: Record<string, string> = { server: cfg.proxy.url.trim() };
@@ -545,7 +598,9 @@ export class PlaywrightDriver implements BrowserDriver {
               ? ['[data-model-id]', '[class*="model"]', 'button']
               : pid === "qwen_web"
                 ? ['[data-model]', '[class*="model-selector"] *', 'button']
-                : ['mat-option', '[data-model-id]', '[aria-label*="Gemini"]'];
+                : pid === "z_ai_web"
+                  ? ['[data-model-id]', '[class*="model-select"] *', 'button']
+                  : ['mat-option', '[data-model-id]', '[aria-label*="Gemini"]'];
           for (const sel of selectors) {
             for (const el of Array.from(document.querySelectorAll(sel))) {
               const attr = el.getAttribute("data-model-id") || el.getAttribute("data-model") || "";
@@ -554,7 +609,7 @@ export class PlaywrightDriver implements BrowserDriver {
               if (
                 candidate &&
                 candidate.length < 48 &&
-                /deepseek|qwen|gemini/i.test(candidate)
+                /deepseek|qwen|gemini|glm/i.test(candidate)
               ) {
                 collected.add(candidate.toLowerCase().replace(/\s+/g, "-"));
               }
@@ -592,6 +647,120 @@ export class PlaywrightDriver implements BrowserDriver {
     return this.fallback.discoverModels(cfg);
   }
 
+  async extractInteractiveSnapshot(cfg: StoredWebProviderConfig): Promise<CompactDomSnapshot> {
+    const pw = await this.loadPlaywright();
+    if (!pw) return this.fallback.extractInteractiveSnapshot(cfg);
+    try {
+      if (!fs.existsSync(cfg.profileDir)) {
+        fs.mkdirSync(cfg.profileDir, { recursive: true, mode: 0o700 });
+      }
+      const context = (await pw.chromium.launchPersistentContext(
+        cfg.profileDir,
+        this.buildContextOptions(cfg, true),
+      )) as {
+        newPage: () => Promise<Record<string, unknown>>;
+        pages: () => Array<Record<string, unknown>>;
+        addCookies?: (cookies: unknown[]) => Promise<void>;
+        close: () => Promise<void>;
+      };
+      try {
+        if (cfg.encryptedStorageState && context.addCookies) {
+          const parsed = JSON.parse(decryptSecret(cfg.encryptedStorageState)) as { cookies?: unknown[] };
+          if (Array.isArray(parsed.cookies) && parsed.cookies.length > 0) {
+            await context.addCookies(parsed.cookies);
+          }
+        }
+        const page = (context.pages()[0] ?? (await context.newPage())) as unknown as PlaywrightLikePage & {
+          goto: (url: string, opts?: Record<string, unknown>) => Promise<void>;
+        };
+        await page.goto(cfg.loginUrl, { waitUntil: "domcontentloaded", timeout: 20_000 });
+        return await extractPlaywrightInteractiveSnapshot(page, cfg.id);
+      } finally {
+        await context.close();
+      }
+    } catch {
+      return this.fallback.extractInteractiveSnapshot(cfg);
+    }
+  }
+
+  async verifySelectors(
+    cfg: StoredWebProviderConfig,
+    selectors: Record<SelectorSlotKey, string[]>,
+    snapshotHint?: CompactDomSnapshot,
+  ): Promise<SelectorVerificationSummary[]> {
+    const pw = await this.loadPlaywright();
+    if (!pw) {
+      return this.fallback.verifySelectors(cfg, selectors, snapshotHint);
+    }
+    try {
+      if (!fs.existsSync(cfg.profileDir)) {
+        fs.mkdirSync(cfg.profileDir, { recursive: true, mode: 0o700 });
+      }
+      const context = (await pw.chromium.launchPersistentContext(
+        cfg.profileDir,
+        this.buildContextOptions(cfg, true),
+      )) as {
+        newPage: () => Promise<Record<string, unknown>>;
+        pages: () => Array<Record<string, unknown>>;
+        addCookies?: (cookies: unknown[]) => Promise<void>;
+        close: () => Promise<void>;
+      };
+      try {
+        if (cfg.encryptedStorageState && context.addCookies) {
+          const parsed = JSON.parse(decryptSecret(cfg.encryptedStorageState)) as { cookies?: unknown[] };
+          if (Array.isArray(parsed.cookies) && parsed.cookies.length > 0) {
+            await context.addCookies(parsed.cookies);
+          }
+        }
+        const page = (context.pages()[0] ?? (await context.newPage())) as unknown as PlaywrightLikePage & {
+          goto: (url: string, opts?: Record<string, unknown>) => Promise<void>;
+        };
+        await page.goto(cfg.loginUrl, { waitUntil: "domcontentloaded", timeout: 20_000 });
+        const slots: SelectorSlotKey[] = [
+          "promptInput",
+          "sendButton",
+          "modelPickerTrigger",
+          "modelOptionList",
+        ];
+        const results: SelectorVerificationSummary[] = [];
+        for (const slot of slots) {
+          let verified: SelectorVerificationSummary | null = null;
+          for (const sel of selectors[slot] ?? []) {
+            try {
+              const loc = page.locator(sel);
+              const count = await loc.count();
+              if (count === 1) {
+                const visible = await loc.first().isVisible().catch(() => false);
+                const enabled = await loc.first().isEnabled().catch(() => false);
+                if (visible && enabled) {
+                  verified = { slot, selector: sel, matchedCount: 1, visible, enabled, passed: true };
+                  break;
+                }
+              }
+            } catch {
+              // check next fallback selector
+            }
+          }
+          results.push(
+            verified ?? {
+              slot,
+              selector: selectors[slot]?.[0] ?? "(none)",
+              matchedCount: 0,
+              visible: false,
+              enabled: false,
+              passed: false,
+            },
+          );
+        }
+        return results;
+      } finally {
+        await context.close();
+      }
+    } catch {
+      return this.fallback.verifySelectors(cfg, selectors, snapshotHint);
+    }
+  }
+
   async infer(
     cfg: StoredWebProviderConfig,
     model: string,
@@ -602,12 +771,95 @@ export class PlaywrightDriver implements BrowserDriver {
     if (!pw) {
       return this.fallback.infer(cfg, model, messages, structuredOutput);
     }
-    // Check live browser session readiness and delegate turn safely
     const health = await this.checkHealth(cfg);
     if (!health.ok && health.challengeType) {
       const err = new Error(health.detail) as Error & { challengeType?: string };
       err.challengeType = health.challengeType;
       throw err;
+    }
+
+    try {
+      if (!fs.existsSync(cfg.profileDir)) {
+        fs.mkdirSync(cfg.profileDir, { recursive: true, mode: 0o700 });
+      }
+      const context = (await pw.chromium.launchPersistentContext(
+        cfg.profileDir,
+        this.buildContextOptions(cfg, true),
+      )) as {
+        newPage: () => Promise<Record<string, unknown>>;
+        pages: () => Array<Record<string, unknown>>;
+        addCookies?: (cookies: unknown[]) => Promise<void>;
+        close: () => Promise<void>;
+      };
+      try {
+        if (cfg.encryptedStorageState && context.addCookies) {
+          const parsed = JSON.parse(decryptSecret(cfg.encryptedStorageState)) as { cookies?: unknown[] };
+          if (Array.isArray(parsed.cookies) && parsed.cookies.length > 0) {
+            await context.addCookies(parsed.cookies);
+          }
+        }
+        const page = (context.pages()[0] ?? (await context.newPage())) as unknown as PlaywrightLikePage & {
+          goto: (url: string, opts?: Record<string, unknown>) => Promise<void>;
+        };
+        await page.goto(cfg.loginUrl, { waitUntil: "domcontentloaded", timeout: 25_000 });
+
+        if (cfg.id === "ai_studio_web") {
+          return await this.aiStudioAdapter.inferOnPlaywrightPage(page, cfg, model, messages);
+        }
+
+        const selectors = cfg.selectorProfile.selectors;
+        const promptAnchor = await resolveFallbackChain(
+          page,
+          cfg.id,
+          "promptInput",
+          selectors.promptInput,
+          selectors.challengeIndicator,
+          3500,
+        );
+        const sendAnchor = await resolveFallbackChain(
+          page,
+          cfg.id,
+          "sendButton",
+          selectors.sendButton,
+          selectors.challengeIndicator,
+          3000,
+        );
+
+        const promptText = messages
+          .map((m) => `[${m.role.toUpperCase()}]\n${msgText(m.content)}`)
+          .join("\n\n")
+          .trim();
+
+        const tap = attachResponseInterceptor(page, cfg.id);
+        try {
+          await page.locator(promptAnchor.selector).first().fill(promptText);
+          await page.locator(sendAnchor.selector).first().click();
+
+          const tapped = await tap.waitForText(45_000);
+          if (tapped && tapped.trim()) {
+            return { content: tapped.trim(), finish_reason: "stop" };
+          }
+          for (const respSel of selectors.responseContainer) {
+            const loc = page.locator(respSel);
+            if ((await loc.count().catch(() => 0)) > 0) {
+              const txt = await loc.first().innerText().catch(() => "");
+              if (txt.trim()) return { content: txt.trim(), finish_reason: "stop" };
+            }
+          }
+        } finally {
+          tap.detach();
+        }
+      } finally {
+        await context.close();
+      }
+    } catch (err) {
+      if (
+        err instanceof Error &&
+        (err.name === "DomDriftError" || Boolean((err as { challengeType?: string }).challengeType))
+      ) {
+        throw err;
+      }
+      // Fall back to simulated turn only when Playwright Chromium cannot run in sandbox
     }
     return this.fallback.infer(cfg, model, messages, structuredOutput);
   }

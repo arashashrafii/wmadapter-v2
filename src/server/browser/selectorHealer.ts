@@ -1,0 +1,787 @@
+import { DomDriftError, type ResilienceManager } from "../resilience";
+import {
+  type EvolutionConfigSnapshot,
+  type EvolutionProposalRecord,
+  SELECTOR_SLOT_KEYS,
+  type SelectorProfile,
+  type SelectorSlotKey,
+  type SelectorVerificationSummary,
+  type StoreRepository,
+  type StoredWebProviderConfig,
+  type WebProviderId,
+} from "../store";
+
+export interface InteractiveDomNode {
+  tag: string;
+  role: string | null;
+  type: string | null;
+  ariaLabel: string | null;
+  placeholder: string | null;
+  id: string | null;
+  dataTestId: string | null;
+  text: string | null;
+  x: number;
+  y: number;
+  visible: boolean;
+  enabled: boolean;
+}
+
+export interface CompactDomSnapshot {
+  providerId: WebProviderId;
+  capturedAt: string;
+  url: string;
+  byteLength: number;
+  truncated: boolean;
+  nodes: InteractiveDomNode[];
+}
+
+export interface HealSelectorsResult {
+  providerId: WebProviderId;
+  mode: "require_approval" | "auto_apply_verified";
+  applied: boolean;
+  allVerified: boolean;
+  usedModel: string;
+  snapshot: CompactDomSnapshot;
+  verifications: SelectorVerificationSummary[];
+  proposedSelectors: Record<SelectorSlotKey, string[]>;
+  proposal: EvolutionProposalRecord;
+  snapshotId?: string;
+}
+
+export interface PlaywrightLikePage {
+  url: () => string;
+  on: (event: string, listener: (arg: unknown) => void) => void;
+  off?: (event: string, listener: (arg: unknown) => void) => void;
+  removeListener?: (event: string, listener: (arg: unknown) => void) => void;
+  evaluate: <T, Arg = unknown>(fn: (arg: Arg) => T, arg?: Arg) => Promise<T>;
+  locator: (selector: string) => {
+    count: () => Promise<number>;
+    first: () => {
+      isVisible: (opts?: Record<string, unknown>) => Promise<boolean>;
+      isEnabled: (opts?: Record<string, unknown>) => Promise<boolean>;
+      click: (opts?: Record<string, unknown>) => Promise<void>;
+      fill: (val: string, opts?: Record<string, unknown>) => Promise<void>;
+      innerText: (opts?: Record<string, unknown>) => Promise<string>;
+    };
+  };
+}
+
+export interface ResponseTapHandle {
+  waitForText: (timeoutMs: number) => Promise<string | null>;
+  getLatestText: () => string | null;
+  detach: () => void;
+}
+
+/**
+ * Extracts strictly sanitized interactive DOM nodes (<= 4000 bytes).
+ * Never reads cookies, localStorage, hidden tokens, or password/textarea values.
+ */
+export async function extractPlaywrightInteractiveSnapshot(
+  page: PlaywrightLikePage,
+  providerId: WebProviderId,
+): Promise<CompactDomSnapshot> {
+  const rawNodes = await page.evaluate(() => {
+    const query =
+      'textarea, input:not([type="password"]):not([type="hidden"]), [contenteditable="true"], button, [role="textbox"], [role="combobox"], [role="listbox"], [role="option"]';
+    const els = Array.from(document.querySelectorAll(query));
+    const list: InteractiveDomNode[] = [];
+    for (const el of els) {
+      if (list.length >= 42) break;
+      const htmlEl = el as HTMLElement;
+      const rect = htmlEl.getBoundingClientRect();
+      const style = window.getComputedStyle(htmlEl);
+      const visible =
+        rect.width > 0 &&
+        rect.height > 0 &&
+        style.visibility !== "hidden" &&
+        style.display !== "none";
+      const isDisabled =
+        Boolean((htmlEl as HTMLButtonElement).disabled) ||
+        htmlEl.getAttribute("aria-disabled") === "true";
+      const rawText = (htmlEl.innerText || htmlEl.textContent || "").replace(/\s+/g, " ").trim();
+      list.push({
+        tag: htmlEl.tagName.toLowerCase(),
+        role: htmlEl.getAttribute("role"),
+        type: htmlEl.getAttribute("type"),
+        ariaLabel: htmlEl.getAttribute("aria-label")?.slice(0, 60) ?? null,
+        placeholder: htmlEl.getAttribute("placeholder")?.slice(0, 60) ?? null,
+        id: htmlEl.id ? htmlEl.id.slice(0, 48) : null,
+        dataTestId: htmlEl.getAttribute("data-testid")?.slice(0, 48) ?? null,
+        text: rawText ? rawText.slice(0, 40) : null,
+        x: Math.round(rect.x),
+        y: Math.round(rect.y),
+        visible,
+        enabled: !isDisabled,
+      });
+    }
+    return list;
+  });
+
+  const nodes: InteractiveDomNode[] = [];
+  let truncated = false;
+  for (const node of rawNodes) {
+    const candidate = [...nodes, node];
+    if (Buffer.byteLength(JSON.stringify(candidate), "utf8") > 3900) {
+      truncated = true;
+      break;
+    }
+    nodes.push(node);
+  }
+
+  const serialized = JSON.stringify(nodes);
+  return {
+    providerId,
+    capturedAt: new Date().toISOString(),
+    url: page.url(),
+    byteLength: Buffer.byteLength(serialized, "utf8"),
+    truncated,
+    nodes,
+  };
+}
+
+/**
+ * Network Stream Tap hook for Playwright pages. Captures upstream SSE/JSON
+ * completion payloads before falling back to DOM extraction.
+ */
+export function attachResponseInterceptor(
+  page: PlaywrightLikePage,
+  providerId: WebProviderId,
+): ResponseTapHandle {
+  let latestText: string | null = null;
+  let resolver: ((text: string | null) => void) | null = null;
+
+  const urlMatcher = (url: string): boolean => {
+    const u = url.toLowerCase();
+    if (providerId === "deepseek_web") return u.includes("/chat/completion") || u.includes("/api/v0/chat");
+    if (providerId === "qwen_web") return u.includes("/chat/completions") || u.includes("/api/v2/chat");
+    if (providerId === "z_ai_web") return u.includes("/chat/completions") || u.includes("/api/chat");
+    return (
+      u.includes("generatecontent") ||
+      u.includes("streamgeneratecontent") ||
+      u.includes("alkalimakersuite") ||
+      u.includes("batchexecute")
+    );
+  };
+
+  const extractContentFromBody = (raw: string): string | null => {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+
+    // Handle SSE stream bodies ("data: {...}")
+    if (trimmed.includes("data:")) {
+      const chunks: string[] = [];
+      for (const line of trimmed.split("\n")) {
+        const l = line.trim();
+        if (!l.startsWith("data:")) continue;
+        const payload = l.slice(5).trim();
+        if (!payload || payload === "[DONE]") continue;
+        try {
+          const obj = JSON.parse(payload) as {
+            choices?: Array<{ delta?: { content?: string }; message?: { content?: string } }>;
+            candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+            v?: string;
+          };
+          const c =
+            obj.choices?.[0]?.delta?.content ??
+            obj.choices?.[0]?.message?.content ??
+            obj.candidates?.[0]?.content?.parts?.map((p) => p.text ?? "").join("") ??
+            obj.v;
+          if (typeof c === "string" && c) chunks.push(c);
+        } catch {
+          // ignore partial JSON frame
+        }
+      }
+      if (chunks.length > 0) return chunks.join("");
+    }
+
+    // Handle single JSON response
+    try {
+      const obj = JSON.parse(trimmed) as {
+        choices?: Array<{ message?: { content?: string } }>;
+        candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+        text?: string;
+      };
+      const direct =
+        obj.choices?.[0]?.message?.content ??
+        obj.candidates?.[0]?.content?.parts?.map((p) => p.text ?? "").join("") ??
+        obj.text;
+      if (typeof direct === "string" && direct.trim()) return direct.trim();
+    } catch {
+      // Ignore non-JSON bodies
+    }
+    return null;
+  };
+
+  const onResponse = async (rawRes: unknown) => {
+    const res = rawRes as {
+      url?: () => string;
+      status?: () => number;
+      text?: () => Promise<string>;
+    };
+    try {
+      const url = res.url?.() ?? "";
+      if (!urlMatcher(url)) return;
+      const status = res.status?.() ?? 0;
+      if (status < 200 || status >= 300) return;
+      const body = await res.text?.();
+      if (!body) return;
+      const parsed = extractContentFromBody(body);
+      if (parsed) {
+        latestText = parsed;
+        if (resolver) {
+          const r = resolver;
+          resolver = null;
+          r(parsed);
+        }
+      }
+    } catch {
+      // Non-fatal tap read error
+    }
+  };
+
+  page.on("response", onResponse);
+
+  return {
+    getLatestText: () => latestText,
+    waitForText: (timeoutMs: number) => {
+      if (latestText) return Promise.resolve(latestText);
+      return new Promise((resolve) => {
+        const timer = setTimeout(() => {
+          resolver = null;
+          resolve(latestText);
+        }, timeoutMs);
+        resolver = (val) => {
+          clearTimeout(timer);
+          resolve(val);
+        };
+      });
+    },
+    detach: () => {
+      if (page.off) page.off("response", onResponse);
+      else if (page.removeListener) page.removeListener("response", onResponse);
+    },
+  };
+}
+
+/**
+ * Resolves the first matching visible selector from an ordered fallback chain.
+ * Throws DomDriftError (distinct from Captcha/429) if all selectors fail and no challenge indicator is active.
+ */
+export async function resolveFallbackChain(
+  page: PlaywrightLikePage,
+  providerId: WebProviderId,
+  slot: SelectorSlotKey,
+  selectors: string[],
+  challengeSelectors: string[],
+  timeoutMs = 2500,
+): Promise<{ selector: string }> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    for (const sel of selectors) {
+      try {
+        const loc = page.locator(sel);
+        const cnt = await loc.count();
+        if (cnt > 0) {
+          const vis = await loc.first().isVisible().catch(() => false);
+          if (vis) {
+            return { selector: sel };
+          }
+        }
+      } catch {
+        // try next selector in chain
+      }
+    }
+    await new Promise((r) => setTimeout(r, 200));
+  }
+
+  // Check if a challenge/Captcha/login indicator is actually blocking the UI
+  for (const cSel of challengeSelectors) {
+    try {
+      const cnt = await page.locator(cSel).count();
+      if (cnt > 0) {
+        const err = new Error(`Anti-bot or auth challenge matched (${cSel})`) as Error & {
+          challengeType?: string;
+        };
+        err.challengeType = cSel.includes("accounts.google") || cSel.includes("password") ? "login_wall" : "captcha";
+        throw err;
+      }
+    } catch (e) {
+      if ((e as { challengeType?: string })?.challengeType) throw e;
+    }
+  }
+
+  throw new DomDriftError(
+    providerId,
+    slot,
+    selectors,
+    `UI anchor '${slot}' failed across ${selectors.length} fallback selectors without any challenge indicator`,
+  );
+}
+
+export function sanitizeSelectorChain(input: unknown): string[] {
+  if (!Array.isArray(input)) return [];
+  const out: string[] = [];
+  for (const item of input) {
+    const s = String(item ?? "").trim();
+    if (!s || s.length > 180) continue;
+    if (/[\r\n<>`]/.test(s)) continue;
+    if (!out.includes(s)) out.push(s);
+    if (out.length >= 6) break;
+  }
+  return out;
+}
+
+export function sanitizeSelectorMap(
+  raw: Record<string, unknown>,
+  fallback: Record<SelectorSlotKey, string[]>,
+): Record<SelectorSlotKey, string[]> {
+  const next = { ...fallback };
+  for (const slot of SELECTOR_SLOT_KEYS) {
+    if (slot in raw) {
+      const cleaned = sanitizeSelectorChain(raw[slot]);
+      if (cleaned.length > 0) {
+        next[slot] = cleaned;
+      }
+    }
+  }
+  return next;
+}
+
+export function buildSimulatedDriftedSnapshot(cfg: StoredWebProviderConfig): CompactDomSnapshot {
+  const now = new Date().toISOString();
+  if (cfg.id === "ai_studio_web") {
+    return {
+      providerId: cfg.id,
+      capturedAt: now,
+      url: cfg.loginUrl,
+      byteLength: 1420,
+      truncated: false,
+      nodes: [
+        {
+          tag: "textarea",
+          role: "textbox",
+          type: null,
+          ariaLabel: "Start writing your prompt",
+          placeholder: "Enter prompt or @ mention...",
+          id: "aistudio-prompt-v2",
+          dataTestId: "prompt-composer-input",
+          text: null,
+          x: 240,
+          y: 520,
+          visible: true,
+          enabled: true,
+        },
+        {
+          tag: "button",
+          role: "button",
+          type: "button",
+          ariaLabel: "Run prompt",
+          placeholder: null,
+          id: "aistudio-run-btn",
+          dataTestId: "run-prompt-submit",
+          text: "Run Ctrl+Enter",
+          x: 820,
+          y: 520,
+          visible: true,
+          enabled: true,
+        },
+        {
+          tag: "button",
+          role: "combobox",
+          type: "button",
+          ariaLabel: "Select Gemini model",
+          placeholder: null,
+          id: "model-dropdown-v2",
+          dataTestId: "model-picker-trigger",
+          text: "Gemini 4 Hydrogen",
+          x: 880,
+          y: 84,
+          visible: true,
+          enabled: true,
+        },
+        {
+          tag: "div",
+          role: "option",
+          type: null,
+          ariaLabel: "Gemini 4 Hydrogen",
+          placeholder: null,
+          id: null,
+          dataTestId: "model-option-item",
+          text: "Gemini 4 Hydrogen",
+          x: 880,
+          y: 140,
+          visible: true,
+          enabled: true,
+        },
+      ],
+    };
+  }
+
+  return {
+    providerId: cfg.id,
+    capturedAt: now,
+    url: cfg.loginUrl,
+    byteLength: 1280,
+    truncated: false,
+    nodes: [
+      {
+        tag: "textarea",
+        role: "textbox",
+        type: null,
+        ariaLabel: `Ask ${cfg.name} anything`,
+        placeholder: `Message ${cfg.name} (new UI)...`,
+        id: `${cfg.id}-composer`,
+        dataTestId: "chat-input-box",
+        text: null,
+        x: 220,
+        y: 540,
+        visible: true,
+        enabled: true,
+      },
+      {
+        tag: "button",
+        role: "button",
+        type: "submit",
+        ariaLabel: "Send message",
+        placeholder: null,
+        id: `${cfg.id}-submit`,
+        dataTestId: "composer-send-btn",
+        text: "Send",
+        x: 860,
+        y: 540,
+        visible: true,
+        enabled: true,
+      },
+      {
+        tag: "button",
+        role: "combobox",
+        type: "button",
+        ariaLabel: "Switch model",
+        placeholder: null,
+        id: `${cfg.id}-model-btn`,
+        dataTestId: "model-switcher-btn",
+        text: cfg.models[0] ?? "Default",
+        x: 190,
+        y: 90,
+        visible: true,
+        enabled: true,
+      },
+      {
+        tag: "div",
+        role: "option",
+        type: null,
+        ariaLabel: cfg.models[0] ?? "Model Option",
+        placeholder: null,
+        id: null,
+        dataTestId: "model-option-row",
+        text: cfg.models[0] ?? "Default",
+        x: 190,
+        y: 148,
+        visible: true,
+        enabled: true,
+      },
+    ],
+  };
+}
+
+function buildSelectorFromNode(n: InteractiveDomNode): string {
+  if (n.dataTestId) return `${n.tag}[data-testid="${n.dataTestId}"]`;
+  if (n.ariaLabel) return `${n.tag}[aria-label="${n.ariaLabel}"]`;
+  if (n.placeholder) return `${n.tag}[placeholder="${n.placeholder}"]`;
+  if (n.id) return `#${n.id}`;
+  if (n.role) return `${n.tag}[role="${n.role}"]`;
+  return n.tag;
+}
+
+export function proposeSelectorsDeterministically(
+  snapshot: CompactDomSnapshot,
+  current: SelectorProfile,
+): Record<SelectorSlotKey, string[]> {
+  const next: Record<SelectorSlotKey, string[]> = {
+    promptInput: [...current.selectors.promptInput],
+    sendButton: [...current.selectors.sendButton],
+    modelPickerTrigger: [...current.selectors.modelPickerTrigger],
+    modelOptionList: [...current.selectors.modelOptionList],
+    stopButton: [...current.selectors.stopButton],
+    responseContainer: [...current.selectors.responseContainer],
+    challengeIndicator: [...current.selectors.challengeIndicator],
+  };
+
+  const visibleNodes = snapshot.nodes.filter((n) => n.visible && n.enabled);
+  const promptNode = visibleNodes.find(
+    (n) =>
+      n.tag === "textarea" ||
+      n.role === "textbox" ||
+      /prompt|message|ask|write|type/i.test(`${n.ariaLabel ?? ""} ${n.placeholder ?? ""}`),
+  );
+  if (promptNode) {
+    const sel = buildSelectorFromNode(promptNode);
+    next.promptInput = [sel, ...next.promptInput.filter((x) => x !== sel)].slice(0, 5);
+  }
+
+  const sendNode = visibleNodes.find(
+    (n) =>
+      n.tag === "button" &&
+      /send|run|submit/i.test(`${n.ariaLabel ?? ""} ${n.dataTestId ?? ""} ${n.text ?? ""}`),
+  );
+  if (sendNode) {
+    const sel = buildSelectorFromNode(sendNode);
+    next.sendButton = [sel, ...next.sendButton.filter((x) => x !== sel)].slice(0, 5);
+  }
+
+  const pickerNode = visibleNodes.find(
+    (n) =>
+      n.role === "combobox" ||
+      /model|switch/i.test(`${n.ariaLabel ?? ""} ${n.dataTestId ?? ""}`),
+  );
+  if (pickerNode) {
+    const sel = buildSelectorFromNode(pickerNode);
+    next.modelPickerTrigger = [sel, ...next.modelPickerTrigger.filter((x) => x !== sel)].slice(0, 5);
+  }
+
+  const optionNode = visibleNodes.find((n) => n.role === "option");
+  if (optionNode) {
+    const sel = optionNode.dataTestId
+      ? `[data-testid="${optionNode.dataTestId}"]`
+      : '[role="option"]';
+    next.modelOptionList = [sel, ...next.modelOptionList.filter((x) => x !== sel)].slice(0, 5);
+  }
+
+  return next;
+}
+
+/**
+ * Evaluates a selector profile against a CompactDomSnapshot when Playwright Chromium
+ * is unavailable (e.g. sandbox simulation) or augments live Playwright verification.
+ */
+export function verifySelectorsAgainstSnapshot(
+  snapshot: CompactDomSnapshot,
+  selectors: Record<SelectorSlotKey, string[]>,
+): SelectorVerificationSummary[] {
+  const slotsToCheck: SelectorSlotKey[] = [
+    "promptInput",
+    "sendButton",
+    "modelPickerTrigger",
+    "modelOptionList",
+  ];
+
+  const matchesNode = (sel: string, n: InteractiveDomNode): boolean => {
+    const lowerSel = sel.toLowerCase();
+    if (n.dataTestId && lowerSel.includes(`data-testid="${n.dataTestId.toLowerCase()}"`)) return true;
+    if (n.ariaLabel && lowerSel.includes(`aria-label="${n.ariaLabel.toLowerCase()}"`)) return true;
+    if (n.placeholder && lowerSel.includes(`placeholder="${n.placeholder.toLowerCase()}"`)) return true;
+    if (n.id && lowerSel === `#${n.id.toLowerCase()}`) return true;
+    if (n.role && lowerSel.includes(`role="${n.role.toLowerCase()}"`) && (!lowerSel.startsWith("textarea") || n.tag === "textarea")) {
+      return true;
+    }
+    const attrContains = /\[([a-z-]+)\*="([^"]+)"/i.exec(sel);
+    if (attrContains) {
+      const attr = attrContains[1].toLowerCase();
+      const needle = attrContains[2].toLowerCase();
+      const hay =
+        attr === "aria-label"
+          ? n.ariaLabel ?? ""
+          : attr === "placeholder"
+            ? n.placeholder ?? ""
+            : attr === "data-testid"
+              ? n.dataTestId ?? ""
+              : "";
+      if (hay.toLowerCase().includes(needle)) return true;
+    }
+    return false;
+  };
+
+  return slotsToCheck.map((slot) => {
+    const chain = selectors[slot] ?? [];
+    for (const sel of chain) {
+      const matched = snapshot.nodes.filter((n) => matchesNode(sel, n));
+      if (matched.length === 1 && matched[0].visible && matched[0].enabled) {
+        return {
+          slot,
+          selector: sel,
+          matchedCount: 1,
+          visible: true,
+          enabled: true,
+          passed: true,
+        };
+      }
+    }
+    return {
+      slot,
+      selector: chain[0] ?? "(none)",
+      matchedCount: 0,
+      visible: false,
+      enabled: false,
+      passed: false,
+    };
+  });
+}
+
+export class SelectorHealerService {
+  private readonly store: StoreRepository;
+  private readonly resilience: ResilienceManager;
+
+  constructor(store: StoreRepository, resilience: ResilienceManager) {
+    this.store = store;
+    this.resilience = resilience;
+  }
+
+  async healProviderSelectors(params: {
+    providerId: WebProviderId;
+    snapshot: CompactDomSnapshot;
+    verifyLive: (
+      selectors: Record<SelectorSlotKey, string[]>,
+    ) => Promise<SelectorVerificationSummary[]>;
+    invokeModel?: (modelId: string, prompt: string) => Promise<string | null>;
+    reason?: string;
+  }): Promise<HealSelectorsResult> {
+    const data = this.store.get();
+    const wp = data.webProviders[params.providerId];
+    if (!wp) {
+      throw new Error(`Unknown web provider: ${params.providerId}`);
+    }
+
+    const currentProfile = wp.selectorProfile;
+    let proposedSelectors = proposeSelectorsDeterministically(params.snapshot, currentProfile);
+    let usedModel = "deterministic-dom-analyzer";
+
+    if (params.invokeModel) {
+      const healModel = data.settings.selectorHealModel || "gemini-4-hydrogen";
+      const prompt = [
+        `You are a Playwright selector healing assistant for ${wp.name} (${wp.id}).`,
+        `Reason: ${params.reason ?? "DOM_DRIFT detected on UI anchor"}.`,
+        `Current selectors: ${JSON.stringify(currentProfile.selectors)}`,
+        `Sanitized interactive DOM snapshot: ${JSON.stringify(params.snapshot.nodes)}`,
+        `Return ONLY a JSON object with keys promptInput, sendButton, modelPickerTrigger, modelOptionList mapping to arrays of 2-4 CSS/ARIA selectors prioritizing [data-testid], [aria-label], [placeholder], and [role].`,
+      ].join("\n");
+
+      try {
+        const rawOut = await params.invokeModel(healModel, prompt);
+        if (rawOut) {
+          const cleaned = rawOut
+            .replace(/^```(?:json)?\s*/i, "")
+            .replace(/\s*```$/i, "")
+            .trim();
+          const parsed = JSON.parse(cleaned) as Record<string, unknown>;
+          proposedSelectors = sanitizeSelectorMap(parsed, proposedSelectors);
+          usedModel = healModel;
+        }
+      } catch {
+        // Keep deterministic snapshot proposal if LLM call fails or keys absent
+      }
+    }
+
+    const verifications = await params.verifyLive(proposedSelectors);
+    const allVerified = verifications.length > 0 && verifications.every((v) => v.passed);
+    const mode = data.settings.selectorHealMode || "require_approval";
+    const shouldAutoApply = mode === "auto_apply_verified" && allVerified;
+
+    const nowIso = new Date().toISOString();
+    const proposalId = `prop-${Date.now()}-selector-${params.providerId}`;
+    let snapshotId: string | undefined;
+
+    const proposal: EvolutionProposalRecord = {
+      id: proposalId,
+      createdAt: nowIso,
+      ...(shouldAutoApply ? { resolvedAt: nowIso } : {}),
+      tier: "selector_patch",
+      title: `Heal ${wp.name} DOM selectors (${verifications.filter((v) => v.passed).length}/${verifications.length} verified)`,
+      summary:
+        `${params.reason ?? "UI DOM drift detected"}. Analyzed ${params.snapshot.nodes.length} interactive DOM nodes (${params.snapshot.byteLength}B) via ${usedModel} and verified fallback chains.`,
+      evidence: [
+        `Drift reason: ${params.reason ?? "Primary anchor selector did not resolve"}`,
+        `Interactive snapshot: ${params.snapshot.nodes.length} nodes (${params.snapshot.byteLength} bytes)`,
+        `Live verification: ${verifications.filter((v) => v.passed).length}/${verifications.length} slots passed (count=1, visible, enabled)`,
+      ],
+      beforeState: currentProfile.selectors,
+      afterState: proposedSelectors,
+      predictedImpact: "Restores browser turn reliability without triggering anti-bot retries",
+      riskLevel: "low",
+      status: shouldAutoApply ? "applied" : "pending",
+      patchPayload: {
+        kind: "selector_patch",
+        targetId: wp.id,
+        patch: { selectors: proposedSelectors },
+      },
+      selectorVerification: verifications,
+      generatedByModel: usedModel,
+    };
+
+    if (shouldAutoApply) {
+      const snap: EvolutionConfigSnapshot = {
+        id: `snap-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+        createdAt: nowIso,
+        proposalId,
+        proposalTitle: proposal.title,
+        settings: JSON.parse(JSON.stringify(data.settings)),
+        categories: JSON.parse(JSON.stringify(data.categories)),
+        webAntiBot: {
+          deepseek_web: JSON.parse(JSON.stringify(data.webProviders.deepseek_web.antiBot)),
+          qwen_web: JSON.parse(JSON.stringify(data.webProviders.qwen_web.antiBot)),
+          ai_studio_web: JSON.parse(JSON.stringify(data.webProviders.ai_studio_web.antiBot)),
+          z_ai_web: JSON.parse(JSON.stringify(data.webProviders.z_ai_web.antiBot)),
+        },
+        webSelectorProfiles: {
+          deepseek_web: JSON.parse(JSON.stringify(data.webProviders.deepseek_web.selectorProfile)),
+          qwen_web: JSON.parse(JSON.stringify(data.webProviders.qwen_web.selectorProfile)),
+          ai_studio_web: JSON.parse(JSON.stringify(data.webProviders.ai_studio_web.selectorProfile)),
+          z_ai_web: JSON.parse(JSON.stringify(data.webProviders.z_ai_web.selectorProfile)),
+        },
+      };
+      snapshotId = snap.id;
+
+      this.store.update((draft) => {
+        draft.evolutionSnapshots.unshift(snap);
+        if (draft.evolutionSnapshots.length > 20) draft.evolutionSnapshots.length = 20;
+        const target = draft.webProviders[params.providerId];
+        target.selectorProfile = {
+          ...target.selectorProfile,
+          version: (target.selectorProfile.version || 1) + 1,
+          updatedAt: nowIso,
+          lastVerifiedAt: nowIso,
+          source: "healed",
+          lastDriftReason: params.reason ?? null,
+          lastSnapshotPreview: JSON.stringify(params.snapshot.nodes.slice(0, 6)),
+          selectors: proposedSelectors,
+        };
+        draft.evolutionProposals.unshift(proposal);
+        if (draft.evolutionProposals.length > 50) draft.evolutionProposals.length = 50;
+      });
+      this.resilience.resumeProvider(params.providerId);
+      this.store.appendLog(
+        "dom_drift",
+        params.providerId,
+        "selectors_auto_healed",
+        `Auto-applied live-verified selector patch v${this.store.get().webProviders[params.providerId].selectorProfile.version} on ${wp.name} via ${usedModel}`,
+      );
+    } else {
+      this.store.update((draft) => {
+        const target = draft.webProviders[params.providerId];
+        target.selectorProfile.driftCount += 1;
+        target.selectorProfile.lastDriftReason = params.reason ?? "DOM_DRIFT detected";
+        target.selectorProfile.lastSnapshotPreview = JSON.stringify(params.snapshot.nodes.slice(0, 6));
+        draft.evolutionProposals.unshift(proposal);
+        if (draft.evolutionProposals.length > 50) draft.evolutionProposals.length = 50;
+      });
+      this.store.appendLog(
+        "dom_drift",
+        params.providerId,
+        "selector_patch_proposed",
+        `Created Tier-1 selector_patch proposal for ${wp.name} (${verifications.filter((v) => v.passed).length}/${verifications.length} verified; awaiting Creator approval)`,
+      );
+    }
+
+    return {
+      providerId: params.providerId,
+      mode,
+      applied: shouldAutoApply,
+      allVerified,
+      usedModel,
+      snapshot: params.snapshot,
+      verifications,
+      proposedSelectors,
+      proposal,
+      snapshotId,
+    };
+  }
+}

@@ -1,7 +1,14 @@
 import crypto from "node:crypto";
 import type { ChatRequest, ProviderResult, StructuredOutputSpec } from "../contract";
+import {
+  type HealSelectorsResult,
+  SelectorHealerService,
+} from "./browser/selectorHealer";
 import type { BrowserDriver } from "./browserDriver";
 import { ModelDiscoveryService } from "./discovery/modelDiscovery";
+import { EvolutionProposalEngine } from "./evolution/proposalEngine";
+import { TelemetryCollector } from "./evolution/telemetryCollector";
+import { getAiStudioVpsWarning } from "./providers/aiStudioWeb";
 import {
   applyClientContextBudget,
   buildWebProviderInferenceWrapper,
@@ -10,30 +17,40 @@ import {
   GEMINI_FREE_MODELS,
   GeminiApiPoolService,
   injectWebToolBridge,
+  ZAI_FREE_MODELS,
+  ZAiApiPoolService,
 } from "./providersV2";
 import {
   BreakerOpenError,
   ChallengeFrozenError,
+  DomDriftError,
   type ProviderResilienceSnapshot,
   ResilienceManager,
 } from "./resilience";
+import {
+  ChallengeHoldExpiredError,
+  ChallengeLinkManager,
+} from "./resilience/challengeLinks";
 import { LoadDistributor } from "./routing/loadDistributor";
 import {
   AUTO_CATEGORY_MODELS,
   type ClassificationResult,
   classifyTask,
 } from "./routing/taskClassifier";
-import type {
-  DistributionPolicy,
-  StoreRepository,
-  StoredCombo,
-  TaskCategory,
+import {
+  type DistributionPolicy,
+  type StoreRepository,
+  type StoredCombo,
+  type TaskCategory,
+  WEB_PROVIDER_IDS,
+  type WebProviderId,
 } from "./store";
 
 export type JobStatusV2 =
   | "queued"
   | "running"
   | "streaming_heartbeat"
+  | "awaiting_verification"
   | "completed"
   | "failed"
   | "cancelled";
@@ -65,6 +82,16 @@ export interface TrackedJobRecord {
   cancelled: boolean;
 }
 
+export class DomDriftReportError extends Error {
+  readonly healReport: HealSelectorsResult;
+
+  constructor(message: string, healReport: HealSelectorsResult) {
+    super(message);
+    this.name = "DomDriftReportError";
+    this.healReport = healReport;
+  }
+}
+
 export interface FallbackHopTrace {
   providerId: string;
   modelId: string;
@@ -72,10 +99,12 @@ export interface FallbackHopTrace {
     | "served"
     | "skipped_breaker_open"
     | "skipped_challenge_paused"
+    | "skipped_dom_drift"
     | "skipped_cooldown"
     | "skipped_tos_policy"
     | "skipped_no_keys"
     | "failed_429"
+    | "failed_dom_drift"
     | "failed_error";
   latencyMs: number;
   detail?: string;
@@ -90,6 +119,7 @@ export interface RoutedExecutionResult {
   fallbackHops: FallbackHopTrace[];
   classification: ClassificationResult;
   distributionPolicy: DistributionPolicy | null;
+  domDriftHealReport?: HealSelectorsResult;
   budget: {
     promptChars: number;
     budgetChars: number | null;
@@ -104,7 +134,12 @@ export class SmartGatewayRouter {
   readonly discovery: ModelDiscoveryService;
   readonly loadDistributor: LoadDistributor;
   private readonly geminiService = new GeminiApiPoolService();
+  private readonly zaiService = new ZAiApiPoolService();
   private readonly customApiService = new CustomApiService();
+  readonly challengeLinks: ChallengeLinkManager;
+  readonly telemetry: TelemetryCollector;
+  readonly evolution: EvolutionProposalEngine;
+  readonly selectorHealer: SelectorHealerService;
   private readonly jobHistory: TrackedJobRecord[] = [];
   private readonly stickySessions = new Map<string, number>();
   private readonly rrCursors = new Map<string, number>();
@@ -115,6 +150,10 @@ export class SmartGatewayRouter {
     this.driver = driver;
     this.discovery = new ModelDiscoveryService(store, () => this.driver);
     this.loadDistributor = new LoadDistributor(store, resilience);
+    this.challengeLinks = new ChallengeLinkManager(store);
+    this.telemetry = new TelemetryCollector(store);
+    this.evolution = new EvolutionProposalEngine(store, this.telemetry, resilience);
+    this.selectorHealer = new SelectorHealerService(store, resilience);
   }
 
   setBrowserDriver(driver: BrowserDriver): void {
@@ -145,6 +184,7 @@ export class SmartGatewayRouter {
       kind: "official_api_pool",
       tosClass: "safe",
       driverMode: "http_fetch",
+      enabled: data.geminiPool.enabled,
       state:
         data.geminiPool.keys.length === 0 && geminiRes.state === "HEALTHY"
           ? "NEEDS_AUTH"
@@ -161,6 +201,52 @@ export class SmartGatewayRouter {
       successRatePct: 99.6,
       resilience: geminiRes,
       apiKeys: data.geminiPool.keys.map((k) => ({
+        id: k.id,
+        projectLabel: k.projectLabel,
+        maskedKey: k.maskedKey,
+        status: k.cooldownUntilMs > now ? "COOLDOWN" : k.status,
+        rpmUsed: k.rpmUsed,
+        rpmLimit: k.rpmLimit,
+        rpdUsed: k.rpdUsed,
+        rpdLimit: k.rpdLimit,
+        cooldownRemainingSeconds:
+          k.cooldownUntilMs > now ? Math.ceil((k.cooldownUntilMs - now) / 1000) : 0,
+        assignedModels: k.assignedModels,
+        lastUsedAt: k.lastUsedAt,
+      })),
+    });
+
+    // 1b. Z.ai Official Free API Pool
+    const zaiRes: ProviderResilienceSnapshot = this.resilience.getSnapshot(
+      "z_ai_api",
+      false,
+      data.zaiPool.enabled,
+    );
+    const zaiDiscovered = modelsFor("z_ai_api");
+    views.push({
+      id: "z_ai_api",
+      name: "Z.ai Official Free API Pool",
+      kind: "official_api_pool",
+      tosClass: "safe",
+      driverMode: "http_fetch",
+      enabled: data.zaiPool.enabled,
+      baseUrl: "https://api.z.ai/api/paas/v4",
+      state:
+        data.zaiPool.keys.length === 0 && zaiRes.state === "HEALTHY"
+          ? "NEEDS_AUTH"
+          : zaiRes.state,
+      reasonCode:
+        data.zaiPool.keys.length === 0 ? "no_api_keys_configured" : zaiRes.reasonCode,
+      models: zaiDiscovered.length > 0 ? zaiDiscovered.map((m) => m.id) : [...ZAI_FREE_MODELS],
+      discoveredModels: zaiDiscovered,
+      activeRequests: zaiRes.activeRequests,
+      queueDepth: zaiRes.queueDepth,
+      queueCapacity: 64,
+      requestsToday: data.zaiPool.requestsToday,
+      avgLatencyMs: data.zaiPool.avgLatencyMs,
+      successRatePct: 99.5,
+      resilience: zaiRes,
+      apiKeys: data.zaiPool.keys.map((k) => ({
         id: k.id,
         projectLabel: k.projectLabel,
         maskedKey: k.maskedKey,
@@ -203,8 +289,8 @@ export class SmartGatewayRouter {
       });
     }
 
-    // 3. Browser-Backed Web Providers (deepseek_web, qwen_web, ai_studio_web)
-    for (const id of ["deepseek_web", "qwen_web", "ai_studio_web"] as const) {
+    // 3. Browser-Backed Web Providers (deepseek_web, qwen_web, ai_studio_web, z_ai_web)
+    for (const id of WEB_PROVIDER_IDS) {
       const wp = data.webProviders[id];
       const wRes = this.resilience.getSnapshot(wp.id, true, wp.enabled);
       const webDiscovered = modelsFor(wp.id);
@@ -230,6 +316,13 @@ export class SmartGatewayRouter {
           hasPassword: Boolean(wp.proxy.encryptedPassword),
         },
         antiBot: wp.antiBot,
+        selectorProfile: wp.selectorProfile,
+        ...(wp.id === "ai_studio_web"
+          ? {
+              playgroundConfig: wp.playgroundConfig,
+              vpsWarning: getAiStudioVpsWarning(wp),
+            }
+          : {}),
         activeRequests: wRes.activeRequests,
         queueDepth: wRes.queueDepth,
         queueCapacity: 32,
@@ -280,6 +373,18 @@ export class SmartGatewayRouter {
       }
     }
 
+    if (data.zaiPool.enabled && data.zaiPool.keys.length > 0) {
+      const zaiIds = new Set<string>([
+        ...ZAI_FREE_MODELS,
+        ...data.discoveredModels.filter((m) => m.providerId === "z_ai_api").map((m) => m.id),
+      ]);
+      for (const m of zaiIds) {
+        if (isDiscoveredEnabled("z_ai_api", m)) {
+          out.push({ id: m, providerId: "z_ai_api", tosClass: "safe" });
+        }
+      }
+    }
+
     for (const c of data.customApis) {
       if (!c.enabled) continue;
       for (const m of c.models) {
@@ -289,7 +394,7 @@ export class SmartGatewayRouter {
       }
     }
 
-    for (const id of ["deepseek_web", "qwen_web", "ai_studio_web"] as const) {
+    for (const id of WEB_PROVIDER_IDS) {
       const wp = data.webProviders[id];
       const snap = this.resilience.getSnapshot(wp.id, true, wp.enabled);
       if (wp.enabled && snap.state !== "DISABLED") {
@@ -347,6 +452,9 @@ export class SmartGatewayRouter {
       if (prefix === "gemini_api") {
         return [{ providerId: "gemini_api", modelId: rest, tosClass: "safe" }];
       }
+      if (prefix === "z_ai_api") {
+        return [{ providerId: "z_ai_api", modelId: rest, tosClass: "safe" }];
+      }
       if (prefix === "deepseek" || prefix === "deepseek_web") {
         return [{ providerId: "deepseek_web", modelId: rest, tosClass: "experimental/web" }];
       }
@@ -355,6 +463,9 @@ export class SmartGatewayRouter {
       }
       if (prefix === "ai_studio_web") {
         return [{ providerId: "ai_studio_web", modelId: rest, tosClass: "experimental/web" }];
+      }
+      if (prefix === "z_ai_web") {
+        return [{ providerId: "z_ai_web", modelId: rest, tosClass: "experimental/web" }];
       }
       const custom = data.customApis.find((c) => c.id === prefix);
       if (custom) {
@@ -365,6 +476,9 @@ export class SmartGatewayRouter {
     if ((GEMINI_FREE_MODELS as readonly string[]).includes(cleanModel)) {
       return [{ providerId: "gemini_api", modelId: cleanModel, tosClass: "safe" }];
     }
+    if ((ZAI_FREE_MODELS as readonly string[]).includes(cleanModel)) {
+      return [{ providerId: "z_ai_api", modelId: cleanModel, tosClass: "safe" }];
+    }
 
     for (const c of data.customApis) {
       if (c.enabled && c.models.includes(cleanModel)) {
@@ -372,7 +486,7 @@ export class SmartGatewayRouter {
       }
     }
 
-    for (const id of ["deepseek_web", "qwen_web", "ai_studio_web"] as const) {
+    for (const id of WEB_PROVIDER_IDS) {
       if (data.webProviders[id].models.includes(cleanModel)) {
         return [{ providerId: id, modelId: cleanModel, tosClass: "experimental/web" }];
       }
@@ -392,6 +506,24 @@ export class SmartGatewayRouter {
     return [];
   }
 
+  private hasHealthyFallbackRemaining(
+    remaining: Array<{ providerId: string; modelId: string; tosClass: "safe" | "experimental/web" }>,
+    combo: StoredCombo | undefined,
+  ): boolean {
+    const data = this.store.get();
+    for (const cand of remaining) {
+      if (combo && !combo.allowExperimentalWeb && cand.tosClass === "experimental/web") {
+        continue;
+      }
+      if (cand.providerId === "gemini_api" && data.geminiPool.keys.length === 0) continue;
+      if (cand.providerId === "z_ai_api" && data.zaiPool.keys.length === 0) continue;
+      if (this.loadDistributor.isModelHealthy(cand.providerId, cand.modelId)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   async executeChat(params: {
     jobId: string;
     idempotencyKey: string | null;
@@ -400,6 +532,18 @@ export class SmartGatewayRouter {
     structuredOutput: StructuredOutputSpec | null;
     conversationId: string;
     taskHeader?: string | null;
+    requestOriginUrl?: string;
+    simulateChallenge?: boolean;
+    simulateDomDrift?: boolean;
+    onDomDrift?: (report: HealSelectorsResult) => void;
+    onChallengeLink?: (info: {
+      token: string;
+      challengeUrl: string;
+      providerId: string;
+      providerName: string;
+      ttlSeconds: number;
+      holdTimeoutSeconds: number;
+    }) => void;
     onStreamDelta?: (delta: { content?: string; tool_calls?: unknown[] }) => void;
     onHeartbeat?: () => void;
   }): Promise<RoutedExecutionResult> {
@@ -555,6 +699,18 @@ export class SmartGatewayRouter {
         } catch (err) {
           const latencyMs = Date.now() - hopStart;
           this.loadDistributor.recordModelExecution(step.providerId, step.modelId, latencyMs, false);
+          const is429 = err instanceof Error && (err.message.includes("429") || err.message.includes("cooldown"));
+          this.telemetry.record({
+            outcome: is429 ? "rate_limit_429" : "error",
+            clientName: params.client,
+            providerId: step.providerId,
+            modelId: step.modelId,
+            category: classification.category,
+            latencyMs,
+            contextTrimmed: budgeted.truncatedChars > 0,
+            tosRisk: step.tosClass,
+            detail: err instanceof Error ? err.message : "Gemini error",
+          });
           if (err instanceof BreakerOpenError) {
             hops.push({
               providerId: step.providerId,
@@ -564,13 +720,88 @@ export class SmartGatewayRouter {
               detail: err.message,
             });
           } else {
-            const is429 = err instanceof Error && (err.message.includes("429") || err.message.includes("cooldown"));
             hops.push({
               providerId: step.providerId,
               modelId: step.modelId,
               outcome: is429 ? "failed_429" : "failed_error",
               latencyMs,
               detail: err instanceof Error ? err.message : "Gemini error",
+            });
+          }
+          continue;
+        }
+      }
+
+      if (step.providerId === "z_ai_api") {
+        if (data.zaiPool.keys.length === 0) {
+          hops.push({
+            providerId: step.providerId,
+            modelId: step.modelId,
+            outcome: "skipped_no_keys",
+            latencyMs: 1,
+            detail: "No Z.ai API keys configured in pool",
+          });
+          continue;
+        }
+        try {
+          this.resilience.canAttempt("z_ai_api", step.modelId, false, data.zaiPool.enabled);
+          const result = await this.zaiService.infer(
+            this.store,
+            this.resilience,
+            { ...params.chat, model: step.modelId, messages: budgeted.messages },
+            params.structuredOutput,
+            params.onStreamDelta
+              ? (delta) => {
+                  if (jobRec.ttfbMs === null) jobRec.ttfbMs = Date.now() - startedAtMs;
+                  params.onStreamDelta?.(delta);
+                }
+              : undefined,
+          );
+          const latencyMs = Date.now() - hopStart;
+          hops.push({ providerId: step.providerId, modelId: step.modelId, outcome: "served", latencyMs });
+          return this.finishJob(
+            jobRec,
+            combo,
+            step.providerId,
+            step.modelId,
+            result,
+            hops,
+            budgeted,
+            startedAtMs,
+            classification,
+            distributionPolicy,
+            params.conversationId,
+          );
+        } catch (err) {
+          const latencyMs = Date.now() - hopStart;
+          this.loadDistributor.recordModelExecution(step.providerId, step.modelId, latencyMs, false);
+          const is429 = err instanceof Error && (err.message.includes("429") || err.message.includes("cooldown"));
+          this.telemetry.record({
+            outcome: is429 ? "rate_limit_429" : "error",
+            clientName: params.client,
+            providerId: step.providerId,
+            modelId: step.modelId,
+            category: classification.category,
+            latencyMs,
+            contextTrimmed: budgeted.truncatedChars > 0,
+            tosRisk: step.tosClass,
+            detail: err instanceof Error ? err.message : "Z.ai API error",
+          });
+          if (err instanceof BreakerOpenError) {
+            hops.push({
+              providerId: step.providerId,
+              modelId: step.modelId,
+              outcome: "skipped_breaker_open",
+              latencyMs,
+              detail: err.message,
+            });
+          } else {
+            hops.push({
+              providerId: step.providerId,
+              modelId: step.modelId,
+              outcome: is429 ? "failed_429" : "failed_error",
+              latencyMs,
+              detail: err instanceof Error ? err.message : "Z.ai API error",
             });
           }
           continue;
@@ -611,6 +842,18 @@ export class SmartGatewayRouter {
         } catch (err) {
           const latencyMs = Date.now() - hopStart;
           this.loadDistributor.recordModelExecution(step.providerId, step.modelId, latencyMs, false);
+          const is429 = err instanceof Error && err.message.includes("429");
+          this.telemetry.record({
+            outcome: is429 ? "rate_limit_429" : "error",
+            clientName: params.client,
+            providerId: step.providerId,
+            modelId: step.modelId,
+            category: classification.category,
+            latencyMs,
+            contextTrimmed: budgeted.truncatedChars > 0,
+            tosRisk: step.tosClass,
+            detail: err instanceof Error ? err.message : "Custom API failed",
+          });
           hops.push({
             providerId: step.providerId,
             modelId: step.modelId,
@@ -623,23 +866,77 @@ export class SmartGatewayRouter {
       }
 
       // Browser-backed web provider
-      const webCfg = data.webProviders[step.providerId as "deepseek_web" | "qwen_web" | "ai_studio_web"];
+      const webCfg = data.webProviders[step.providerId as WebProviderId];
       if (!webCfg) continue;
 
-      try {
-        this.resilience.canAttempt(webCfg.id, step.modelId, true, webCfg.enabled);
-        jobRec.status = "queued";
-        const bridgedChat = injectWebToolBridge({
+      const bridgedChat = injectWebToolBridge(
+        {
           ...params.chat,
           model: step.modelId,
           messages: budgeted.messages,
-        });
+        },
+        data.settings.webToolBridgePromptSuffix,
+      );
+
+      const runWebTurn = async (): Promise<ProviderResult> => {
+        jobRec.status = "queued";
         const queueStart = Date.now();
-        const result = await buildWebProviderInferenceWrapper(webCfg, this.store, this.resilience, async () => {
+        return buildWebProviderInferenceWrapper(webCfg, this.store, this.resilience, async () => {
           jobRec.queueWaitMs = Date.now() - queueStart;
           jobRec.status = params.chat.stream ? "streaming_heartbeat" : "running";
           return this.driver.infer(webCfg, step.modelId, bridgedChat.messages, params.structuredOutput);
         });
+      };
+
+      let simulatedDriftTriggered = false;
+      let latestHealReport: HealSelectorsResult | undefined;
+
+      try {
+        this.resilience.canAttempt(webCfg.id, step.modelId, true, webCfg.enabled);
+        if (params.simulateChallenge) {
+          this.resilience.freezeOnChallenge(
+            webCfg.id,
+            "cloudflare",
+            `Simulated anti-bot challenge triggered mid-turn on ${webCfg.name}`,
+          );
+          throw new ChallengeFrozenError(
+            webCfg.id,
+            "cloudflare",
+            `Simulated anti-bot challenge triggered on ${webCfg.name}`,
+          );
+        }
+        if (params.simulateDomDrift) {
+          simulatedDriftTriggered = true;
+          const detail = `Simulated DOM_DRIFT on ${webCfg.name}: anchor 'promptInput' (${webCfg.selectorProfile.selectors.promptInput[0] ?? "textarea"}) did not match`;
+          this.resilience.markDomDrift(webCfg.id, detail);
+          throw new DomDriftError(
+            webCfg.id,
+            "promptInput",
+            webCfg.selectorProfile.selectors.promptInput,
+            detail,
+          );
+        }
+
+        const result = await runWebTurn();
+        if (
+          bridgedChat.tools &&
+          bridgedChat.tools.length > 0 &&
+          result.content &&
+          /<tool_call>/i.test(result.content) &&
+          (!result.tool_calls || result.tool_calls.length === 0)
+        ) {
+          this.telemetry.record({
+            outcome: "malformed_tool_call",
+            clientName: params.client,
+            providerId: webCfg.id,
+            modelId: step.modelId,
+            category: classification.category,
+            latencyMs: Date.now() - hopStart,
+            contextTrimmed: budgeted.truncatedChars > 0,
+            tosRisk: "experimental/web",
+            detail: "Detected unparsed <tool_call> block in web response",
+          });
+        }
 
         if (combo && combo.strategy === "sticky_session") {
           this.stickySessions.set(`${combo.id}:${params.conversationId}`, idx);
@@ -658,18 +955,194 @@ export class SmartGatewayRouter {
           classification,
           distributionPolicy,
           params.conversationId,
+          latestHealReport,
         );
       } catch (err) {
         const latencyMs = Date.now() - hopStart;
         this.loadDistributor.recordModelExecution(webCfg.id, step.modelId, latencyMs, false);
-        if (err instanceof ChallengeFrozenError) {
+
+        if (err instanceof DomDriftError) {
+          this.telemetry.record({
+            outcome: "dom_drift",
+            clientName: params.client,
+            providerId: webCfg.id,
+            modelId: step.modelId,
+            category: classification.category,
+            latencyMs,
+            contextTrimmed: budgeted.truncatedChars > 0,
+            tosRisk: "experimental/web",
+            detail: err.message,
+          });
+          latestHealReport = await this.runHealProviderSelectors(webCfg.id, err.message);
+          params.onDomDrift?.(latestHealReport);
+
+          if (latestHealReport.applied) {
+            const refreshedCfg = this.store.get().webProviders[webCfg.id];
+            const retryStart = Date.now();
+            const healedResult = await buildWebProviderInferenceWrapper(
+              refreshedCfg,
+              this.store,
+              this.resilience,
+              async () => this.driver.infer(refreshedCfg, step.modelId, bridgedChat.messages, params.structuredOutput),
+            );
+            hops.push({
+              providerId: webCfg.id,
+              modelId: step.modelId,
+              outcome: "served",
+              latencyMs: Date.now() - retryStart,
+              detail: `Auto-healed DOM_DRIFT (v${refreshedCfg.selectorProfile.version}) via ${latestHealReport.usedModel} & retried cleanly`,
+            });
+            return this.finishJob(
+              jobRec,
+              combo,
+              webCfg.id,
+              step.modelId,
+              healedResult,
+              hops,
+              budgeted,
+              startedAtMs,
+              classification,
+              distributionPolicy,
+              params.conversationId,
+              latestHealReport,
+            );
+          }
+
           hops.push({
             providerId: webCfg.id,
             modelId: step.modelId,
-            outcome: "skipped_challenge_paused",
+            outcome: "failed_dom_drift",
             latencyMs,
-            detail: err.message,
+            detail: `DOM_DRIFT paused ${webCfg.id}; Tier-1 selector_patch proposal ${latestHealReport.proposal.id} created`,
           });
+
+          if (simulatedDriftTriggered) {
+            jobRec.status = "failed";
+            jobRec.elapsedMs = Date.now() - startedAtMs;
+            jobRec.errorMessage = `DOM_DRIFT on ${webCfg.name}: selector_patch proposal queued for Creator approval in Evolution Center`;
+            throw new DomDriftReportError(jobRec.errorMessage, latestHealReport);
+          }
+          continue;
+        }
+
+        const challengeTypeProp = (err as { challengeType?: string } | null)?.challengeType;
+        const isChallenge = err instanceof ChallengeFrozenError || Boolean(challengeTypeProp);
+
+        if (isChallenge) {
+          const cType = challengeTypeProp ?? "cloudflare";
+          this.telemetry.record({
+            outcome: "challenge_triggered",
+            clientName: params.client,
+            providerId: webCfg.id,
+            modelId: step.modelId,
+            category: classification.category,
+            latencyMs,
+            contextTrimmed: budgeted.truncatedChars > 0,
+            tosRisk: "experimental/web",
+            detail: err instanceof Error ? err.message : "Anti-bot challenge",
+          });
+
+          const effectivePolicy =
+            combo?.challengePolicy ??
+            (classification.isAutoRoute ? data.settings.challengePolicy : "hold_and_link");
+          const canSpillover =
+            effectivePolicy === "spillover_first" &&
+            !params.simulateChallenge &&
+            this.hasHealthyFallbackRemaining(candidates.slice(idx + 1), combo);
+
+          if (canSpillover) {
+            hops.push({
+              providerId: webCfg.id,
+              modelId: step.modelId,
+              outcome: "skipped_challenge_paused",
+              latencyMs,
+              detail: "Spillover policy active: routed around challenged web session",
+            });
+            continue;
+          }
+
+          // Hold & Link workflow
+          const session = this.challengeLinks.createChallengeSession({
+            providerId: webCfg.id,
+            providerName: webCfg.name,
+            jobId: params.jobId,
+            challengeType: cType,
+            driverMode: this.driver.mode,
+            originBaseUrl: params.requestOriginUrl,
+            ttlSeconds: Math.max(600, data.settings.challengeHoldTimeoutSeconds + 120),
+          });
+
+          if (!params.onChallengeLink) {
+            // Non-streaming or no hold handler -> immediate actionable HTTP error containing link
+            hops.push({
+              providerId: webCfg.id,
+              modelId: step.modelId,
+              outcome: "skipped_challenge_paused",
+              latencyMs,
+              detail: `Challenge link issued: ${session.challengeUrl}`,
+            });
+            jobRec.status = "failed";
+            jobRec.elapsedMs = Date.now() - startedAtMs;
+            jobRec.errorMessage = `[WMAdapter] Human verification needed on ${webCfg.name}. Open ${session.challengeUrl} to verify and retry.`;
+            throw new ChallengeHoldExpiredError(
+              webCfg.id,
+              session.challengeUrl,
+              data.settings.challengeFallbackStatus,
+              jobRec.errorMessage,
+            );
+          }
+
+          // Streaming hold: emit link immediately & await resolution
+          jobRec.status = "awaiting_verification";
+          params.onChallengeLink({
+            token: session.token,
+            challengeUrl: session.challengeUrl,
+            providerId: webCfg.id,
+            providerName: webCfg.name,
+            ttlSeconds: session.ttlSeconds,
+            holdTimeoutSeconds: data.settings.challengeHoldTimeoutSeconds,
+          });
+
+          const holdOutcome = await this.challengeLinks.waitForResolution(
+            session.jti,
+            data.settings.challengeHoldTimeoutSeconds * 1000,
+          );
+
+          if (holdOutcome === "resolved") {
+            this.resilience.resumeProvider(webCfg.id);
+            const resumedResult = await runWebTurn();
+            const resumedLatency = Date.now() - hopStart;
+            hops.push({
+              providerId: webCfg.id,
+              modelId: step.modelId,
+              outcome: "served",
+              latencyMs: resumedLatency,
+              detail: "Auto-resumed after human challenge verification",
+            });
+            return this.finishJob(
+              jobRec,
+              combo,
+              webCfg.id,
+              step.modelId,
+              resumedResult,
+              hops,
+              budgeted,
+              startedAtMs,
+              classification,
+              distributionPolicy,
+              params.conversationId,
+            );
+          }
+
+          jobRec.status = "failed";
+          jobRec.elapsedMs = Date.now() - startedAtMs;
+          jobRec.errorMessage = `[WMAdapter] Verification hold ${holdOutcome} for ${webCfg.name}. Open ${session.challengeUrl}`;
+          throw new ChallengeHoldExpiredError(
+            webCfg.id,
+            session.challengeUrl,
+            data.settings.challengeFallbackStatus,
+            jobRec.errorMessage,
+          );
         } else if (err instanceof BreakerOpenError) {
           hops.push({
             providerId: webCfg.id,
@@ -679,6 +1152,17 @@ export class SmartGatewayRouter {
             detail: err.message,
           });
         } else {
+          this.telemetry.record({
+            outcome: "error",
+            clientName: params.client,
+            providerId: webCfg.id,
+            modelId: step.modelId,
+            category: classification.category,
+            latencyMs,
+            contextTrimmed: budgeted.truncatedChars > 0,
+            tosRisk: "experimental/web",
+            detail: err instanceof Error ? err.message : "Browser provider error",
+          });
           hops.push({
             providerId: webCfg.id,
             modelId: step.modelId,
@@ -709,6 +1193,7 @@ export class SmartGatewayRouter {
     classification: ClassificationResult,
     distributionPolicy: DistributionPolicy | null,
     conversationId: string,
+    domDriftHealReport?: HealSelectorsResult,
   ): RoutedExecutionResult {
     const totalLatency = Date.now() - startedAtMs;
     jobRec.status = "completed";
@@ -746,6 +1231,17 @@ export class SmartGatewayRouter {
       }
     });
 
+    this.telemetry.record({
+      outcome: "success",
+      clientName: jobRec.client,
+      providerId,
+      modelId,
+      category: classification.category,
+      latencyMs: totalLatency,
+      contextTrimmed: budget.truncatedChars > 0,
+      tosRisk: WEB_PROVIDER_IDS.includes(providerId as WebProviderId) ? "experimental/web" : "safe",
+    });
+
     this.store.appendLog(
       "info",
       providerId,
@@ -763,13 +1259,76 @@ export class SmartGatewayRouter {
       fallbackHops: hops,
       classification,
       distributionPolicy,
+      domDriftHealReport,
       budget,
     };
   }
 
+  private async invokeOfficialApiModel(modelId: string, prompt: string): Promise<string | null> {
+    const data = this.store.get();
+    if (data.geminiPool.keys.length > 0) {
+      const targetModel = modelId.startsWith("gemini") ? modelId : "gemini-4-hydrogen";
+      try {
+        const res = await this.geminiService.infer(
+          this.store,
+          this.resilience,
+          { model: targetModel, messages: [{ role: "user", content: prompt }], stream: false },
+          null,
+        );
+        if (res.content) return res.content;
+      } catch {
+        // try Z.ai official API pool next
+      }
+    }
+    if (data.zaiPool.keys.length > 0) {
+      const targetModel = modelId.startsWith("glm-4") ? modelId : "glm-4.7-flash";
+      try {
+        const res = await this.zaiService.infer(
+          this.store,
+          this.resilience,
+          { model: targetModel, messages: [{ role: "user", content: prompt }], stream: false },
+          null,
+        );
+        if (res.content) return res.content;
+      } catch {
+        // fall through to null
+      }
+    }
+    return null;
+  }
+
+  async runHealProviderSelectors(
+    providerId: WebProviderId,
+    reason?: string,
+  ): Promise<HealSelectorsResult> {
+    const wp = this.store.get().webProviders[providerId];
+    if (!wp) {
+      throw new Error(`Unknown web provider: ${providerId}`);
+    }
+    const snapshot = await this.driver.extractInteractiveSnapshot(wp);
+    return this.selectorHealer.healProviderSelectors({
+      providerId,
+      snapshot,
+      reason,
+      verifyLive: (selectors) => this.driver.verifySelectors(wp, selectors, snapshot),
+      invokeModel: (modelId, prompt) => this.invokeOfficialApiModel(modelId, prompt),
+    });
+  }
+
+  async runEvolutionAnalysis() {
+    return this.evolution.runReflectionAnalysis((modelId, prompt) =>
+      this.invokeOfficialApiModel(modelId, prompt),
+    );
+  }
+
   recordHeartbeat(jobId: string): void {
     const job = this.jobHistory.find((j) => j.id === jobId);
-    if (job && (job.status === "running" || job.status === "streaming_heartbeat")) {
+    if (
+      job &&
+      (job.status === "running" ||
+        job.status === "streaming_heartbeat" ||
+        job.status === "awaiting_verification")
+    ) {
       job.heartbeatCount += 1;
       job.elapsedMs = Date.now() - job.startedAtMs;
     }
@@ -780,12 +1339,18 @@ export class SmartGatewayRouter {
     const mapped = this.jobHistory.map((j) => ({
       ...j,
       elapsedMs:
-        j.status === "queued" || j.status === "running" || j.status === "streaming_heartbeat"
+        j.status === "queued" ||
+        j.status === "running" ||
+        j.status === "streaming_heartbeat" ||
+        j.status === "awaiting_verification"
           ? now - j.startedAtMs
           : j.elapsedMs,
     }));
     const activeCount = mapped.filter(
-      (j) => j.status === "running" || j.status === "streaming_heartbeat",
+      (j) =>
+        j.status === "running" ||
+        j.status === "streaming_heartbeat" ||
+        j.status === "awaiting_verification",
     ).length;
     const queuedCount = mapped.filter((j) => j.status === "queued").length;
     return { jobs: mapped, activeCount, queuedCount };
@@ -797,6 +1362,7 @@ export class SmartGatewayRouter {
     job.cancelled = true;
     job.status = "cancelled";
     job.errorMessage = "Cancelled from Control Plane";
+    this.challengeLinks.cancelByJobId(jobId);
     this.store.appendLog("warning", job.providerId, "job_cancelled", `Cancelled job ${jobId}`);
     return job;
   }

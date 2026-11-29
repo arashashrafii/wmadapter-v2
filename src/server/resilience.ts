@@ -7,6 +7,7 @@ export type ProviderReadinessState =
   | "CIRCUIT_OPEN"
   | "NEEDS_AUTH"
   | "CHALLENGE_PAUSED"
+  | "DOM_DRIFT"
   | "DISABLED";
 
 export interface ModelLockout {
@@ -62,6 +63,25 @@ export class BreakerOpenError extends Error {
   }
 }
 
+export class DomDriftError extends Error {
+  readonly providerId: string;
+  readonly failedSlot: string;
+  readonly attemptedSelectors: string[];
+
+  constructor(
+    providerId: string,
+    failedSlot: string,
+    attemptedSelectors: string[],
+    message: string,
+  ) {
+    super(message);
+    this.name = "DomDriftError";
+    this.providerId = providerId;
+    this.failedSlot = failedSlot;
+    this.attemptedSelectors = attemptedSelectors;
+  }
+}
+
 interface InternalProviderState {
   circuitState: CircuitBreakerState;
   failureCount: number;
@@ -75,6 +95,8 @@ interface InternalProviderState {
 
   challengePaused: boolean;
   needsAuth: boolean;
+  domDriftActive: boolean;
+  domDriftDetail: string | null;
   challengeType: "cloudflare" | "captcha" | "login_wall" | "abuse_banner" | null;
   challengeDetail: string | null;
 
@@ -112,6 +134,8 @@ export class ResilienceManager {
         rateLimitStreak: 0,
         challengePaused: false,
         needsAuth: false,
+        domDriftActive: false,
+        domDriftDetail: null,
         challengeType: null,
         challengeDetail: null,
         pausedByOperator: false,
@@ -167,6 +191,9 @@ export class ResilienceManager {
     } else if (st.needsAuth) {
       state = "NEEDS_AUTH";
       reasonCode = "login_required";
+    } else if (st.domDriftActive) {
+      state = "DOM_DRIFT";
+      reasonCode = "dom_selector_drift";
     } else if (st.circuitState === "OPEN") {
       state = "CIRCUIT_OPEN";
       reasonCode = "circuit_breaker_open";
@@ -187,7 +214,7 @@ export class ResilienceManager {
       reasonCode,
       challengeType: st.challengeType,
       cooldownRemainingSeconds,
-      cooldownReason: st.challengeDetail ?? st.cooldownReason,
+      cooldownReason: st.challengeDetail ?? st.domDriftDetail ?? st.cooldownReason,
       circuitBreaker: {
         state: st.circuitState,
         failureCount: st.failureCount,
@@ -218,6 +245,14 @@ export class ResilienceManager {
         providerId,
         st.challengeType ?? "login_wall",
         `Provider ${providerId} queue is frozen (${st.challengeType ?? "NEEDS_AUTH"})`,
+      );
+    }
+    if (st.domDriftActive) {
+      throw new DomDriftError(
+        providerId,
+        "unknown",
+        [],
+        st.domDriftDetail || `Provider ${providerId} is paused in DOM_DRIFT awaiting selector heal`,
       );
     }
     if (st.circuitState === "OPEN") {
@@ -252,6 +287,8 @@ export class ResilienceManager {
     st.rateLimitStreak = 0;
     st.challengePaused = false;
     st.needsAuth = false;
+    st.domDriftActive = false;
+    st.domDriftDetail = null;
     st.challengeType = null;
     st.challengeDetail = null;
     st.lastTurnFinishedMs = Date.now();
@@ -316,6 +353,25 @@ export class ResilienceManager {
     );
   }
 
+  markDomDrift(providerId: string, detail: string): void {
+    const st = this.ensure(providerId);
+    st.halfOpenProbeInFlight = false;
+    st.domDriftActive = true;
+    st.domDriftDetail = detail;
+    this.store.appendLog(
+      "dom_drift",
+      providerId,
+      "dom_selector_drift",
+      `DOM_DRIFT detected on ${providerId} (not Captcha/429): ${detail}`,
+    );
+  }
+
+  clearDomDrift(providerId: string): void {
+    const st = this.ensure(providerId);
+    st.domDriftActive = false;
+    st.domDriftDetail = null;
+  }
+
   recordFailure(providerId: string, errorMessage: string): void {
     const st = this.ensure(providerId);
     const settings = this.store.get().settings;
@@ -353,6 +409,8 @@ export class ResilienceManager {
     st.pausedByOperator = false;
     st.challengePaused = false;
     st.needsAuth = false;
+    st.domDriftActive = false;
+    st.domDriftDetail = null;
     st.challengeType = null;
     st.challengeDetail = null;
     st.cooldownUntilMs = 0;

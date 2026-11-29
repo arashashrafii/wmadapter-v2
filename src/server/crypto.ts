@@ -167,6 +167,70 @@ export function verifySessionToken(token: string | null | undefined): SessionCla
   }
 }
 
+export interface ChallengeTokenClaims {
+  purpose: "challenge_verify";
+  jti: string;
+  providerId: string;
+  jobId: string;
+  iat: number;
+  exp: number;
+}
+
+export function signChallengeToken(
+  providerId: string,
+  jobId: string,
+  ttlSeconds = 600,
+): { token: string; jti: string; exp: number } {
+  const now = Math.floor(Date.now() / 1000);
+  const exp = now + Math.max(30, ttlSeconds);
+  const jti = crypto.randomBytes(16).toString("hex");
+  const claims: ChallengeTokenClaims = {
+    purpose: "challenge_verify",
+    jti,
+    providerId,
+    jobId,
+    iat: now,
+    exp,
+  };
+  const payload = Buffer.from(JSON.stringify(claims), "utf8").toString("base64url");
+  const sig = crypto
+    .createHmac("sha256", getSessionSigningSecret())
+    .update(`challenge:${payload}`)
+    .digest("base64url");
+  return { token: `${payload}.${sig}`, jti, exp };
+}
+
+export function verifyChallengeToken(token: string | null | undefined): ChallengeTokenClaims | null {
+  if (!token || !token.includes(".")) return null;
+  const [payload, sig] = token.split(".", 2);
+  if (!payload || !sig) return null;
+  const expected = crypto
+    .createHmac("sha256", getSessionSigningSecret())
+    .update(`challenge:${payload}`)
+    .digest("base64url");
+  const sigBuf = Buffer.from(sig, "utf8");
+  const expBuf = Buffer.from(expected, "utf8");
+  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(Buffer.from(payload, "base64url").toString("utf8")) as ChallengeTokenClaims;
+    if (
+      parsed.purpose !== "challenge_verify" ||
+      !parsed.jti ||
+      !parsed.providerId ||
+      !parsed.jobId ||
+      typeof parsed.exp !== "number"
+    ) {
+      return null;
+    }
+    if (parsed.exp < Math.floor(Date.now() / 1000)) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
 export function isValidOutboundEndpoint(rawUrl: string): boolean {
   try {
     const parsed = new URL(rawUrl);
@@ -181,3 +245,14 @@ export function isValidOutboundEndpoint(rawUrl: string): boolean {
     return false;
   }
 }
+
+export function isValidPublicBaseUrl(rawUrl: string): boolean {
+  if (!rawUrl.trim()) return true;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    return (parsed.protocol === "http:" || parsed.protocol === "https:") && Boolean(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
+

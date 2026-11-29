@@ -14,6 +14,7 @@ import {
 import type {
   AdminProvider,
   AntiBotPolicy,
+  ChallengeRoutingPolicy,
   ComboStep,
   ComboStrategy,
   DistributionPolicy,
@@ -30,7 +31,7 @@ interface RoutingCombosPageProps {
   onSaveCombos: (combos: RoutingCombo[]) => Promise<void>;
   onUpdateCategory: (
     category: TaskCategory,
-    payload: { policy?: DistributionPolicy; modelKeys?: string[] },
+    payload: { policy?: DistributionPolicy; modelKeys?: string[]; preferGroundedSearch?: boolean },
   ) => Promise<void>;
   onUpdateAntiBot: (providerId: string, antiBot: AntiBotPolicy) => Promise<void>;
 }
@@ -366,6 +367,31 @@ export const RoutingCombosPage: React.FC<RoutingCombosPageProps> = ({
                     </select>
                   </div>
 
+                  {bucket.category === "research" && (
+                    <label className="flex items-center justify-between gap-3 rounded border border-slate-800 bg-[#0B101B] px-3 py-2 cursor-pointer">
+                      <div>
+                        <div className="text-xs font-medium text-slate-200">
+                          Prefer Grounded Search (<code className="font-mono text-cyan-300">ai_studio_web</code>)
+                        </div>
+                        <div className="text-[11px] text-slate-400">
+                          Route <code className="font-mono">auto/research</code> to Google Search-grounded AI Studio Web first when healthy
+                        </div>
+                      </div>
+                      <input
+                        type="checkbox"
+                        disabled={isBusy}
+                        checked={Boolean(bucket.preferGroundedSearch)}
+                        onChange={(e) => {
+                          setBusyCategory(bucket.category);
+                          void onUpdateCategory("research", {
+                            preferGroundedSearch: e.target.checked,
+                          }).finally(() => setBusyCategory(null));
+                        }}
+                        className="h-4 w-4 accent-blue-600"
+                      />
+                    </label>
+                  )}
+
                   <div className="space-y-1.5">
                     <div className="text-[11px] font-medium uppercase tracking-wider text-slate-400">
                       Assigned Models ({bucket.modelKeys.length})
@@ -557,6 +583,20 @@ export const RoutingCombosPage: React.FC<RoutingCombosPageProps> = ({
                         ? "Allow tos: experimental/web"
                         : "Exclude tos: experimental/web (Safe Only)"}
                     </button>
+                    <select
+                      value={activeCombo.challengePolicy ?? "spillover_first"}
+                      onChange={(e) =>
+                        updateActiveCombo((c) => ({
+                          ...c,
+                          challengePolicy: e.target.value as ChallengeRoutingPolicy,
+                        }))
+                      }
+                      title="Behavior when a browser provider hits a Captcha/Cloudflare challenge"
+                      className="rounded border border-slate-700 bg-[#0B101B] px-2 py-0.5 text-[11px] text-slate-200 focus:border-blue-500 focus:outline-none"
+                    >
+                      <option value="spillover_first">Challenge: Spillover First</option>
+                      <option value="hold_and_link">Challenge: Hold &amp; Emit Verify Link</option>
+                    </select>
                   </div>
                   <p className="mt-1 text-xs text-slate-400">{activeCombo.description}</p>
                 </div>

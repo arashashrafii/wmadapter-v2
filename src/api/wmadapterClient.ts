@@ -12,6 +12,7 @@ export type ProviderReadinessState =
   | "CIRCUIT_OPEN"
   | "NEEDS_AUTH"
   | "CHALLENGE_PAUSED"
+  | "DOM_DRIFT"
   | "DISABLED";
 
 export type CircuitBreakerState = "CLOSED" | "OPEN" | "HALF_OPEN";
@@ -116,6 +117,7 @@ export interface TaskCategoryBucket {
   modelKeys: string[];
   excludedKeys: string[];
   manualOverride: boolean;
+  preferGroundedSearch?: boolean;
 }
 
 export interface DistributionStatsResponse {
@@ -150,6 +152,76 @@ export interface ClassificationResult {
   isAutoRoute: boolean;
 }
 
+export type SelectorSlotKey =
+  | "promptInput"
+  | "sendButton"
+  | "modelPickerTrigger"
+  | "modelOptionList"
+  | "stopButton"
+  | "responseContainer"
+  | "challengeIndicator";
+
+export interface SelectorProfile {
+  version: number;
+  updatedAt: string;
+  lastVerifiedAt: string | null;
+  source: "default" | "manual" | "self_healed";
+  selectors: Record<SelectorSlotKey, string[]>;
+}
+
+export interface AiStudioPlaygroundConfig {
+  enableGoogleSearchGrounding: boolean;
+  enableUrlContext: boolean;
+  enableCodeExecution: boolean;
+  thinkingLevel: "low" | "medium" | "high";
+}
+
+export interface InteractiveDomNode {
+  tag: string;
+  role: string | null;
+  type: string | null;
+  ariaLabel: string | null;
+  placeholder: string | null;
+  id: string | null;
+  dataTestId: string | null;
+  text: string | null;
+  x: number;
+  y: number;
+  visible: boolean;
+  enabled: boolean;
+}
+
+export interface CompactDomSnapshot {
+  providerId: string;
+  capturedAt: string;
+  url: string;
+  byteLength: number;
+  truncated: boolean;
+  nodes: InteractiveDomNode[];
+}
+
+export interface SelectorVerificationSummary {
+  slot: SelectorSlotKey;
+  selector: string;
+  matchedCount: number;
+  visible: boolean;
+  enabled: boolean;
+  passed: boolean;
+}
+
+export interface HealSelectorsResult {
+  providerId: string;
+  mode: "require_approval" | "auto_apply_verified";
+  applied: boolean;
+  allVerified: boolean;
+  usedModel: string;
+  snapshot: CompactDomSnapshot;
+  verifications: SelectorVerificationSummary[];
+  proposedSelectors: Record<SelectorSlotKey, string[]>;
+  proposal: EvolutionProposalRecord;
+  snapshotId?: string;
+}
+
 export interface AdminProvider {
   id: string;
   name: string;
@@ -168,6 +240,9 @@ export interface AdminProvider {
   challengeType?: "cloudflare" | "captcha" | "login_wall" | "abuse_banner" | null;
   models: string[];
   discoveredModels?: DiscoveredModel[];
+  selectorProfile?: SelectorProfile;
+  playgroundConfig?: AiStudioPlaygroundConfig;
+  vpsWarning?: string | null;
   activeRequests: number;
   queueDepth: number;
   queueCapacity: number;
@@ -205,6 +280,7 @@ export interface AdminOverviewResponse {
     totalProviders: number;
     requestsToday: number;
     antiBotAlerts: number;
+    domDriftAlerts?: number;
     avgLatencyMs: number;
     activeQueueDepth: number;
     activeRequests: number;
@@ -266,12 +342,15 @@ export interface ComboStep {
   tosClass: TosRiskClass;
 }
 
+export type ChallengeRoutingPolicy = "spillover_first" | "hold_and_link";
+
 export interface RoutingCombo {
   id: string;
   alias: string;
   description: string;
   strategy: ComboStrategy;
   allowExperimentalWeb: boolean;
+  challengePolicy?: ChallengeRoutingPolicy;
   enabled: boolean;
   steps: ComboStep[];
   requestsToday: number;
@@ -282,6 +361,7 @@ export type JobStatus =
   | "queued"
   | "running"
   | "streaming_heartbeat"
+  | "awaiting_verification"
   | "completed"
   | "failed"
   | "cancelled";
@@ -321,6 +401,7 @@ export type LogCategory =
   | "info"
   | "warning"
   | "antibot_challenge"
+  | "dom_drift"
   | "rate_limit_429"
   | "breaker_tripped";
 
@@ -346,6 +427,18 @@ export interface WMAdapterSettings {
   idleTimeoutMs: number;
   failureThreshold: number;
   breakerResetSeconds: number;
+  publicBaseUrl: string;
+  challengeHoldTimeoutSeconds: number;
+  challengePolicy: ChallengeRoutingPolicy;
+  challengeEmitContentNote: boolean;
+  challengeFallbackStatus: 503 | 429;
+  challengePinEnabled: boolean;
+  webToolBridgePromptSuffix: string;
+  evolutionScheduleEnabled: boolean;
+  evolutionIntervalMinutes: number;
+  evolutionModel: string;
+  selectorHealMode: "require_approval" | "auto_apply_verified";
+  selectorHealModel: string;
   contextBudgets: {
     opencode: number;
     openclaw: number;
@@ -354,6 +447,143 @@ export interface WMAdapterSettings {
     pi: number;
     omp: number;
   };
+}
+
+export interface PublicChallengeInfo {
+  providerId: string;
+  providerName: string;
+  challengeType: string;
+  driverMode: BrowserDriverMode;
+  expiresInSeconds: number;
+  pinRequired: boolean;
+  status: "pending" | "resolved" | "expired" | "cancelled";
+}
+
+export interface ActiveChallengeHold {
+  jti: string;
+  providerId: string;
+  providerName: string;
+  jobId: string;
+  challengeType: string;
+  challengeUrl: string;
+  expiresInSeconds: number;
+}
+
+export interface ChallengeLinkStreamNotice {
+  providerId: string;
+  providerName: string;
+  challengeUrl: string;
+  expiresInSeconds: number;
+  notice?: string;
+}
+
+export type TelemetryOutcome =
+  | "success"
+  | "malformed_tool_call"
+  | "rate_limit_429"
+  | "challenge_triggered"
+  | "dom_drift"
+  | "error";
+
+export interface TelemetryEventRecord {
+  id: string;
+  timestamp: string;
+  outcome: TelemetryOutcome;
+  clientName: string;
+  providerId: string;
+  modelId: string;
+  category: TaskCategory;
+  latencyMs: number;
+  contextTrimmed: boolean;
+  tosRisk: TosRiskClass;
+  detail?: string;
+}
+
+export interface EvolutionConstitution {
+  weights: {
+    antiBotSafety: number;
+    toolCallAccuracy: number;
+    latencySpeed: number;
+    tosCompliance: number;
+  };
+  targets: {
+    maxChallengeRatePct: number;
+    minToolSuccessPct: number;
+    targetMedianLatencyMs: number;
+    minSafeApiSharePct: number;
+  };
+}
+
+export interface FitnessSnapshot {
+  hasData: boolean;
+  overallScore: number;
+  subScores: {
+    antiBotSafety: number;
+    toolCallAccuracy: number;
+    latencySpeed: number;
+    tosCompliance: number;
+  };
+  metrics: {
+    totalEvents: number;
+    successRatePct: number;
+    challengeRatePct: number;
+    rateLimit429Count: number;
+    malformedToolCount: number;
+    toolSuccessPct: number;
+    medianLatencyMs: number;
+    safeApiSharePct: number;
+    contextTrimmedCount: number;
+  };
+  countsByOutcome: Record<TelemetryOutcome, number>;
+  byProvider: Array<{
+    providerId: string;
+    total: number;
+    challenges: number;
+    rateLimits: number;
+    malformedTools: number;
+    avgLatencyMs: number;
+  }>;
+}
+
+export type EvolutionProposalTier =
+  | "config_tuning"
+  | "prompt_tuning"
+  | "selector_patch"
+  | "code_patch";
+
+export interface EvolutionProposalRecord {
+  id: string;
+  createdAt: string;
+  tier: EvolutionProposalTier;
+  title: string;
+  summary: string;
+  evidence: string[];
+  beforeState: Record<string, unknown>;
+  afterState: Record<string, unknown>;
+  predictedImpact: string;
+  riskLevel: "low" | "medium" | "high";
+  status: "pending" | "applied" | "rejected";
+  unifiedDiff?: string;
+  selectorVerification?: SelectorVerificationSummary[];
+  generatedByModel?: string;
+  resolvedAt?: string;
+}
+
+export interface EvolutionSnapshotSummary {
+  id: string;
+  createdAt: string;
+  proposalId: string;
+  proposalTitle: string;
+}
+
+export interface EvolutionStateResponse {
+  constitution: EvolutionConstitution;
+  fitness: FitnessSnapshot;
+  telemetrySummary: FitnessSnapshot["metrics"];
+  recentEvents: TelemetryEventRecord[];
+  proposals: EvolutionProposalRecord[];
+  snapshots: EvolutionSnapshotSummary[];
+  activeChallengeHolds: ActiveChallengeHold[];
 }
 
 export interface PlaygroundChatResponse {
@@ -371,6 +601,8 @@ export interface PlaygroundChatResponse {
     latencyMs: number;
     detail?: string;
   }>;
+  domDriftPaused?: boolean;
+  domDriftHealReport?: HealSelectorsResult | null;
   content: string;
   toolCalls: Array<{
     id: string;
@@ -440,9 +672,11 @@ export class WMAdapterClient {
     adminPassword: string;
     gatewayApiKey?: string;
     geminiApiKeys?: Array<{ projectLabel: string; apiKey: string }>;
-    enableDeepSeekWeb: boolean;
-    enableQwenWeb: boolean;
-    enableAiStudioWeb: boolean;
+    zaiApiKeys?: Array<{ projectLabel: string; apiKey: string }>;
+    enableDeepSeekWeb?: boolean;
+    enableQwenWeb?: boolean;
+    enableAiStudioWeb?: boolean;
+    enableZaiWeb?: boolean;
   }): Promise<{ ok: boolean; token: string; gatewayApiKey: string }> {
     const res = await this.requestJson<{ ok: boolean; token: string; gatewayApiKey: string }>(
       "/api/onboarding/complete",
@@ -566,15 +800,33 @@ export class WMAdapterClient {
     return this.requestJson<{ ok: boolean }>("/admin/logs", { method: "DELETE" }).then(() => {});
   }
 
-  getSettings(): Promise<{ settings: WMAdapterSettings; gatewayApiKey: string }> {
-    return this.requestJson<{ settings: WMAdapterSettings; gatewayApiKey: string }>("/admin/settings");
+  getSettings(): Promise<{
+    settings: WMAdapterSettings;
+    challengePinConfigured?: boolean;
+    gatewayApiKey: string;
+  }> {
+    return this.requestJson<{
+      settings: WMAdapterSettings;
+      challengePinConfigured?: boolean;
+      gatewayApiKey: string;
+    }>("/admin/settings");
   }
 
-  saveSettings(settings: WMAdapterSettings): Promise<{ settings: WMAdapterSettings }> {
-    return this.requestJson<{ settings: WMAdapterSettings }>("/admin/settings", {
-      method: "PUT",
-      body: JSON.stringify({ settings }),
-    });
+  saveSettings(
+    settings: WMAdapterSettings,
+    opts?: { newChallengePin?: string; clearChallengePin?: boolean },
+  ): Promise<{ settings: WMAdapterSettings; challengePinConfigured?: boolean }> {
+    return this.requestJson<{ settings: WMAdapterSettings; challengePinConfigured?: boolean }>(
+      "/admin/settings",
+      {
+        method: "PUT",
+        body: JSON.stringify({
+          settings,
+          newChallengePin: opts?.newChallengePin,
+          clearChallengePin: opts?.clearChallengePin,
+        }),
+      },
+    );
   }
 
   rotateSecurity(payload: {
@@ -624,9 +876,61 @@ export class WMAdapterClient {
     return this.requestJson("/admin/categories");
   }
 
+  getProviderSelectors(providerId: string): Promise<{
+    ok: boolean;
+    providerId: string;
+    state: ProviderReadinessState;
+    reasonCode: string;
+    selectorProfile: SelectorProfile;
+    selectorHealMode: "require_approval" | "auto_apply_verified";
+  }> {
+    return this.requestJson(`/admin/providers/${encodeURIComponent(providerId)}/selectors`);
+  }
+
+  updateProviderSelectors(
+    providerId: string,
+    payload: {
+      selectors?: Partial<Record<SelectorSlotKey, string[]>>;
+      resetDefaults?: boolean;
+      verify?: boolean;
+    },
+  ): Promise<{
+    ok: boolean;
+    selectorProfile: SelectorProfile;
+    verifications: SelectorVerificationSummary[];
+  }> {
+    return this.requestJson(`/admin/providers/${encodeURIComponent(providerId)}/selectors`, {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  healProviderSelectors(
+    providerId: string,
+    reason?: string,
+  ): Promise<{ ok: boolean } & HealSelectorsResult> {
+    return this.requestJson(`/admin/providers/${encodeURIComponent(providerId)}/selectors/heal`, {
+      method: "POST",
+      body: JSON.stringify({ reason }),
+    });
+  }
+
+  updateAiStudioConfig(
+    config: Partial<AiStudioPlaygroundConfig>,
+  ): Promise<{ ok: boolean; playgroundConfig: AiStudioPlaygroundConfig }> {
+    return this.requestJson(`/admin/providers/ai_studio_web/ai-studio-config`, {
+      method: "PUT",
+      body: JSON.stringify(config),
+    });
+  }
+
   updateCategory(
     category: TaskCategory,
-    payload: { policy?: DistributionPolicy; modelKeys?: string[] },
+    payload: {
+      policy?: DistributionPolicy;
+      modelKeys?: string[];
+      preferGroundedSearch?: boolean;
+    },
   ): Promise<{ ok: boolean; category: TaskCategoryBucket }> {
     return this.requestJson(`/admin/categories/${encodeURIComponent(category)}`, {
       method: "PUT",
@@ -644,10 +948,188 @@ export class WMAdapterClient {
     enableTestTool: boolean;
     taskHeader?: string;
     conversationId?: string;
+    simulateChallenge?: boolean;
+    simulateDomDrift?: boolean;
   }): Promise<PlaygroundChatResponse> {
     return this.requestJson<PlaygroundChatResponse>("/admin/playground/chat", {
       method: "POST",
       body: JSON.stringify(req),
+    });
+  }
+
+  async streamPlaygroundChat(
+    req: {
+      model: string;
+      prompt: string;
+      enableTestTool: boolean;
+      taskHeader?: string;
+      conversationId?: string;
+      simulateChallenge?: boolean;
+      simulateDomDrift?: boolean;
+    },
+    handlers: {
+      onChallengeLink?: (info: ChallengeLinkStreamNotice) => void;
+      onDomDrift?: (report: HealSelectorsResult) => void;
+      onResult?: (res: PlaygroundChatResponse) => void;
+      onError?: (err: {
+        message: string;
+        challengeUrl?: string;
+        domDriftHealReport?: HealSelectorsResult;
+      }) => void;
+    },
+  ): Promise<void> {
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+      "X-Requested-With": "WMAdapter-UI",
+    };
+    if (this.adminToken) {
+      headers.Authorization = `Bearer ${this.adminToken}`;
+    }
+    const res = await fetch("/admin/playground/chat/stream", {
+      method: "POST",
+      credentials: "include",
+      headers,
+      body: JSON.stringify(req),
+    });
+    if (res.status === 401) {
+      this.adminToken = null;
+      this.onUnauthorized?.();
+      throw new Error("Admin session expired");
+    }
+    if (!res.ok || !res.body) {
+      const txt = await res.text().catch(() => res.statusText);
+      throw new Error(txt || "Playground stream failed");
+    }
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+
+    const dispatchBlock = (block: string) => {
+      const lines = block.split("\n");
+      let eventName = "message";
+      const dataLines: string[] = [];
+      for (const raw of lines) {
+        const line = raw.replace(/\r$/, "");
+        if (!line || line.startsWith(":")) continue;
+        if (line.startsWith("event:")) {
+          eventName = line.slice(6).trim();
+        } else if (line.startsWith("data:")) {
+          dataLines.push(line.slice(5).trim());
+        }
+      }
+      if (dataLines.length === 0) return;
+      const dataText = dataLines.join("\n");
+      if (eventName === "done" || dataText === "[DONE]") return;
+      try {
+        const parsed = JSON.parse(dataText) as Record<string, unknown>;
+        if (eventName === "challenge_link") {
+          handlers.onChallengeLink?.(parsed as unknown as ChallengeLinkStreamNotice);
+        } else if (eventName === "dom_drift") {
+          handlers.onDomDrift?.(parsed as unknown as HealSelectorsResult);
+        } else if (eventName === "result") {
+          handlers.onResult?.(parsed as unknown as PlaygroundChatResponse);
+        } else if (eventName === "error") {
+          handlers.onError?.({
+            message: String(parsed.message ?? "Playground stream failed"),
+            challengeUrl:
+              typeof parsed.challengeUrl === "string" ? parsed.challengeUrl : undefined,
+            domDriftHealReport:
+              parsed.domDriftHealReport && typeof parsed.domDriftHealReport === "object"
+                ? (parsed.domDriftHealReport as HealSelectorsResult)
+                : undefined,
+          });
+        }
+      } catch {
+        // Ignore malformed partial frame
+      }
+    };
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let sep = buffer.indexOf("\n\n");
+      while (sep !== -1) {
+        const block = buffer.slice(0, sep);
+        buffer = buffer.slice(sep + 2);
+        dispatchBlock(block);
+        sep = buffer.indexOf("\n\n");
+      }
+    }
+    if (buffer.trim()) {
+      dispatchBlock(buffer);
+    }
+  }
+
+  getChallengeInfo(token: string): Promise<{ ok: boolean; challenge: PublicChallengeInfo }> {
+    return this.requestJson<{ ok: boolean; challenge: PublicChallengeInfo }>(
+      `/api/challenge/${encodeURIComponent(token)}`,
+    );
+  }
+
+  verifyChallengeToken(
+    token: string,
+    pin?: string,
+  ): Promise<{ ok: boolean; providerId: string; jobId: string; message: string }> {
+    return this.requestJson<{ ok: boolean; providerId: string; jobId: string; message: string }>(
+      `/api/challenge/${encodeURIComponent(token)}/verify`,
+      {
+        method: "POST",
+        body: JSON.stringify({ pin: pin?.trim() || undefined, confirmSolved: true }),
+      },
+    );
+  }
+
+  getChallengeWsUrl(token: string): string {
+    const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+    return `${proto}//${window.location.host}/ws/challenge-auth/${encodeURIComponent(token)}`;
+  }
+
+  getEvolutionState(): Promise<EvolutionStateResponse> {
+    return this.requestJson<EvolutionStateResponse>("/admin/evolution");
+  }
+
+  updateConstitution(
+    constitution: EvolutionConstitution,
+  ): Promise<{ ok: boolean; constitution: EvolutionConstitution }> {
+    return this.requestJson<{ ok: boolean; constitution: EvolutionConstitution }>(
+      "/admin/evolution/constitution",
+      {
+        method: "PUT",
+        body: JSON.stringify({ constitution }),
+      },
+    );
+  }
+
+  runEvolutionAnalysis(): Promise<{
+    ok: boolean;
+    fitness: FitnessSnapshot;
+    newProposals: EvolutionProposalRecord[];
+    usedModel: string;
+  }> {
+    return this.requestJson("/admin/evolution/analyze", { method: "POST" });
+  }
+
+  approveProposal(
+    id: string,
+  ): Promise<{ ok: boolean; proposal: EvolutionProposalRecord; snapshot: EvolutionSnapshotSummary }> {
+    return this.requestJson(`/admin/evolution/proposals/${encodeURIComponent(id)}/approve`, {
+      method: "POST",
+    });
+  }
+
+  rejectProposal(id: string): Promise<{ ok: boolean; proposal: EvolutionProposalRecord }> {
+    return this.requestJson(`/admin/evolution/proposals/${encodeURIComponent(id)}/reject`, {
+      method: "POST",
+    });
+  }
+
+  rollbackSnapshot(
+    snapshotId: string,
+  ): Promise<{ ok: boolean; snapshotId: string; proposalTitle: string }> {
+    return this.requestJson(`/admin/evolution/rollback/${encodeURIComponent(snapshotId)}`, {
+      method: "POST",
     });
   }
 

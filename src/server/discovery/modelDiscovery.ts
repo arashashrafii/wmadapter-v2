@@ -1,6 +1,6 @@
 import type { BrowserDriver } from "../browserDriver";
 import { isValidOutboundEndpoint, decryptSecret } from "../crypto";
-import { GEMINI_FREE_MODELS } from "../providersV2";
+import { GEMINI_FREE_MODELS, ZAI_FREE_MODELS } from "../providersV2";
 import {
   type DiscoveredModelRecord,
   inferCapabilitiesFromModelId,
@@ -8,6 +8,8 @@ import {
   type StoreRepository,
   type TaskCategory,
   type TosRiskClass,
+  WEB_PROVIDER_IDS,
+  type WebProviderId,
 } from "../store";
 
 export interface DiscoveryResult {
@@ -36,6 +38,24 @@ const GEMINI_DISPLAY_NAMES: Record<string, { displayName: string; capabilities: 
     displayName: "Gemini 3.5 Flash Lite (Free API)",
     capabilities: ["fast"],
     latency: 210,
+  },
+};
+
+const ZAI_DISPLAY_NAMES: Record<string, { displayName: string; capabilities: ModelCapability[]; latency: number }> = {
+  "glm-4.7-flash": {
+    displayName: "GLM-4.7 Flash (Z.ai Free API)",
+    capabilities: ["fast", "coding"],
+    latency: 310,
+  },
+  "glm-4.5-flash": {
+    displayName: "GLM-4.5 Flash (Z.ai Free API)",
+    capabilities: ["fast"],
+    latency: 260,
+  },
+  "glm-4.6v-flash": {
+    displayName: "GLM-4.6V Flash (Z.ai Free Vision)",
+    capabilities: ["vision", "fast"],
+    latency: 410,
   },
 };
 
@@ -90,6 +110,55 @@ export class ModelDiscoveryService {
             displayName: `${rawId} (Gemini API)`,
             capabilities: inferCapabilitiesFromModelId(rawId),
             latency: 450,
+          });
+        }
+      }
+      return Array.from(merged.values());
+    } catch {
+      return fallback;
+    }
+  }
+
+  private async fetchZaiModels(): Promise<
+    Array<{ id: string; displayName: string; capabilities: ModelCapability[]; latency: number }>
+  > {
+    const fallback = ZAI_FREE_MODELS.map((id) => ({
+      id,
+      displayName: ZAI_DISPLAY_NAMES[id]?.displayName ?? `${id} (Z.ai Free API)`,
+      capabilities: ZAI_DISPLAY_NAMES[id]?.capabilities ?? inferCapabilitiesFromModelId(id),
+      latency: ZAI_DISPLAY_NAMES[id]?.latency ?? 320,
+    }));
+
+    const data = this.store.get();
+    const activeKey = data.zaiPool.keys.find((k) => k.status === "ACTIVE");
+    if (!activeKey) return fallback;
+
+    const plaintext = decryptSecret(activeKey.encryptedKey);
+    if (!plaintext) return fallback;
+
+    try {
+      const res = await fetch("https://api.z.ai/api/paas/v4/models", {
+        method: "GET",
+        headers: { Authorization: `Bearer ${plaintext}` },
+        signal: AbortSignal.timeout(5000),
+      });
+      if (!res.ok) return fallback;
+      const body = (await res.json()) as { data?: Array<{ id?: string }> };
+      if (!Array.isArray(body.data) || body.data.length === 0) return fallback;
+
+      const merged = new Map<
+        string,
+        { id: string; displayName: string; capabilities: ModelCapability[]; latency: number }
+      >(fallback.map((m) => [m.id, m]));
+      for (const item of body.data) {
+        const rawId = String(item.id ?? "").trim();
+        if (!rawId) continue;
+        if (!merged.has(rawId)) {
+          merged.set(rawId, {
+            id: rawId,
+            displayName: `${rawId} (Z.ai API)`,
+            capabilities: inferCapabilitiesFromModelId(rawId),
+            latency: 360,
           });
         }
       }
@@ -167,13 +236,12 @@ export class ModelDiscoveryService {
     if (providerId === "gemini_api") {
       tosRisk = "safe";
       candidates = await this.fetchGeminiModels();
-    } else if (
-      providerId === "deepseek_web" ||
-      providerId === "qwen_web" ||
-      providerId === "ai_studio_web"
-    ) {
+    } else if (providerId === "z_ai_api") {
+      tosRisk = "safe";
+      candidates = await this.fetchZaiModels();
+    } else if (WEB_PROVIDER_IDS.includes(providerId as WebProviderId)) {
       tosRisk = "experimental/web";
-      const webCfg = data.webProviders[providerId];
+      const webCfg = data.webProviders[providerId as WebProviderId];
       const found = await this.getDriver().discoverModels(webCfg);
       candidates = found.map((c) => ({
         id: c.id,
@@ -224,16 +292,12 @@ export class ModelDiscoveryService {
         }
 
         // Sync webProviders/customApis model list
-        if (
-          providerId === "deepseek_web" ||
-          providerId === "qwen_web" ||
-          providerId === "ai_studio_web"
-        ) {
-          const wp = draft.webProviders[providerId];
+        if (WEB_PROVIDER_IDS.includes(providerId as WebProviderId)) {
+          const wp = draft.webProviders[providerId as WebProviderId];
           if (!wp.models.includes(cand.id)) {
             wp.models.push(cand.id);
           }
-        } else if (providerId !== "gemini_api") {
+        } else if (providerId !== "gemini_api" && providerId !== "z_ai_api") {
           const custom = draft.customApis.find((c) => c.id === providerId);
           if (custom && !custom.models.includes(cand.id)) {
             custom.models.push(cand.id);

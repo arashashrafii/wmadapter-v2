@@ -17,6 +17,7 @@ import {
   ScrollText,
   Server,
   ShieldAlert,
+  Sparkles,
   X,
 } from "lucide-react";
 import {
@@ -25,10 +26,13 @@ import {
   type AdminProvider,
   type AntiBotPolicy,
   type AuthStatusResponse,
+  type ChallengeLinkStreamNotice,
   type DistributionPolicy,
   type DistributionStatsResponse,
   type GatewayLogEntry,
+  type HealSelectorsResult,
   type LogCategory,
+  type PlaygroundChatResponse,
   type ProviderActionRequest,
   type ProviderActionResponse,
   type RoutingCombo,
@@ -37,7 +41,9 @@ import {
   type WMAdapterSettings,
   wmadapterClient,
 } from "./api/wmadapterClient";
+import { ChallengeVerifyPage } from "./components/ChallengeVerifyPage";
 import { ClientsHubPage } from "./components/ClientsHubPage";
+import { EvolutionCenterPage } from "./components/EvolutionCenterPage";
 import { LiveQueuePage } from "./components/LiveQueuePage";
 import { LoginScreen } from "./components/LoginScreen";
 import { LogsSettingsPage } from "./components/LogsSettingsPage";
@@ -47,7 +53,7 @@ import { ProvidersPage } from "./components/ProvidersPage";
 import { RemoteBrowserModal } from "./components/RemoteBrowserModal";
 import { RoutingCombosPage } from "./components/RoutingCombosPage";
 
-type NavTab = "overview" | "providers" | "routing" | "jobs" | "clients" | "logs";
+type NavTab = "overview" | "providers" | "routing" | "jobs" | "clients" | "evolution" | "logs";
 
 const NAV_ITEMS: Array<{ id: NavTab; label: string; icon: React.FC<{ className?: string }> }> = [
   { id: "overview", label: "Overview", icon: LayoutDashboard },
@@ -55,6 +61,7 @@ const NAV_ITEMS: Array<{ id: NavTab; label: string; icon: React.FC<{ className?:
   { id: "routing", label: "Routing & Combos", icon: GitFork },
   { id: "jobs", label: "Live Queue & Jobs", icon: ListChecks },
   { id: "clients", label: "Clients & Snippets", icon: FileCode2 },
+  { id: "evolution", label: "Evolution Center", icon: Sparkles },
   { id: "logs", label: "Logs & Settings", icon: ScrollText },
 ];
 
@@ -79,6 +86,7 @@ export const App: React.FC = () => {
   const [logs, setLogs] = useState<GatewayLogEntry[]>([]);
   const [logCategory, setLogCategory] = useState<LogCategory | "all">("all");
   const [settings, setSettings] = useState<WMAdapterSettings | null>(null);
+  const [challengePinConfigured, setChallengePinConfigured] = useState(false);
   const [gatewayApiKey, setGatewayApiKey] = useState<string>("");
 
   const [loading, setLoading] = useState(true);
@@ -134,6 +142,7 @@ export const App: React.FC = () => {
       setJobsData(jbs);
       setLogs(lgs.logs);
       setSettings(stg.settings);
+      setChallengePinConfigured(Boolean(stg.challengePinConfigured));
       setGatewayApiKey(stg.gatewayApiKey);
     } catch (err) {
       notify("err", err instanceof Error ? err.message : "Failed to load gateway telemetry");
@@ -198,7 +207,11 @@ export const App: React.FC = () => {
 
   const handleUpdateCategory = async (
     category: TaskCategory,
-    payload: { policy?: DistributionPolicy; modelKeys?: string[] },
+    payload: {
+      policy?: DistributionPolicy;
+      modelKeys?: string[];
+      preferGroundedSearch?: boolean;
+    },
   ) => {
     const res = await wmadapterClient.updateCategory(category, payload);
     notify("ok", `Updated task category '${res.category.label}' (${res.category.policy})`);
@@ -217,28 +230,55 @@ export const App: React.FC = () => {
     await fetchAll();
   };
 
-  const handleSaveSettings = async (next: WMAdapterSettings) => {
-    const saved = await wmadapterClient.saveSettings(next);
+  const handleSaveSettings = async (
+    next: WMAdapterSettings,
+    opts?: { newChallengePin?: string; clearChallengePin?: boolean },
+  ) => {
+    const saved = await wmadapterClient.saveSettings(next, opts);
     setSettings(saved.settings);
+    if (typeof saved.challengePinConfigured === "boolean") {
+      setChallengePinConfigured(saved.challengePinConfigured);
+    }
     notify("ok", "Saved runtime & context budget settings");
     await fetchAll();
   };
 
-  const handleSendPlaygroundChat = async (req: {
-    model: string;
-    prompt: string;
-    enableTestTool: boolean;
-    taskHeader?: string;
-  }) => {
-    const res = await wmadapterClient.sendPlaygroundChat(req);
+  const handleStreamPlaygroundChat = async (
+    req: {
+      model: string;
+      prompt: string;
+      enableTestTool: boolean;
+      taskHeader?: string;
+      simulateChallenge?: boolean;
+      simulateDomDrift?: boolean;
+    },
+    handlers: {
+      onChallengeLink?: (info: ChallengeLinkStreamNotice) => void;
+      onDomDrift?: (report: HealSelectorsResult) => void;
+      onResult?: (res: PlaygroundChatResponse) => void;
+      onError?: (err: {
+        message: string;
+        challengeUrl?: string;
+        domDriftHealReport?: HealSelectorsResult;
+      }) => void;
+    },
+  ) => {
+    await wmadapterClient.streamPlaygroundChat(req, handlers);
     await fetchAll();
-    return res;
   };
 
   const handleLogout = async () => {
     await wmadapterClient.logout();
     setAuthStatus((prev) => (prev ? { ...prev, authenticated: false } : prev));
   };
+
+  // Standalone one-time challenge verification route (completely isolated from admin shell/login)
+  if (window.location.pathname.startsWith("/challenge/")) {
+    const challengeToken = decodeURIComponent(
+      window.location.pathname.slice("/challenge/".length).split("/")[0] || "",
+    ).trim();
+    return <ChallengeVerifyPage token={challengeToken} />;
+  }
 
   if (!authChecked) {
     return (
@@ -565,7 +605,16 @@ export const App: React.FC = () => {
               gatewayApiKey={gatewayApiKey}
               providers={providers}
               combos={combos}
-              onSendPlaygroundChat={handleSendPlaygroundChat}
+              onStreamPlaygroundChat={handleStreamPlaygroundChat}
+            />
+          )}
+
+          {activeTab === "evolution" && (
+            <EvolutionCenterPage
+              settings={settings}
+              onSaveSettings={(next) => handleSaveSettings(next)}
+              onRefreshParent={fetchAll}
+              onNotify={notify}
             />
           )}
 
@@ -573,6 +622,7 @@ export const App: React.FC = () => {
             <LogsSettingsPage
               logs={logs}
               settings={settings}
+              challengePinConfigured={challengePinConfigured}
               gatewayApiKey={gatewayApiKey}
               logCategory={logCategory}
               onChangeLogCategory={setLogCategory}

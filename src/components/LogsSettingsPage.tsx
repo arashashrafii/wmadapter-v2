@@ -13,6 +13,7 @@ import {
   Upload,
 } from "lucide-react";
 import {
+  type ChallengeRoutingPolicy,
   type GatewayLogEntry,
   type LogCategory,
   type WMAdapterSettings,
@@ -23,11 +24,15 @@ import { LogCategoryBadge, formatTimestamp } from "./StatusBadge";
 interface LogsSettingsPageProps {
   logs: GatewayLogEntry[];
   settings: WMAdapterSettings | null;
+  challengePinConfigured?: boolean;
   gatewayApiKey: string;
   logCategory: LogCategory | "all";
   onChangeLogCategory: (cat: LogCategory | "all") => void;
   onClearLogs: () => Promise<void>;
-  onSaveSettings: (next: WMAdapterSettings) => Promise<void>;
+  onSaveSettings: (
+    next: WMAdapterSettings,
+    opts?: { newChallengePin?: string; clearChallengePin?: boolean },
+  ) => Promise<void>;
   onRefresh: () => Promise<void>;
   onNotify: (kind: "ok" | "warn" | "err", text: string) => void;
 }
@@ -35,6 +40,7 @@ interface LogsSettingsPageProps {
 export const LogsSettingsPage: React.FC<LogsSettingsPageProps> = ({
   logs,
   settings,
+  challengePinConfigured = false,
   gatewayApiKey,
   logCategory,
   onChangeLogCategory,
@@ -47,6 +53,8 @@ export const LogsSettingsPage: React.FC<LogsSettingsPageProps> = ({
   const [logSearch, setLogSearch] = useState("");
   const [draftSettings, setDraftSettings] = useState<WMAdapterSettings | null>(settings);
   const [savingSettings, setSavingSettings] = useState(false);
+  const [newChallengePin, setNewChallengePin] = useState("");
+  const [clearChallengePin, setClearChallengePin] = useState(false);
 
   // Security & backup state
   const [showGatewayKey, setShowGatewayKey] = useState(false);
@@ -91,7 +99,12 @@ export const LogsSettingsPage: React.FC<LogsSettingsPageProps> = ({
     if (!draftSettings) return;
     setSavingSettings(true);
     try {
-      await onSaveSettings(draftSettings);
+      await onSaveSettings(draftSettings, {
+        newChallengePin: newChallengePin.trim() || undefined,
+        clearChallengePin,
+      });
+      setNewChallengePin("");
+      setClearChallengePin(false);
     } finally {
       setSavingSettings(false);
     }
@@ -226,6 +239,7 @@ export const LogsSettingsPage: React.FC<LogsSettingsPageProps> = ({
                 { id: "info", label: "Info" },
                 { id: "warning", label: "Warning" },
                 { id: "antibot_challenge", label: "Anti-Bot Challenge" },
+                { id: "dom_drift", label: "DOM Drift" },
                 { id: "rate_limit_429", label: "Rate Limit 429" },
                 { id: "breaker_tripped", label: "Breaker Tripped" },
               ].map((cat) => (
@@ -489,6 +503,270 @@ export const LogsSettingsPage: React.FC<LogsSettingsPageProps> = ({
                 >
                   Xvfb Virtual Display: {draftSettings.xvfbEnabled ? "ENABLED" : "DISABLED"}
                 </button>
+              </div>
+            </div>
+
+            {/* Human-in-the-Loop Challenge Link & Auto-Resume */}
+            <div className="rounded-lg border border-slate-800 bg-[#111827] p-5 space-y-4">
+              <div className="border-b border-slate-800 pb-2.5 text-xs font-semibold uppercase tracking-wider text-slate-400">
+                Human Challenge Links &amp; Stream Auto-Resume
+              </div>
+              <div>
+                <label className="block text-xs text-slate-400 mb-1">
+                  Public Base URL (for verification links; blank = auto from Host header)
+                </label>
+                <input
+                  type="url"
+                  value={draftSettings.publicBaseUrl ?? ""}
+                  onChange={(e) =>
+                    setDraftSettings({ ...draftSettings, publicBaseUrl: e.target.value })
+                  }
+                  placeholder="https://gateway.example.com"
+                  className="w-full rounded border border-slate-700 bg-[#0B101B] px-3 py-1.5 font-mono text-xs text-slate-100"
+                />
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs text-slate-400 mb-1">
+                    Default Challenge Policy
+                  </label>
+                  <select
+                    value={draftSettings.challengePolicy ?? "spillover_first"}
+                    onChange={(e) =>
+                      setDraftSettings({
+                        ...draftSettings,
+                        challengePolicy: e.target.value as ChallengeRoutingPolicy,
+                      })
+                    }
+                    className="w-full rounded border border-slate-700 bg-[#0B101B] px-2.5 py-1.5 text-xs text-slate-100"
+                  >
+                    <option value="spillover_first">Spillover First</option>
+                    <option value="hold_and_link">Hold &amp; Emit Verify Link</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs text-slate-400 mb-1">
+                    Stream Hold Timeout (sec)
+                  </label>
+                  <input
+                    type="number"
+                    min={15}
+                    max={600}
+                    value={draftSettings.challengeHoldTimeoutSeconds ?? 180}
+                    onChange={(e) =>
+                      setDraftSettings({
+                        ...draftSettings,
+                        challengeHoldTimeoutSeconds: Number(e.target.value),
+                      })
+                    }
+                    className="w-full rounded border border-slate-700 bg-[#0B101B] px-3 py-1.5 font-mono text-xs text-slate-100 tabular-nums"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs text-slate-400 mb-1">
+                    Non-Stream / Expired HTTP Status
+                  </label>
+                  <select
+                    value={draftSettings.challengeFallbackStatus ?? 503}
+                    onChange={(e) =>
+                      setDraftSettings({
+                        ...draftSettings,
+                        challengeFallbackStatus: Number(e.target.value) as 503 | 429,
+                      })
+                    }
+                    className="w-full rounded border border-slate-700 bg-[#0B101B] px-2.5 py-1.5 font-mono text-xs text-slate-100"
+                  >
+                    <option value={503}>503 Service Unavailable</option>
+                    <option value={429}>429 Too Many Requests</option>
+                  </select>
+                </div>
+                <label className="flex items-center justify-between rounded border border-slate-800 bg-[#0B101B] px-3 py-2 cursor-pointer mt-5">
+                  <span className="text-xs text-slate-200">Emit Content Notice</span>
+                  <input
+                    type="checkbox"
+                    checked={Boolean(draftSettings.challengeEmitContentNote)}
+                    onChange={(e) =>
+                      setDraftSettings({
+                        ...draftSettings,
+                        challengeEmitContentNote: e.target.checked,
+                      })
+                    }
+                    className="h-4 w-4 accent-blue-600"
+                  />
+                </label>
+              </div>
+
+              <div className="rounded border border-slate-800 bg-[#0B101B] p-3 space-y-2.5">
+                <label className="flex items-center justify-between cursor-pointer">
+                  <span className="text-xs font-medium text-slate-200">
+                    Require PIN on /challenge/:token ({challengePinConfigured ? "PIN Set" : "No PIN Set"})
+                  </span>
+                  <input
+                    type="checkbox"
+                    checked={Boolean(draftSettings.challengePinEnabled)}
+                    onChange={(e) =>
+                      setDraftSettings({
+                        ...draftSettings,
+                        challengePinEnabled: e.target.checked,
+                      })
+                    }
+                    className="h-4 w-4 accent-blue-600"
+                  />
+                </label>
+                <div className="flex gap-2">
+                  <input
+                    type="password"
+                    value={newChallengePin}
+                    onChange={(e) => {
+                      setNewChallengePin(e.target.value);
+                      setClearChallengePin(false);
+                    }}
+                    placeholder="Set / update PIN (min 4 chars)"
+                    className="flex-1 rounded border border-slate-700 bg-[#111827] px-2.5 py-1.5 font-mono text-xs text-slate-100"
+                  />
+                  {challengePinConfigured && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setClearChallengePin((v) => !v);
+                        setNewChallengePin("");
+                      }}
+                      className={`rounded border px-2.5 py-1 text-xs cursor-pointer ${
+                        clearChallengePin
+                          ? "border-rose-500/50 bg-rose-500/20 text-rose-200"
+                          : "border-slate-700 bg-slate-900 text-slate-300"
+                      }`}
+                    >
+                      {clearChallengePin ? "Will Clear PIN" : "Clear PIN"}
+                    </button>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            {/* Evolution Scheduler & Web Tool Bridge */}
+            <div className="rounded-lg border border-slate-800 bg-[#111827] p-5 space-y-4">
+              <div className="border-b border-slate-800 pb-2.5 text-xs font-semibold uppercase tracking-wider text-slate-400">
+                Evolution Scheduler &amp; Web Tool Bridge
+              </div>
+              <label className="flex items-center justify-between rounded border border-slate-800 bg-[#0B101B] px-3 py-2.5 cursor-pointer">
+                <div>
+                  <div className="text-xs font-medium text-slate-200">
+                    Periodic Background Reflection Analysis
+                  </div>
+                  <div className="text-[11px] text-slate-500">
+                    Generates proposals only — creator approval always required
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={Boolean(draftSettings.evolutionScheduleEnabled)}
+                  onChange={(e) =>
+                    setDraftSettings({
+                      ...draftSettings,
+                      evolutionScheduleEnabled: e.target.checked,
+                    })
+                  }
+                  className="h-4 w-4 accent-blue-600"
+                />
+              </label>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs text-slate-400 mb-1">
+                    Interval (minutes)
+                  </label>
+                  <input
+                    type="number"
+                    min={5}
+                    max={1440}
+                    value={draftSettings.evolutionIntervalMinutes ?? 60}
+                    onChange={(e) =>
+                      setDraftSettings({
+                        ...draftSettings,
+                        evolutionIntervalMinutes: Number(e.target.value),
+                      })
+                    }
+                    className="w-full rounded border border-slate-700 bg-[#0B101B] px-3 py-1.5 font-mono text-xs text-slate-100 tabular-nums"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs text-slate-400 mb-1">
+                    Reflection Model Alias
+                  </label>
+                  <input
+                    type="text"
+                    value={draftSettings.evolutionModel ?? "gemini-4-hydrogen"}
+                    onChange={(e) =>
+                      setDraftSettings({
+                        ...draftSettings,
+                        evolutionModel: e.target.value,
+                      })
+                    }
+                    className="w-full rounded border border-slate-700 bg-[#0B101B] px-3 py-1.5 font-mono text-xs text-slate-100"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs text-slate-400 mb-1">
+                  Web Tool Bridge Prompt Suffix (Tunable by Tier 1 Evolution)
+                </label>
+                <textarea
+                  rows={3}
+                  value={draftSettings.webToolBridgePromptSuffix ?? ""}
+                  onChange={(e) =>
+                    setDraftSettings({
+                      ...draftSettings,
+                      webToolBridgePromptSuffix: e.target.value,
+                    })
+                  }
+                  placeholder="Optional strict JSON / tool-bridge instruction suffix..."
+                  className="w-full rounded border border-slate-700 bg-[#0B101B] p-2.5 font-mono text-xs text-slate-200"
+                />
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 pt-2 border-t border-slate-800">
+                <div>
+                  <label className="block text-xs text-slate-400 mb-1">
+                    Self-Healing DOM Mode
+                  </label>
+                  <select
+                    value={draftSettings.selectorHealMode ?? "require_approval"}
+                    onChange={(e) =>
+                      setDraftSettings({
+                        ...draftSettings,
+                        selectorHealMode: e.target.value as
+                          | "require_approval"
+                          | "auto_apply_verified",
+                      })
+                    }
+                    className="w-full rounded border border-slate-700 bg-[#0B101B] px-2.5 py-1.5 text-xs text-slate-100"
+                  >
+                    <option value="require_approval">Require Creator Approval (Default)</option>
+                    <option value="auto_apply_verified">Auto-Apply Verified Selectors</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs text-slate-400 mb-1">
+                    Selector Healing Model Alias
+                  </label>
+                  <input
+                    type="text"
+                    value={draftSettings.selectorHealModel ?? "gemini-4-hydrogen"}
+                    onChange={(e) =>
+                      setDraftSettings({
+                        ...draftSettings,
+                        selectorHealModel: e.target.value,
+                      })
+                    }
+                    className="w-full rounded border border-slate-700 bg-[#0B101B] px-3 py-1.5 font-mono text-xs text-slate-100"
+                  />
+                </div>
               </div>
             </div>
 

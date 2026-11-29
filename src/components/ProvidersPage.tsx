@@ -14,16 +14,22 @@ import {
   RotateCcw,
   ScanSearch,
   ShieldAlert,
+  Sparkles,
   Stethoscope,
   Trash2,
   Upload,
+  Wrench,
   X,
 } from "lucide-react";
 import {
   type AdminProvider,
+  type AiStudioPlaygroundConfig,
   type BrowserDriverMode,
+  type HealSelectorsResult,
   type ProviderActionRequest,
   type ProviderActionResponse,
+  type SelectorSlotKey,
+  type SelectorVerificationSummary,
   wmadapterClient,
 } from "../api/wmadapterClient";
 import {
@@ -31,6 +37,16 @@ import {
   ProviderStateBadge,
   TosClassTag,
 } from "./StatusBadge";
+
+const SELECTOR_SLOTS: Array<{ key: SelectorSlotKey; label: string }> = [
+  { key: "promptInput", label: "Prompt Input" },
+  { key: "sendButton", label: "Send / Submit Button" },
+  { key: "modelPickerTrigger", label: "Model Picker Trigger" },
+  { key: "modelOptionList", label: "Model Option List" },
+  { key: "stopButton", label: "Stop Generation Button" },
+  { key: "responseContainer", label: "Response Container" },
+  { key: "challengeIndicator", label: "Challenge / Captcha Indicator" },
+];
 
 interface ProvidersPageProps {
   providers: AdminProvider[];
@@ -62,7 +78,7 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
   const [discoveringProviderId, setDiscoveringProviderId] = useState<string | null>(null);
   const [togglingModelKey, setTogglingModelKey] = useState<string | null>(null);
 
-  // Add Gemini Key form
+  // Add Pool Key form (Gemini or Z.ai)
   const [newProjectLabel, setNewProjectLabel] = useState("");
   const [newApiKey, setNewApiKey] = useState("");
   const [newRpmLimit, setNewRpmLimit] = useState(15);
@@ -91,11 +107,29 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
   const [stateProvider, setStateProvider] = useState<AdminProvider | null>(null);
   const [stateJson, setStateJson] = useState("");
 
+  // Selectors & Health Drawer
+  const [selectorDrawerProviderId, setSelectorDrawerProviderId] = useState<string | null>(null);
+  const [selectorDraftText, setSelectorDraftText] = useState<Record<SelectorSlotKey, string>>({
+    promptInput: "",
+    sendButton: "",
+    modelPickerTrigger: "",
+    modelOptionList: "",
+    stopButton: "",
+    responseContainer: "",
+    challengeIndicator: "",
+  });
+  const [selectorVerifications, setSelectorVerifications] = useState<SelectorVerificationSummary[]>([]);
+  const [healResult, setHealResult] = useState<HealSelectorsResult | null>(null);
+  const [savingSelectors, setSavingSelectors] = useState(false);
+  const [healingSelectors, setHealingSelectors] = useState(false);
+  const [savingAiStudio, setSavingAiStudio] = useState(false);
+
   const safeApis = providers.filter(
     (p) => p.kind === "official_api_pool" || p.kind === "custom_openai_api",
   );
   const browserSessions = providers.filter((p) => p.kind === "browser_session");
   const keyDrawerProvider = providers.find((p) => p.id === keyDrawerProviderId) ?? null;
+  const selectorDrawerProvider = providers.find((p) => p.id === selectorDrawerProviderId) ?? null;
 
   const handleDoctor = async (providerId: string) => {
     const res = await onProviderAction(providerId, "run_doctor");
@@ -137,15 +171,54 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
     }
   };
 
+  const openKeyDrawer = (provider: AdminProvider) => {
+    setKeyDrawerProviderId(provider.id);
+    if (provider.id === "z_ai_api") {
+      setNewRpmLimit(20);
+      setNewRpdLimit(2000);
+      setSelectedModels(["glm-4.7-flash", "glm-4.5-flash", "glm-4.6v-flash"]);
+    } else {
+      setNewRpmLimit(15);
+      setNewRpdLimit(1500);
+      setSelectedModels(["gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.6-flash"]);
+    }
+  };
+
+  const applyCustomPreset = (preset: "nvidia_nim" | "groq" | "openrouter") => {
+    if (preset === "nvidia_nim") {
+      setCustomName("NVIDIA NIM Free");
+      setCustomBaseUrl("https://integrate.api.nvidia.com/v1");
+      setCustomModelsText(
+        "z-ai/glm-5.3-flash, deepseek-ai/deepseek-v3.2, qwen/qwen3-coder-480b-a35b-instruct",
+      );
+    } else if (preset === "groq") {
+      setCustomName("Groq Free Tier");
+      setCustomBaseUrl("https://api.groq.com/openai/v1");
+      setCustomModelsText("llama-3.3-70b-versatile, qwen-qwq-32b");
+    } else {
+      setCustomName("OpenRouter (:free)");
+      setCustomBaseUrl("https://openrouter.ai/api/v1");
+      setCustomModelsText(
+        "qwen/qwen3-coder:free, deepseek/deepseek-chat-v3-0324:free",
+      );
+    }
+  };
+
   const handleAddKey = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!keyDrawerProvider || !newApiKey.trim()) return;
+    const isZai = keyDrawerProvider.id === "z_ai_api";
     await onProviderAction(keyDrawerProvider.id, "add_api_key", {
-      projectLabel: newProjectLabel.trim() || "gemini-free-project",
+      projectLabel: newProjectLabel.trim() || (isZai ? "zai-free-project" : "gemini-free-project"),
       apiKey: newApiKey.trim(),
       rpmLimit: newRpmLimit,
       rpdLimit: newRpdLimit,
-      assignedModels: selectedModels.length > 0 ? selectedModels : ["gemini-4-hydrogen"],
+      assignedModels:
+        selectedModels.length > 0
+          ? selectedModels
+          : isZai
+            ? ["glm-4.7-flash", "glm-4.5-flash", "glm-4.6v-flash"]
+            : ["gemini-4-hydrogen"],
     });
     setNewProjectLabel("");
     setNewApiKey("");
@@ -249,8 +322,121 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
     );
   };
 
+  const syncDraftFromProfile = (selectors: Record<SelectorSlotKey, string[]>) => {
+    const next = {} as Record<SelectorSlotKey, string>;
+    for (const slot of SELECTOR_SLOTS) {
+      next[slot.key] = (selectors[slot.key] ?? []).join("\n");
+    }
+    setSelectorDraftText(next);
+  };
+
+  const openSelectorDrawer = async (p: AdminProvider) => {
+    setSelectorDrawerProviderId(p.id);
+    setSelectorVerifications([]);
+    setHealResult(null);
+    if (p.selectorProfile) {
+      syncDraftFromProfile(p.selectorProfile.selectors);
+    }
+    try {
+      const res = await wmadapterClient.getProviderSelectors(p.id);
+      syncDraftFromProfile(res.selectorProfile.selectors);
+    } catch {
+      // Keep local provider snapshot if fetch fails
+    }
+  };
+
+  const handleSaveSelectors = async () => {
+    if (!selectorDrawerProvider) return;
+    setSavingSelectors(true);
+    try {
+      const payload = {} as Record<SelectorSlotKey, string[]>;
+      for (const slot of SELECTOR_SLOTS) {
+        payload[slot.key] = selectorDraftText[slot.key]
+          .split("\n")
+          .map((s) => s.trim())
+          .filter(Boolean);
+      }
+      const res = await wmadapterClient.updateProviderSelectors(selectorDrawerProvider.id, {
+        selectors: payload,
+        verify: true,
+      });
+      syncDraftFromProfile(res.selectorProfile.selectors);
+      setSelectorVerifications(res.verifications);
+      onNotify("ok", `Saved & verified selector chains for ${selectorDrawerProvider.name}`);
+      await onRefresh();
+    } catch (err) {
+      onNotify("err", err instanceof Error ? err.message : "Failed to save selectors");
+    } finally {
+      setSavingSelectors(false);
+    }
+  };
+
+  const handleResetDefaultSelectors = async () => {
+    if (!selectorDrawerProvider) return;
+    setSavingSelectors(true);
+    try {
+      const res = await wmadapterClient.updateProviderSelectors(selectorDrawerProvider.id, {
+        resetDefaults: true,
+        verify: true,
+      });
+      syncDraftFromProfile(res.selectorProfile.selectors);
+      setSelectorVerifications(res.verifications);
+      setHealResult(null);
+      onNotify("ok", `Restored default fallback chains for ${selectorDrawerProvider.name}`);
+      await onRefresh();
+    } catch (err) {
+      onNotify("err", err instanceof Error ? err.message : "Failed to reset selectors");
+    } finally {
+      setSavingSelectors(false);
+    }
+  };
+
+  const handleTestAndHealSelectors = async () => {
+    if (!selectorDrawerProvider) return;
+    setHealingSelectors(true);
+    try {
+      const res = await wmadapterClient.healProviderSelectors(
+        selectorDrawerProvider.id,
+        "Manual Test & Heal Selectors check from Providers & Auth",
+      );
+      setHealResult(res);
+      setSelectorVerifications(res.verifications);
+      if (res.applied) {
+        syncDraftFromProfile(res.proposedSelectors);
+        onNotify(
+          "ok",
+          `Verified & auto-applied healed selectors (${res.usedModel}) on ${selectorDrawerProvider.name}`,
+        );
+      } else {
+        onNotify(
+          "warn",
+          `Healed selector proposal queued for approval in Evolution Center (${res.usedModel})`,
+        );
+      }
+      await onRefresh();
+    } catch (err) {
+      onNotify("err", err instanceof Error ? err.message : "Selector heal test failed");
+    } finally {
+      setHealingSelectors(false);
+    }
+  };
+
+  const handleToggleAiStudioFlag = async (patch: Partial<AiStudioPlaygroundConfig>) => {
+    setSavingAiStudio(true);
+    try {
+      await wmadapterClient.updateAiStudioConfig(patch);
+      onNotify("ok", "Updated Google AI Studio Web Playground flags");
+      await onRefresh();
+    } catch (err) {
+      onNotify("err", err instanceof Error ? err.message : "Failed to update AI Studio flags");
+    } finally {
+      setSavingAiStudio(false);
+    }
+  };
+
   const renderProviderCard = (provider: AdminProvider) => {
     const isBusy = busyProviderId === provider.id;
+    const isEnabled = provider.enabled !== false;
     const isPaused = provider.state === "DISABLED";
     const checks = doctorReports[provider.id];
 
@@ -382,31 +568,104 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
             </div>
 
             <div className="pt-2 sm:pt-0 sm:pl-3">
-              <div className="text-[11px] text-slate-400">3. Auth / Challenge Freeze</div>
-              <div className="mt-1 font-mono text-xs">
-                {provider.state === "CHALLENGE_PAUSED" || provider.state === "NEEDS_AUTH" ? (
+              <div className="text-[11px] text-slate-400">3. Auth / Challenge / DOM</div>
+              <div className="mt-1 font-mono text-xs flex items-center justify-between gap-2">
+                {provider.state === "DOM_DRIFT" ? (
+                  <span className="text-orange-300">{provider.reasonCode}</span>
+                ) : provider.state === "CHALLENGE_PAUSED" || provider.state === "NEEDS_AUTH" ? (
                   <span className="text-rose-300">{provider.reasonCode}</span>
                 ) : (
                   <span className="text-slate-300">Clear</span>
+                )}
+                {provider.selectorProfile && (
+                  <span className="text-[10px] text-slate-500">
+                    sel v{provider.selectorProfile.version}
+                  </span>
                 )}
               </div>
             </div>
           </div>
 
-          {/* Gemini Key Pool Preview */}
+          {/* Google AI Studio Web VPS Warning + Playground Capabilities */}
+          {provider.id === "ai_studio_web" && (
+            <div className="space-y-3">
+              {provider.vpsWarning && (
+                <div className="rounded-md border border-amber-500/35 bg-amber-950/25 px-3 py-2 text-xs text-amber-200/90 flex items-start gap-2">
+                  <AlertTriangle className="h-3.5 w-3.5 text-amber-400 shrink-0 mt-0.5" />
+                  <span>{provider.vpsWarning}</span>
+                </div>
+              )}
+
+              {provider.playgroundConfig && (
+                <div className="rounded-md border border-slate-800 bg-[#0B101B] p-3 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-300">
+                      AI Studio Playground Capabilities
+                    </span>
+                    <div className="flex items-center gap-1.5 text-[11px]">
+                      <span className="text-slate-400">Thinking:</span>
+                      {(["low", "medium", "high"] as const).map((lvl) => (
+                        <button
+                          key={lvl}
+                          type="button"
+                          disabled={savingAiStudio}
+                          onClick={() => void handleToggleAiStudioFlag({ thinkingLevel: lvl })}
+                          className={`rounded border px-2 py-0.5 font-mono uppercase cursor-pointer ${
+                            provider.playgroundConfig?.thinkingLevel === lvl
+                              ? "border-cyan-500/50 bg-cyan-500/15 text-cyan-200"
+                              : "border-slate-700 bg-[#111827] text-slate-400"
+                          }`}
+                        >
+                          {lvl}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                    {(
+                      [
+                        ["enableGoogleSearchGrounding", "Google Search Grounding"],
+                        ["enableUrlContext", "URL Context"],
+                        ["enableCodeExecution", "Code Execution"],
+                      ] as const
+                    ).map(([flagKey, label]) => {
+                      const active = Boolean(provider.playgroundConfig?.[flagKey]);
+                      return (
+                        <button
+                          key={flagKey}
+                          type="button"
+                          disabled={savingAiStudio}
+                          onClick={() => void handleToggleAiStudioFlag({ [flagKey]: !active })}
+                          className={`rounded border px-2.5 py-1.5 text-left font-mono text-[11px] cursor-pointer ${
+                            active
+                              ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-200"
+                              : "border-slate-800 bg-[#111827] text-slate-400"
+                          }`}
+                        >
+                          {label}: {active ? "ON" : "OFF"}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Official Free API Key Pool Preview (Gemini or Z.ai) */}
           {provider.kind === "official_api_pool" && (
             <div className="rounded-md border border-slate-800 bg-[#0B101B] p-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="text-xs font-medium text-slate-200">
-                  Google AI Studio Key Pool ({provider.apiKeys?.length ?? 0} keys encrypted)
+                  {provider.id === "z_ai_api" ? "Z.ai Official Free Key Pool" : "Google AI Studio Key Pool"} ({provider.apiKeys?.length ?? 0} keys encrypted)
                 </div>
                 <button
                   type="button"
-                  onClick={() => setKeyDrawerProviderId(provider.id)}
+                  onClick={() => openKeyDrawer(provider)}
                   className="inline-flex items-center gap-1.5 rounded border border-blue-500/35 bg-blue-500/10 px-2.5 py-1 text-xs font-medium text-blue-300 hover:bg-blue-500/20 whitespace-nowrap cursor-pointer"
                 >
                   <KeyRound className="h-3.5 w-3.5" />
-                  Manage Gemini Keys
+                  {provider.id === "z_ai_api" ? "Manage Z.ai Keys" : "Manage Gemini Keys"}
                 </button>
               </div>
               {provider.apiKeys && provider.apiKeys.length > 0 ? (
@@ -442,7 +701,9 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
                 </div>
               ) : (
                 <div className="mt-2 text-xs text-amber-300/90">
-                  No Google AI Studio API keys added yet. Click &ldquo;Manage Gemini Keys&rdquo; to enable direct REST execution.
+                  {provider.id === "z_ai_api"
+                    ? 'No Z.ai API keys added yet. Click "Manage Z.ai Keys" to enable $0 GLM-4.7-Flash & GLM-4.6V-Flash.'
+                    : 'No Google AI Studio API keys added yet. Click "Manage Gemini Keys" to enable direct REST execution.'}
                 </div>
               )}
             </div>
@@ -528,6 +789,18 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
                   <FileJson className="h-3.5 w-3.5 text-slate-400" />
                   storageState
                 </button>
+                <button
+                  type="button"
+                  onClick={() => void openSelectorDrawer(provider)}
+                  className={`inline-flex items-center gap-1.5 rounded border px-2.5 py-1.5 text-xs font-medium whitespace-nowrap cursor-pointer ${
+                    provider.state === "DOM_DRIFT"
+                      ? "border-orange-500/45 bg-orange-500/15 text-orange-200 hover:bg-orange-500/25"
+                      : "border-slate-700 bg-slate-900 text-slate-200 hover:bg-slate-800"
+                  }`}
+                >
+                  <Wrench className="h-3.5 w-3.5 text-orange-300" />
+                  Selectors &amp; Health
+                </button>
               </>
             )}
           </div>
@@ -548,18 +821,27 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
             <button
               type="button"
               disabled={isBusy}
-              onClick={() => void onProviderAction(provider.id, isPaused ? "resume" : "pause")}
-              className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800 whitespace-nowrap cursor-pointer"
+              onClick={() =>
+                void onProviderAction(
+                  provider.id,
+                  !isEnabled ? "toggle_enabled" : isPaused ? "resume" : "toggle_enabled",
+                )
+              }
+              className={`inline-flex items-center gap-1 rounded border px-2.5 py-1.5 text-xs font-medium whitespace-nowrap cursor-pointer ${
+                !isEnabled || isPaused
+                  ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-300 hover:bg-emerald-500/20"
+                  : "border-slate-700 bg-slate-900 text-slate-200 hover:bg-slate-800"
+              }`}
             >
-              {isPaused ? (
+              {!isEnabled || isPaused ? (
                 <>
                   <Play className="h-3.5 w-3.5 text-emerald-400" />
-                  Resume
+                  {!isEnabled ? "Enable" : "Resume"}
                 </>
               ) : (
                 <>
                   <Pause className="h-3.5 w-3.5 text-amber-400" />
-                  Pause
+                  Disable
                 </>
               )}
             </button>
@@ -634,14 +916,16 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
         </div>
       </section>
 
-      {/* Gemini Keys Drawer */}
+      {/* Official API Key Pool Drawer (Gemini & Z.ai) */}
       {keyDrawerProvider && (
         <div className="fixed inset-0 z-50 flex justify-end bg-black/70">
           <div className="flex h-full w-full max-w-xl flex-col border-l border-slate-800 bg-[#0F172A] shadow-2xl">
             <div className="flex items-center justify-between border-b border-slate-800 px-5 py-4">
               <div>
                 <h3 className="text-base font-semibold text-slate-100">
-                  Google Gemini Free-Tier Key Pool
+                  {keyDrawerProvider.id === "z_ai_api"
+                    ? "Z.ai Official Free-Tier Key Pool"
+                    : "Google Gemini Free-Tier Key Pool"}
                 </h3>
                 <p className="text-xs text-slate-400">
                   Encrypted at rest with AES-256-GCM · Automatic rotation on HTTP 429
@@ -659,7 +943,7 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
             <div className="flex-1 overflow-y-auto p-5 space-y-5">
               <div className="flex items-center justify-between">
                 <span className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-                  Project Keys ({keyDrawerProvider.apiKeys?.length ?? 0})
+                  Pool Keys ({keyDrawerProvider.apiKeys?.length ?? 0})
                 </span>
                 <button
                   type="button"
@@ -736,16 +1020,20 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
                 className="rounded-lg border border-slate-800 bg-[#111827] p-4 space-y-3"
               >
                 <div className="text-xs font-semibold uppercase tracking-wider text-slate-300">
-                  Add Google AI Studio API Key
+                  {keyDrawerProvider.id === "z_ai_api"
+                    ? "Add Z.ai Official Free API Key"
+                    : "Add Google AI Studio API Key"}
                 </div>
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                   <div>
-                    <label className="block text-xs text-slate-400 mb-1">GCP Project Label</label>
+                    <label className="block text-xs text-slate-400 mb-1">
+                      {keyDrawerProvider.id === "z_ai_api" ? "Z.ai Account Label" : "GCP Project Label"}
+                    </label>
                     <input
                       type="text"
                       value={newProjectLabel}
                       onChange={(e) => setNewProjectLabel(e.target.value)}
-                      placeholder="e.g. gcp-free-01"
+                      placeholder={keyDrawerProvider.id === "z_ai_api" ? "e.g. zai-free-01" : "e.g. gcp-free-01"}
                       className="w-full rounded border border-slate-700 bg-[#0B101B] px-2.5 py-1.5 text-xs text-slate-100 focus:border-blue-500 focus:outline-none"
                     />
                   </div>
@@ -756,7 +1044,7 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
                       required
                       value={newApiKey}
                       onChange={(e) => setNewApiKey(e.target.value)}
-                      placeholder="AIza..."
+                      placeholder={keyDrawerProvider.id === "z_ai_api" ? "zai-..." : "AIza..."}
                       className="w-full rounded border border-slate-700 bg-[#0B101B] px-2.5 py-1.5 font-mono text-xs text-slate-100 focus:border-blue-500 focus:outline-none"
                     />
                   </div>
@@ -782,12 +1070,15 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
                   </div>
                 </div>
                 <div className="flex flex-wrap gap-2">
-                  {[
-                    "gemini-4-hydrogen",
-                    "gemini-3.8-flash",
-                    "gemini-3.6-flash",
-                    "gemini-3.5-flash-lite",
-                  ].map((m) => (
+                  {(keyDrawerProvider.id === "z_ai_api"
+                    ? ["glm-4.7-flash", "glm-4.5-flash", "glm-4.6v-flash"]
+                    : [
+                        "gemini-4-hydrogen",
+                        "gemini-3.8-flash",
+                        "gemini-3.6-flash",
+                        "gemini-3.5-flash-lite",
+                      ]
+                  ).map((m) => (
                     <button
                       key={m}
                       type="button"
@@ -836,6 +1127,36 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
                 <X className="h-4 w-4" />
               </button>
             </div>
+
+            <div className="space-y-1.5">
+              <div className="text-[11px] font-medium text-slate-400">
+                1-Click Free API Presets (paste API key below)
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => applyCustomPreset("nvidia_nim")}
+                  className="rounded border border-emerald-500/35 bg-emerald-500/10 px-2.5 py-1 text-[11px] font-medium text-emerald-200 hover:bg-emerald-500/20 whitespace-nowrap cursor-pointer"
+                >
+                  NVIDIA NIM
+                </button>
+                <button
+                  type="button"
+                  onClick={() => applyCustomPreset("groq")}
+                  className="rounded border border-cyan-500/35 bg-cyan-500/10 px-2.5 py-1 text-[11px] font-medium text-cyan-200 hover:bg-cyan-500/20 whitespace-nowrap cursor-pointer"
+                >
+                  Groq
+                </button>
+                <button
+                  type="button"
+                  onClick={() => applyCustomPreset("openrouter")}
+                  className="rounded border border-blue-500/35 bg-blue-500/10 px-2.5 py-1 text-[11px] font-medium text-blue-200 hover:bg-blue-500/20 whitespace-nowrap cursor-pointer"
+                >
+                  OpenRouter (:free)
+                </button>
+              </div>
+            </div>
+
             <div>
               <label className="block text-xs text-slate-400 mb-1">Provider Name</label>
               <input
@@ -1030,6 +1351,158 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
               </div>
             </div>
           </form>
+        </div>
+      )}
+
+      {/* Selectors & Self-Healing Health Drawer */}
+      {selectorDrawerProvider && (
+        <div className="fixed inset-0 z-50 flex justify-end bg-black/70">
+          <div className="flex h-full w-full max-w-2xl flex-col border-l border-slate-800 bg-[#0F172A] shadow-2xl">
+            <div className="flex items-center justify-between border-b border-slate-800 px-5 py-4">
+              <div>
+                <div className="flex items-center gap-2.5">
+                  <h3 className="text-base font-semibold text-slate-100">
+                    Selectors &amp; Self-Healing — {selectorDrawerProvider.name}
+                  </h3>
+                  <ProviderStateBadge state={selectorDrawerProvider.state} />
+                </div>
+                <p className="mt-0.5 font-mono text-xs text-slate-400">
+                  Profile v{selectorDrawerProvider.selectorProfile?.version ?? 1} · Source:{" "}
+                  {selectorDrawerProvider.selectorProfile?.source ?? "default"} · Network Stream Tap Active
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSelectorDrawerProviderId(null)}
+                className="rounded p-1.5 text-slate-400 hover:bg-slate-800 cursor-pointer"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-5 space-y-5">
+              {/* Top Action Bar */}
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800 bg-[#111827] p-3.5">
+                <div className="text-xs text-slate-300">
+                  Ordered fallback chains (top-to-bottom). Edit 1 locator per line or run self-heal verification.
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={healingSelectors}
+                    onClick={() => void handleTestAndHealSelectors()}
+                    className="inline-flex items-center gap-1.5 rounded bg-orange-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-orange-500 disabled:opacity-50 whitespace-nowrap cursor-pointer"
+                  >
+                    <Sparkles className="h-3.5 w-3.5" />
+                    {healingSelectors ? "Probing & Healing..." : "Test & Heal Selectors"}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={savingSelectors}
+                    onClick={() => void handleResetDefaultSelectors()}
+                    className="rounded border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-300 hover:bg-slate-800 whitespace-nowrap cursor-pointer"
+                  >
+                    Reset Defaults
+                  </button>
+                  <button
+                    type="button"
+                    disabled={savingSelectors}
+                    onClick={() => void handleSaveSelectors()}
+                    className="rounded bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-500 whitespace-nowrap cursor-pointer"
+                  >
+                    {savingSelectors ? "Saving..." : "Save Selectors"}
+                  </button>
+                </div>
+              </div>
+
+              {/* Heal Report & Live Verification Results */}
+              {(healResult || selectorVerifications.length > 0) && (
+                <div className="rounded-lg border border-slate-800 bg-[#111827] p-4 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-xs font-semibold uppercase tracking-wider text-slate-300">
+                      Live Verification Checks (count === 1 · visible · enabled)
+                    </span>
+                    {healResult && (
+                      <span
+                        className={`font-mono text-[11px] font-medium ${
+                          healResult.applied ? "text-emerald-300" : "text-amber-300"
+                        }`}
+                      >
+                        {healResult.applied
+                          ? `AUTO-APPLIED (${healResult.usedModel})`
+                          : `PROPOSAL QUEUED IN EVOLUTION CENTER (${healResult.usedModel})`}
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="grid grid-cols-1 gap-1.5">
+                    {selectorVerifications.map((v) => (
+                      <div
+                        key={v.slot}
+                        className="flex flex-wrap items-center justify-between gap-2 rounded border border-slate-800 bg-[#0B101B] px-3 py-2 font-mono text-[11px]"
+                      >
+                        <div className="min-w-0 flex-1">
+                          <span className="text-cyan-300">{v.slot}</span>
+                          <span className="mx-2 text-slate-600">·</span>
+                          <span className="text-slate-300 break-all">{v.selector}</span>
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0 tabular-nums">
+                          <span className="text-slate-400">
+                            cnt={v.matchedCount} · {v.visible ? "vis" : "hid"} · {v.enabled ? "en" : "dis"}
+                          </span>
+                          <span
+                            className={
+                              v.passed ? "font-semibold text-emerald-400" : "font-semibold text-rose-400"
+                            }
+                          >
+                            {v.passed ? "PASS" : "FAIL"}
+                          </span>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+
+                  {healResult && (
+                    <details className="rounded border border-slate-800 bg-[#0B101B]">
+                      <summary className="cursor-pointer px-3 py-2 font-mono text-[11px] text-slate-400 hover:text-slate-200">
+                        Sanitized DOM Snapshot ({healResult.snapshot.byteLength}B ·{" "}
+                        {healResult.snapshot.nodes.length} interactive nodes)
+                      </summary>
+                      <pre className="max-h-48 overflow-auto border-t border-slate-800 p-3 font-mono text-[10px] text-slate-300">
+                        {JSON.stringify(healResult.snapshot.nodes, null, 2)}
+                      </pre>
+                    </details>
+                  )}
+                </div>
+              )}
+
+              {/* Editable Fallback Chains */}
+              <div className="space-y-3">
+                {SELECTOR_SLOTS.map((slot) => (
+                  <div
+                    key={slot.key}
+                    className="rounded-lg border border-slate-800 bg-[#111827] p-3.5 space-y-1.5"
+                  >
+                    <div className="flex items-center justify-between">
+                      <label className="text-xs font-medium text-slate-200">{slot.label}</label>
+                      <code className="font-mono text-[11px] text-cyan-300">{slot.key}</code>
+                    </div>
+                    <textarea
+                      rows={3}
+                      value={selectorDraftText[slot.key] ?? ""}
+                      onChange={(e) =>
+                        setSelectorDraftText((prev) => ({
+                          ...prev,
+                          [slot.key]: e.target.value,
+                        }))
+                      }
+                      className="w-full rounded border border-slate-700 bg-[#0B101B] p-2 font-mono text-[11px] text-slate-200 focus:border-blue-500 focus:outline-none"
+                    />
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
         </div>
       )}
     </div>

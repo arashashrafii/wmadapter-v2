@@ -30,7 +30,7 @@ interface OverviewPageProps {
   busyProviderId: string | null;
   onProviderAction: (providerId: string, action: ProviderActionType) => Promise<void>;
   onOpenRemoteAuth: (provider: AdminProvider) => void;
-  onNavigate: (tab: "overview" | "providers" | "routing" | "jobs" | "clients" | "logs") => void;
+  onNavigate: (tab: "overview" | "providers" | "routing" | "jobs" | "clients" | "evolution" | "logs") => void;
   onRefresh: () => void;
 }
 
