@@ -13,6 +13,8 @@ services:
       HOST: "0.0.0.0"
       WMADAPTER_DATA_DIR: /app/data
       WMADAPTER_PROFILES_DIR: /app/profiles
+      # Public HTTPS origin used for 1-time /challenge/:token verification links
+      WMADAPTER_PUBLIC_BASE_URL: ${WMADAPTER_PUBLIC_BASE_URL:-}
       # Set a 32+ char master key in .env on your VPS, or omit to auto-generate /app/data/.master.key
       WMADAPTER_MASTER_KEY: ${WMADAPTER_MASTER_KEY:-}
       WMADAPTER_SESSION_SECRET: ${WMADAPTER_SESSION_SECRET:-}

@@ -15,7 +15,7 @@ All `tos: safe` providers execute via native server-side `fetch()` with zero bro
   - `gemini-3.8-flash` (`coding`, `fast`, `research`, `vision`)
   - `gemini-3.6-flash` (`fast`, `research`)
   - `gemini-3.5-flash-lite` (`fast`)
-- **Multi-Key Rotation:** Add multiple Google AI Studio API keys (labeled by project) in **Onboarding** or **Providers & Auth**. WMAdapter tracks per-key `rpmUsed`/`rpmLimit` and `rpdUsed`/`rpdLimit`, rotating across healthy keys and placing rate-limited (`429`) keys on cooldown automatically.
+- **Multi-Key Rotation:** Add multiple Google AI Studio API keys (labeled by project) in **Providers & Auth**. WMAdapter tracks per-key `rpmUsed`/`rpmLimit` and `rpdUsed`/`rpdLimit`, rotating across healthy keys and placing rate-limited (`429`) keys on cooldown automatically.
 - **Discovery:** Clicking **Sync Models** queries Google's `/v1beta/models` endpoint to discover newly released models and infer capabilities.
 
 ### Z.ai Official Free API Pool (`z_ai_api`)

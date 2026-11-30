@@ -7,8 +7,8 @@ Thank you for helping improve **WMAdapter v2**! Contributions across adapters, D
 ## Development Setup
 
 ```bash
-git clone https://github.com/arashashrafii/wmadapter.git
-cd wmadapter
+git clone https://github.com/arashashrafii/wmadapter-v2.git
+cd wmadapter-v2
 npm install
 cp .env.example .env
 npm run dev

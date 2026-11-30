@@ -36,8 +36,8 @@ Free-tier developer APIs (Google AI Studio, Z.ai, NVIDIA NIM, Groq, OpenRouter) 
 
 ## Key Features
 
-- **100% Web UI Control Plane & First-Run Onboarding Wizard**
-  Configure your Admin password, Gateway Bearer key (`wm_live_...`), API pools, browser logins, routing policies, and backups directly in the React Control Plane — **zero manual YAML editing** required. All secrets are encrypted at rest with **AES-256-GCM** in `data/store.json`.
+- **100% Web UI Control Plane & Password-Protected Vault**
+  Set your Admin dashboard password on first run, then configure your Gateway Bearer key (`wm_live_...`), API pools, browser logins, routing policies, and backups directly in the React Control Plane — **zero manual YAML editing** required. All secrets are encrypted at rest with **AES-256-GCM** in `data/store.json`.
 - **Multi-Provider Pool (`tos: safe` + `tos: experimental/web`)**
   - **Official & OpenAI-Compatible APIs (`tos: safe`):**
     - **Google Gemini Free API Pool (`gemini_api`):** `gemini-4-hydrogen`, `gemini-3.8-flash`, `gemini-3.6-flash`, `gemini-3.5-flash-lite` with multi-key RPM/RPD rotation.
@@ -93,12 +93,17 @@ Deep dive: [docs/architecture.md](docs/architecture.md)
 Requirements: **Node.js 20+** and `npm`.
 
 ```bash
-git clone https://github.com/arashashrafii/wmadapter.git
-cd wmadapter
+git clone https://github.com/arashashrafii/wmadapter-v2.git
+cd wmadapter-v2
 npm install
 cp .env.example .env
 npm run dev
 ```
+
+> **Optional (Real Local Browser Mode):** `npm run dev` boots in **Simulation Mode** (`driverMode: "simulated"`) when Chromium is absent. To drive real browser sessions locally instead of Docker, also install Playwright & Chromium:
+> ```bash
+> npm install --no-save playwright && npx playwright install chromium
+> ```
 
 For a compiled production build locally:
 
@@ -116,8 +121,8 @@ Open **`http://localhost:3000`** in your browser.
 The included `Dockerfile` packages `mcr.microsoft.com/playwright:v1.52.0-noble` with Chromium, `xvfb-run`, `shm_size: "1gb"`, and persistent volumes (`./data`, `./profiles`).
 
 ```bash
-git clone https://github.com/arashashrafii/wmadapter.git
-cd wmadapter
+git clone https://github.com/arashashrafii/wmadapter-v2.git
+cd wmadapter-v2
 cp .env.example .env
 # Optional: set WMADAPTER_PUBLIC_BASE_URL=https://ai.yourdomain.com in .env
 docker compose up -d --build
@@ -134,13 +139,11 @@ Full reverse proxy (Tailscale Serve / Caddy / Nginx SSE & WebSocket) and proxy s
 
 ---
 
-### First-Run Onboarding Walkthrough
+### First-Run Setup
 
 1. Navigate to **`http://localhost:3000`** (or your HTTPS domain).
-2. **Set Admin Password:** Create an administrator password (at least 8 characters) to lock the Control Plane.
-3. **Copy or Customize Gateway API Key:** Save your `wm_live_...` Bearer key (used by OpenCode, OpenClaw, and OpenAI SDKs).
-4. **Add Free API Keys (Recommended `tos: safe`):** Paste one or more Google Gemini Free API keys and/or Z.ai Free API keys (or add NVIDIA NIM / Groq / OpenRouter later in **Providers & Auth**).
-5. **Enable Web Providers (Optional `tos: experimental/web`):** Toggle DeepSeek Web, Qwen Web, Z.ai Web, or Google AI Studio Web and authenticate anytime via **Remote Browser Login** directly inside the Control Plane modal.
+2. **Set Admin Dashboard Password:** On first launch, only set and confirm an administrator password (at least 8 characters) to lock the Control Plane and initialize `data/store.json`.
+3. **Configure Everything Inside the Dashboard:** Once logged in, configure your API keys (`gemini_api`, `z_ai_api`, NVIDIA NIM, Groq, OpenRouter), browser logins (`DeepSeek Web`, `Qwen Web`, `Z.ai Web`, `AI Studio Web`), Gateway Bearer key (`wm_live_...`), and routing policies from **Providers & Auth**, **Clients & Snippets**, and **Logs & Settings**.
 
 ---
 

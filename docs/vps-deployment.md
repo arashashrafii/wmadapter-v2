@@ -23,8 +23,8 @@ WMAdapter v2 is designed to run cleanly on a self-hosted Linux VPS using Docker 
 The included `Dockerfile` uses `mcr.microsoft.com/playwright:v1.52.0-noble`, compiles both the Vite client and TypeScript server, and launches under `xvfb-run` (`1280x800x24`) so headful/stealth browser sessions work seamlessly on headless servers.
 
 ```bash
-git clone https://github.com/arashashrafii/wmadapter.git
-cd wmadapter
+git clone https://github.com/arashashrafii/wmadapter-v2.git
+cd wmadapter-v2
 cp .env.example .env
 ```
 
@@ -61,6 +61,7 @@ Persistent state is mounted into two host directories defined in `docker-compose
 1. Install **Node.js 20+** and Playwright Chromium OS dependencies:
    ```bash
    npm install
+   npm install --no-save playwright
    npx playwright install chromium
    npx playwright install-deps chromium
    ```
