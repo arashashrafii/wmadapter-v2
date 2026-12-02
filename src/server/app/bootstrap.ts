@@ -4,6 +4,7 @@ import path from "node:path";
 import express, { type Express } from "express";
 
 import { createAutoBrowserDriver } from "../browserDriver";
+import { closeOutboundAgents } from "../outbound";
 import { attachWebSockets } from "./websocket";
 import { registerErrorHandler } from "./index";
 import type { AppContext } from "./context";
@@ -74,6 +75,7 @@ export async function bootstrap(ctx: AppContext, app: Express): Promise<void> {
     jobs.clear();
     // Flushes the SQLite WAL and closes the handle; safe no-op for the JSON store.
     store.close?.();
+    void closeOutboundAgents();
     server.close(() => process.exit(0));
     // Do not hang forever on keep-alive SSE clients.
     setTimeout(() => process.exit(0), 3_000).unref();

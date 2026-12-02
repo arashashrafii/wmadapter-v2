@@ -138,6 +138,28 @@ test("SQLite store: concurrent writes stay consistent and every revision lands",
   reopened.close?.();
 });
 
+test("hydrateStoreData fills API proxy defaults for old stores", () => {
+  const hydrated = hydrateStoreData({
+    version: 2,
+    geminiPool: { enabled: true, keys: [] },
+    zaiPool: { enabled: true, keys: [] },
+    customApis: [{ id: "custom_x", name: "X", baseUrl: "https://x.test/v1", models: ["m"], enabled: true }],
+  } as never);
+  assert.deepEqual(hydrated.geminiPool.proxy, {
+    enabled: false,
+    url: "",
+    username: "",
+    encryptedPassword: "",
+  });
+  assert.equal(hydrated.zaiPool.proxy.enabled, false);
+  assert.deepEqual(hydrated.customApis[0].proxy, {
+    enabled: false,
+    url: "",
+    username: "",
+    encryptedPassword: "",
+  });
+});
+
 test("hydrateStoreData fills new fields without dropping user data", () => {
   const hydrated = hydrateStoreData({
     version: 2,

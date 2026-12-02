@@ -12,13 +12,18 @@ import { sanitizeSelectorMap } from "../../browser/selectorHealer";
 import { ZAI_FREE_MODELS } from "../../providersV2";
 import { InvalidDeepSeekTokenError, normalizeDeepSeekUserToken } from "../../deepseekToken";
 import { PlaywrightDriver } from "../../browserDriver";
+import { validateApiKey } from "../../apiKeys";
+import { defaultOutboundClient, parseProxyUrl } from "../../outbound";
 import {
   type AiStudioPlaygroundConfig,
   buildMaskedKeyRecord,
+  emptyProxyConfig,
+  type StoredApiPool,
   createDefaultAiStudioPlaygroundConfig,
   createDefaultSelectorProfile,
   type SelectorSlotKey,
   type StoredAntiBotConfig,
+  type StoredProxyConfig,
   type WebProviderId,
   WEB_PROVIDER_IDS,
 } from "../../store";
@@ -711,4 +716,151 @@ export function registerProviderRoutes(app: Express, ctx: AppContext): void {
     );
     res.json({ ok: true, playgroundConfig: saved });
   });
+  /** Pool/custom-API proxy management (the key providers accept their own egress). */
+  app.get("/admin/api-proxy/:providerId", (req, res) => {
+    const providerId = String(req.params.providerId ?? "").trim();
+    res.json({ ok: true, providerId, proxy: publicProxy(readApiProxy(store.get(), providerId)) });
+  });
+
+  app.put("/admin/api-proxy/:providerId", (req, res) => {
+    const providerId = String(req.params.providerId ?? "").trim();
+    const body = (req.body ?? {}) as {
+      enabled?: boolean;
+      url?: string;
+      username?: string;
+      password?: string;
+    };
+    const enabled = Boolean(body.enabled);
+    const url = String(body.url ?? "").trim();
+    if (enabled) {
+      try {
+        parseProxyUrl(url);
+      } catch (error) {
+        throw new HttpError(400, error instanceof Error ? error.message : "Invalid proxy URL");
+      }
+    }
+    store.update((draft) => {
+      const target = ensureApiProxyTarget(draft, providerId);
+      target.enabled = enabled;
+      target.url = enabled ? url : "";
+      target.username = String(body.username ?? "").trim();
+      if (typeof body.password === "string" && body.password.trim()) {
+        target.encryptedPassword = encryptSecret(body.password.trim());
+      } else if (!enabled) {
+        target.encryptedPassword = "";
+      }
+    });
+    store.appendLog(
+      "info",
+      providerId,
+      "api_proxy_updated",
+      enabled ? `API egress proxy enabled (${url})` : "API egress proxy disabled (direct)",
+    );
+    res.json({ ok: true, proxy: publicProxy(readApiProxy(store.get(), providerId)) });
+  });
+
+  /** Validates a stored or pasted key with one authenticated provider call. */
+  app.post("/admin/api-keys/validate", async (req, res) => {
+    const body = (req.body ?? {}) as {
+      providerId?: string;
+      keyId?: string;
+      apiKey?: string;
+      customApiId?: string;
+      baseUrl?: string;
+      proxy?: { enabled?: boolean; url?: string; username?: string; password?: string } | null;
+    };
+    const providerId = String(body.providerId ?? "").trim();
+    const data = store.get();
+
+    let apiKey = String(body.apiKey ?? "").trim();
+    let maskedKey = "";
+    let proxy: StoredProxyConfig | undefined;
+    let baseUrl: string | undefined;
+
+    if (providerId === "gemini_api" || providerId === "z_ai_api") {
+      const pool: StoredApiPool = providerId === "z_ai_api" ? data.zaiPool : data.geminiPool;
+      proxy = pool.proxy;
+      if (!apiKey && body.keyId) {
+        const stored = pool.keys.find((k) => k.id === body.keyId);
+        if (!stored) throw new HttpError(404, "Unknown key id for this pool.");
+        apiKey = decryptSecret(stored.encryptedKey);
+        maskedKey = stored.maskedKey;
+      }
+    } else if (providerId === "custom_openai_api") {
+      const customId = String(body.customApiId ?? body.keyId ?? "").trim();
+      const custom = customId ? data.customApis.find((c) => c.id === customId) : undefined;
+      baseUrl = custom?.baseUrl ?? String(body.baseUrl ?? "").trim();
+      if (!baseUrl) throw new HttpError(400, "Provide a base URL (or customApiId) to validate.");
+      // A draft proxy (with plaintext password) is accepted for pre-save tests.
+      proxy = body.proxy
+        ? {
+            enabled: Boolean(body.proxy.enabled),
+            url: String(body.proxy.url ?? ""),
+            username: String(body.proxy.username ?? ""),
+            encryptedPassword: body.proxy.password ? encryptSecret(String(body.proxy.password)) : "",
+          }
+        : custom?.proxy;
+      if (!apiKey && custom) {
+        apiKey = custom.encryptedApiKey ? decryptSecret(custom.encryptedApiKey) : "";
+        maskedKey = custom.maskedKey;
+      }
+    } else {
+      throw new HttpError(400, "Provide providerId gemini_api, z_ai_api or custom_openai_api.");
+    }
+
+    if (!apiKey) throw new HttpError(400, "Provide an API key to validate.");
+
+    const result = await validateApiKey({
+      providerId,
+      apiKey,
+      maskedKey: maskedKey || maskSecret(apiKey),
+      keyId: body.keyId,
+      baseUrl,
+      proxy,
+      fetchProxy: proxy ?? null,
+      outbound: defaultOutboundClient,
+    });
+    store.appendLog(
+      result.ok ? "info" : "warning",
+      providerId,
+      result.ok ? "api_key_validated" : "api_key_validation_failed",
+      `Key ${result.maskedKey ?? ""} ${result.ok ? "validated" : `failed: ${result.message}`} via ${result.proxy}`,
+    );
+    // Always 200: the dashboard renders `ok`/`reason` and a failed key is a
+    // normal validation outcome, not an HTTP error for the admin client.
+    res.json(result);
+  });
+}
+
+/** Proxy view for the dashboard: never returns the encrypted password. */
+function publicProxy(
+  proxy: StoredProxyConfig | undefined,
+): StoredProxyConfig | (Omit<StoredProxyConfig, "encryptedPassword"> & { hasPassword: boolean }) {
+  const value = proxy ?? emptyProxyConfig();
+  const { encryptedPassword, ...rest } = value;
+  return { ...rest, hasPassword: Boolean(encryptedPassword) };
+}
+
+function readApiProxy(data: ReturnType<AppContext["store"]["get"]>, providerId: string) {
+  if (providerId === "gemini_api") return data.geminiPool.proxy;
+  if (providerId === "z_ai_api") return data.zaiPool.proxy;
+  return data.customApis.find((c) => c.id === providerId)?.proxy;
+}
+
+function ensureApiProxyTarget(
+  draft: ReturnType<AppContext["store"]["get"]>,
+  providerId: string,
+): StoredProxyConfig {
+  if (providerId === "gemini_api") {
+    draft.geminiPool.proxy = draft.geminiPool.proxy ?? emptyProxyConfig();
+    return draft.geminiPool.proxy;
+  }
+  if (providerId === "z_ai_api") {
+    draft.zaiPool.proxy = draft.zaiPool.proxy ?? emptyProxyConfig();
+    return draft.zaiPool.proxy;
+  }
+  const custom = draft.customApis.find((c) => c.id === providerId);
+  if (!custom) throw new HttpError(404, `Unknown API provider: ${providerId}`);
+  custom.proxy = custom.proxy ?? emptyProxyConfig();
+  return custom.proxy;
 }

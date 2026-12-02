@@ -25,6 +25,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   traffic; `tests/humanized-browser.test.ts` and `tests/store-sqlite.test.ts`.
 - Project governance: MIT license, Contributor Covenant, CI matrix, Prettier,
   EditorConfig, development and architecture guides.
+- Per-provider egress proxies for API-key providers (Gemini pool, Z.ai pool and
+  each custom OpenAI-compatible API) with encrypted proxy passwords and HTTP
+  CONNECT/SOCKS-aware outbound client.
+- API key validation from the dashboard: `POST /admin/api-keys/validate` performs
+  an authenticated model-list call through the provider's proxy and reports
+  status, latency, egress and actionable failure reasons without echoing keys.
 
 ### Changed
 

@@ -12,21 +12,11 @@ import {
 export type ProviderKind = "official_api_pool" | "custom_openai_api" | "browser_session";
 export type TosRiskClass = "safe" | "experimental/web";
 
-export type ModelCapability =
-  | "coding"
-  | "reasoning"
-  | "research"
-  | "fast"
-  | "vision"
-  | "image_gen";
+export type ModelCapability = "coding" | "reasoning" | "research" | "fast" | "vision" | "image_gen";
 
 export type TaskCategory = ModelCapability;
 
-export type DistributionPolicy =
-  | "least-loaded"
-  | "sticky-spillover"
-  | "round-robin"
-  | "api-first-then-web";
+export type DistributionPolicy = "least-loaded" | "sticky-spillover" | "round-robin" | "api-first-then-web";
 
 export interface DiscoveredModelRecord {
   id: string;
@@ -82,6 +72,25 @@ export interface StoredCustomApiProvider {
   enabled: boolean;
   requestsToday: number;
   avgLatencyMs: number;
+  /** Egress proxy used for this provider's API calls (null = direct). */
+  proxy?: StoredProxyConfig;
+}
+
+/**
+ * One official API pool (Gemini free tier, Z.ai free tier). Each pool has its own
+ * outbound proxy because providers often need different egress regions.
+ */
+export interface StoredApiPool {
+  enabled: boolean;
+  requestsToday: number;
+  avgLatencyMs: number;
+  keys: StoredGeminiKey[];
+  proxy?: StoredProxyConfig;
+}
+
+/** Proxy config with defaults filled in. */
+export function emptyProxyConfig(): StoredProxyConfig {
+  return { enabled: false, url: "", username: "", encryptedPassword: "" };
 }
 
 export interface StoredProxyConfig {
@@ -191,12 +200,7 @@ export interface StoredCombo {
 }
 
 export type LogCategory =
-  | "info"
-  | "warning"
-  | "antibot_challenge"
-  | "rate_limit_429"
-  | "breaker_tripped"
-  | "dom_drift";
+  "info" | "warning" | "antibot_challenge" | "rate_limit_429" | "breaker_tripped" | "dom_drift";
 
 export interface StoredLogEntry {
   id: string;
@@ -259,12 +263,7 @@ export interface EvolutionConstitution {
 }
 
 export type TelemetryOutcome =
-  | "success"
-  | "malformed_tool_call"
-  | "rate_limit_429"
-  | "challenge_triggered"
-  | "dom_drift"
-  | "error";
+  "success" | "malformed_tool_call" | "rate_limit_429" | "challenge_triggered" | "dom_drift" | "error";
 
 export interface TelemetryEventRecord {
   id: string;
@@ -280,11 +279,7 @@ export interface TelemetryEventRecord {
   detail?: string;
 }
 
-export type EvolutionProposalTier =
-  | "config_tuning"
-  | "prompt_tuning"
-  | "selector_patch"
-  | "code_patch";
+export type EvolutionProposalTier = "config_tuning" | "prompt_tuning" | "selector_patch" | "code_patch";
 export type EvolutionProposalStatus = "pending" | "applied" | "rejected";
 
 export interface SelectorVerificationSummary {
@@ -343,18 +338,8 @@ export interface WMAdapterStoreData {
     adminPasswordHash: string | null;
     encryptedGatewayApiKey: string;
   };
-  geminiPool: {
-    enabled: boolean;
-    requestsToday: number;
-    avgLatencyMs: number;
-    keys: StoredGeminiKey[];
-  };
-  zaiPool: {
-    enabled: boolean;
-    requestsToday: number;
-    avgLatencyMs: number;
-    keys: StoredGeminiKey[];
-  };
+  geminiPool: StoredApiPool;
+  zaiPool: StoredApiPool;
   customApis: StoredCustomApiProvider[];
   webProviders: Record<WebProviderId, StoredWebProviderConfig>;
   combos: StoredCombo[];
@@ -492,8 +477,22 @@ export function createDefaultDiscoveredModels(): DiscoveredModelRecord[] {
   });
 
   return [
-    mk("gemini_api", "gemini-4-hydrogen", "Gemini 4 Hydrogen (Free API)", ["coding", "reasoning", "research", "vision"], "safe", 520),
-    mk("gemini_api", "gemini-3.8-flash", "Gemini 3.8 Flash (Free API)", ["coding", "fast", "research", "vision"], "safe", 340),
+    mk(
+      "gemini_api",
+      "gemini-4-hydrogen",
+      "Gemini 4 Hydrogen (Free API)",
+      ["coding", "reasoning", "research", "vision"],
+      "safe",
+      520,
+    ),
+    mk(
+      "gemini_api",
+      "gemini-3.8-flash",
+      "Gemini 3.8 Flash (Free API)",
+      ["coding", "fast", "research", "vision"],
+      "safe",
+      340,
+    ),
     mk("gemini_api", "gemini-3.6-flash", "Gemini 3.6 Flash (Free API)", ["fast", "research"], "safe", 290),
     mk("gemini_api", "gemini-3.5-flash-lite", "Gemini 3.5 Flash Lite (Free API)", ["fast"], "safe", 210),
 
@@ -501,21 +500,91 @@ export function createDefaultDiscoveredModels(): DiscoveredModelRecord[] {
     mk("z_ai_api", "glm-4.5-flash", "GLM-4.5 Flash (Z.ai Free API)", ["fast"], "safe", 260),
     mk("z_ai_api", "glm-4.6v-flash", "GLM-4.6V Flash (Z.ai Free Vision)", ["vision", "fast"], "safe", 410),
 
-    mk("deepseek_web", "deepseek-chat", "DeepSeek V3 Chat (Web)", ["coding", "research", "fast"], "experimental/web", 2400),
-    mk("deepseek_web", "deepseek-reasoner", "DeepSeek R1 Reasoner (Web)", ["reasoning", "coding"], "experimental/web", 3600),
+    mk(
+      "deepseek_web",
+      "deepseek-chat",
+      "DeepSeek V3 Chat (Web)",
+      ["coding", "research", "fast"],
+      "experimental/web",
+      2400,
+    ),
+    mk(
+      "deepseek_web",
+      "deepseek-reasoner",
+      "DeepSeek R1 Reasoner (Web)",
+      ["reasoning", "coding"],
+      "experimental/web",
+      3600,
+    ),
 
     mk("qwen_web", "qwen-chat", "Qwen Chat (Web)", ["coding", "research", "fast"], "experimental/web", 2100),
-    mk("qwen_web", "qwen3.8-max", "Qwen 3.8 Max (Web)", ["coding", "reasoning", "research"], "experimental/web", 2800),
-    mk("qwen_web", "qwen3.7-plus", "Qwen 3.7 Plus (Web)", ["coding", "research", "fast"], "experimental/web", 2200),
-    mk("qwen_web", "qwen3.8-omni-flash", "Qwen 3.8 Omni Flash (Web)", ["vision", "fast", "research"], "experimental/web", 1900),
+    mk(
+      "qwen_web",
+      "qwen3.8-max",
+      "Qwen 3.8 Max (Web)",
+      ["coding", "reasoning", "research"],
+      "experimental/web",
+      2800,
+    ),
+    mk(
+      "qwen_web",
+      "qwen3.7-plus",
+      "Qwen 3.7 Plus (Web)",
+      ["coding", "research", "fast"],
+      "experimental/web",
+      2200,
+    ),
+    mk(
+      "qwen_web",
+      "qwen3.8-omni-flash",
+      "Qwen 3.8 Omni Flash (Web)",
+      ["vision", "fast", "research"],
+      "experimental/web",
+      1900,
+    ),
     mk("qwen_web", "qwen-image-3.0", "Qwen Image 3.0 (Web)", ["image_gen"], "experimental/web", 4500),
 
-    mk("ai_studio_web", "gemini-4-hydrogen-web", "Gemini 4 Hydrogen (AI Studio Web)", ["coding", "reasoning", "research", "vision"], "experimental/web", 2600),
-    mk("ai_studio_web", "gemini-3.8-pro-web", "Gemini 3.8 Pro (AI Studio Web)", ["reasoning", "research", "vision"], "experimental/web", 2900),
-    mk("ai_studio_web", "gemini-3.8-flash-web", "Gemini 3.8 Flash (AI Studio Web)", ["fast", "coding", "research", "vision"], "experimental/web", 1950),
-    mk("ai_studio_web", "gemini-4-pro-preview-web", "Gemini 4 Pro Preview (AI Studio Web)", ["coding", "reasoning", "research"], "experimental/web", 3100),
+    mk(
+      "ai_studio_web",
+      "gemini-4-hydrogen-web",
+      "Gemini 4 Hydrogen (AI Studio Web)",
+      ["coding", "reasoning", "research", "vision"],
+      "experimental/web",
+      2600,
+    ),
+    mk(
+      "ai_studio_web",
+      "gemini-3.8-pro-web",
+      "Gemini 3.8 Pro (AI Studio Web)",
+      ["reasoning", "research", "vision"],
+      "experimental/web",
+      2900,
+    ),
+    mk(
+      "ai_studio_web",
+      "gemini-3.8-flash-web",
+      "Gemini 3.8 Flash (AI Studio Web)",
+      ["fast", "coding", "research", "vision"],
+      "experimental/web",
+      1950,
+    ),
+    mk(
+      "ai_studio_web",
+      "gemini-4-pro-preview-web",
+      "Gemini 4 Pro Preview (AI Studio Web)",
+      ["coding", "reasoning", "research"],
+      "experimental/web",
+      3100,
+    ),
 
-    mk("z_ai_web", "glm-5.3", "GLM-5.3 (Z.ai Web)", ["coding", "reasoning", "research"], "experimental/web", 2300),
+    mk(
+      "z_ai_web",
+      "glm-5.3",
+      "GLM-5.3 (Z.ai Web)",
+      ["coding", "reasoning", "research"],
+      "experimental/web",
+      2300,
+    ),
     mk("z_ai_web", "glm-5.3-flash", "GLM-5.3 Flash (Z.ai Web)", ["fast", "coding"], "experimental/web", 1700),
     mk("z_ai_web", "glm-5.2", "GLM-5.2 (Z.ai Web)", ["coding", "research"], "experimental/web", 2500),
   ];
@@ -566,10 +635,7 @@ export function createDefaultSelectorProfile(providerId: WebProviderId): Selecto
           '[role="menu"] [role="menuitem"]',
           "[data-model-id]",
         ],
-        stopButton: [
-          'button[aria-label*="Stop" i]',
-          'button[data-testid="stop-button"]',
-        ],
+        stopButton: ['button[aria-label*="Stop" i]', 'button[data-testid="stop-button"]'],
         responseContainer: [
           '[data-message-author-role="assistant"]',
           ".ds-markdown",
@@ -619,15 +685,8 @@ export function createDefaultSelectorProfile(providerId: WebProviderId): Selecto
           "[data-model]",
           '[class*="model-selector"] button',
         ],
-        stopButton: [
-          'button[aria-label*="Stop" i]',
-          'button:has-text("Stop")',
-        ],
-        responseContainer: [
-          '[data-role="assistant"]',
-          ".qwen-markdown",
-          'main [class*="message-content"]',
-        ],
+        stopButton: ['button[aria-label*="Stop" i]', 'button:has-text("Stop")'],
+        responseContainer: ['[data-role="assistant"]', ".qwen-markdown", 'main [class*="message-content"]'],
         challengeIndicator: [
           'iframe[src*="challenges.cloudflare.com"]',
           '[class*="captcha"]',
@@ -668,15 +727,8 @@ export function createDefaultSelectorProfile(providerId: WebProviderId): Selecto
           "[data-model-id]",
           '[class*="model-select"] button',
         ],
-        stopButton: [
-          'button[aria-label*="Stop" i]',
-          'button[data-testid="stop-generation"]',
-        ],
-        responseContainer: [
-          '[data-message-role="assistant"]',
-          ".markdown-body",
-          'main [role="article"]',
-        ],
+        stopButton: ['button[aria-label*="Stop" i]', 'button[data-testid="stop-generation"]'],
+        responseContainer: ['[data-message-role="assistant"]', ".markdown-body", 'main [role="article"]'],
         challengeIndicator: [
           'iframe[src*="challenges.cloudflare.com"]',
           '[class*="cf-turnstile"]',
@@ -699,34 +751,31 @@ export function createDefaultSelectorProfile(providerId: WebProviderId): Selecto
       promptInput: [
         'textarea[aria-label*="Type something" i]',
         'textarea[placeholder*="Type something" i]',
-        'ms-autosize-textarea textarea',
+        "ms-autosize-textarea textarea",
         'div[role="textbox"][contenteditable="true"]',
       ],
       sendButton: [
         'button[aria-label*="Run" i]',
-        'run-button button',
+        "run-button button",
         'button:has-text("Run")',
         'button[type="submit"]',
       ],
       modelPickerTrigger: [
-        'ms-model-selector button',
+        "ms-model-selector button",
         'button[aria-label*="Model" i]',
         'mat-select[aria-label*="Model" i]',
         '[role="combobox"]',
       ],
       modelOptionList: [
-        'mat-option',
+        "mat-option",
         '[role="listbox"] [role="option"]',
         'ms-model-selector [role="menuitem"]',
       ],
-      stopButton: [
-        'button[aria-label*="Stop" i]',
-        'run-button button:has-text("Stop")',
-      ],
+      stopButton: ['button[aria-label*="Stop" i]', 'run-button button:has-text("Stop")'],
       responseContainer: [
         'ms-chat-turn [data-turn-role="Model"]',
         '[data-message-role="model"]',
-        'ms-text-chunk',
+        "ms-text-chunk",
       ],
       challengeIndicator: [
         'iframe[src*="accounts.google.com"]',
@@ -741,9 +790,7 @@ export function createDefaultCategories(
   models: DiscoveredModelRecord[] = createDefaultDiscoveredModels(),
 ): Record<TaskCategory, TaskCategoryBucket> {
   const keysFor = (cat: TaskCategory) =>
-    models
-      .filter((m) => m.capabilities.includes(cat))
-      .map((m) => `${m.providerId}::${m.id}`);
+    models.filter((m) => m.capabilities.includes(cat)).map((m) => `${m.providerId}::${m.id}`);
 
   return {
     coding: {
@@ -806,8 +853,7 @@ export function createDefaultCategories(
 
 function createInitialStore(): WMAdapterStoreData {
   const profilesRoot = getProfilesDir();
-  const initialGatewayKey =
-    process.env.WMADAPTER_API_KEY?.trim() || generateGatewayApiKey();
+  const initialGatewayKey = process.env.WMADAPTER_API_KEY?.trim() || generateGatewayApiKey();
   const defaultDiscovered = createDefaultDiscoveredModels();
 
   return {
@@ -818,12 +864,14 @@ function createInitialStore(): WMAdapterStoreData {
       encryptedGatewayApiKey: encryptSecret(initialGatewayKey),
     },
     geminiPool: {
+      proxy: emptyProxyConfig(),
       enabled: true,
       requestsToday: 0,
       avgLatencyMs: 480,
       keys: [],
     },
     zaiPool: {
+      proxy: emptyProxyConfig(),
       enabled: true,
       requestsToday: 0,
       avgLatencyMs: 320,
@@ -862,13 +910,7 @@ function createInitialStore(): WMAdapterStoreData {
         name: "Qwen Web",
         enabled: true,
         loginUrl: "https://chat.qwen.ai/",
-        models: [
-          "qwen-chat",
-          "qwen3.7-plus",
-          "qwen3.8-max",
-          "qwen3.8-omni-flash",
-          "qwen-image-3.0",
-        ],
+        models: ["qwen-chat", "qwen3.7-plus", "qwen3.8-max", "qwen3.8-omni-flash", "qwen-image-3.0"],
         profileDir: path.join(profilesRoot, "qwen_web"),
         proxy: {
           enabled: false,
@@ -986,8 +1028,7 @@ function createInitialStore(): WMAdapterStoreData {
       {
         id: "combo-safe-only",
         alias: "coding/safe-api",
-        description:
-          "Official Free-Tier API only route (excludes ToS-experimental browser sessions).",
+        description: "Official Free-Tier API only route (excludes ToS-experimental browser sessions).",
         strategy: "quota_aware",
         allowExperimentalWeb: false,
         enabled: true,
@@ -1121,12 +1162,11 @@ function createInitialStore(): WMAdapterStoreData {
         category: "info",
         providerId: "gateway",
         eventCode: "v2_store_initialized",
-        message: "WMAdapter v2 atomic JSON store initialized with Auto-Discovery, Challenge Links & Evolution Engine",
+        message:
+          "WMAdapter v2 atomic JSON store initialized with Auto-Discovery, Challenge Links & Evolution Engine",
       },
     ],
-    hourlyTraffic: [
-      { hourLabel: "00:00", requests: 0, avgLatencyMs: 0, errors: 0 },
-    ],
+    hourlyTraffic: [{ hourLabel: "00:00", requests: 0, avgLatencyMs: 0, errors: 0 }],
     evolutionConstitution: {
       weights: {
         antiBotSafety: 35,
@@ -1153,107 +1193,115 @@ function createInitialStore(): WMAdapterStoreData {
  * Shared by the JSON file store and the SQLite backend.
  */
 export function hydrateStoreData(parsed: Partial<WMAdapterStoreData>): WMAdapterStoreData {
-const base = createInitialStore();
-const discoveredModels =
-  Array.isArray(parsed.discoveredModels) && parsed.discoveredModels.length > 0
-    ? parsed.discoveredModels
-    : base.discoveredModels;
-const defaultCats = createDefaultCategories(discoveredModels);
-const mergedCats = { ...defaultCats };
-if (parsed.categories && typeof parsed.categories === "object") {
-  for (const catKey of Object.keys(defaultCats) as TaskCategory[]) {
-    const incoming = (parsed.categories as Partial<Record<TaskCategory, TaskCategoryBucket>>)[catKey];
-    if (incoming) {
-      mergedCats[catKey] = {
-        ...defaultCats[catKey],
-        ...incoming,
-        modelKeys: Array.isArray(incoming.modelKeys) ? incoming.modelKeys : defaultCats[catKey].modelKeys,
-        excludedKeys: Array.isArray(incoming.excludedKeys) ? incoming.excludedKeys : [],
-      };
-    }
-  }
-}
-const mergedWebProviders = { ...base.webProviders };
-if (parsed.webProviders && typeof parsed.webProviders === "object") {
-  for (const id of WEB_PROVIDER_IDS) {
-    const incoming = (parsed.webProviders as Partial<Record<WebProviderId, StoredWebProviderConfig>>)[id];
-    if (incoming) {
-      const defaultProfile = base.webProviders[id].selectorProfile;
-      mergedWebProviders[id] = {
-        ...base.webProviders[id],
-        ...incoming,
-        proxy: {
-          ...base.webProviders[id].proxy,
-          ...(incoming.proxy ?? {}),
-        },
-        antiBot: {
-          ...base.webProviders[id].antiBot,
-          ...(incoming.antiBot ?? {}),
-        },
-        selectorProfile: {
-          ...defaultProfile,
-          ...(incoming.selectorProfile ?? {}),
-          selectors: {
-            ...defaultProfile.selectors,
-            ...(incoming.selectorProfile?.selectors ?? {}),
-          },
-        },
-        ...(id === "ai_studio_web"
-          ? {
-              playgroundConfig: {
-                ...createDefaultAiStudioPlaygroundConfig(),
-                ...(incoming.playgroundConfig ?? {}),
-              },
-            }
-          : {}),
-      };
-    }
-  }
-}
-return {
-  ...base,
-  ...parsed,
-  auth: { ...base.auth, ...(parsed.auth ?? {}) },
-  geminiPool: { ...base.geminiPool, ...(parsed.geminiPool ?? {}) },
-  zaiPool: { ...base.zaiPool, ...(parsed.zaiPool ?? {}) },
-  webProviders: mergedWebProviders,
-  discoveredModels,
-  categories: mergedCats,
-  settings: {
-    ...base.settings,
-    ...(parsed.settings ?? {}),
-    contextBudgets: {
-      ...base.settings.contextBudgets,
-      ...(parsed.settings?.contextBudgets ?? {}),
-    },
-  },
-  combos: Array.isArray(parsed.combos) ? parsed.combos : base.combos,
-  customApis: Array.isArray(parsed.customApis) ? parsed.customApis : [],
-  logs: Array.isArray(parsed.logs) ? parsed.logs : base.logs,
-  hourlyTraffic:
-    Array.isArray(parsed.hourlyTraffic) && parsed.hourlyTraffic.length > 0
-      ? parsed.hourlyTraffic
-      : base.hourlyTraffic,
-  evolutionConstitution: parsed.evolutionConstitution
-    ? {
-        weights: {
-          ...base.evolutionConstitution.weights,
-          ...(parsed.evolutionConstitution.weights ?? {}),
-        },
-        targets: {
-          ...base.evolutionConstitution.targets,
-          ...(parsed.evolutionConstitution.targets ?? {}),
-        },
+  const base = createInitialStore();
+  const discoveredModels =
+    Array.isArray(parsed.discoveredModels) && parsed.discoveredModels.length > 0
+      ? parsed.discoveredModels
+      : base.discoveredModels;
+  const defaultCats = createDefaultCategories(discoveredModels);
+  const mergedCats = { ...defaultCats };
+  if (parsed.categories && typeof parsed.categories === "object") {
+    for (const catKey of Object.keys(defaultCats) as TaskCategory[]) {
+      const incoming = (parsed.categories as Partial<Record<TaskCategory, TaskCategoryBucket>>)[catKey];
+      if (incoming) {
+        mergedCats[catKey] = {
+          ...defaultCats[catKey],
+          ...incoming,
+          modelKeys: Array.isArray(incoming.modelKeys) ? incoming.modelKeys : defaultCats[catKey].modelKeys,
+          excludedKeys: Array.isArray(incoming.excludedKeys) ? incoming.excludedKeys : [],
+        };
       }
-    : base.evolutionConstitution,
-  telemetryEvents: Array.isArray(parsed.telemetryEvents) ? parsed.telemetryEvents : [],
-  evolutionProposals: Array.isArray(parsed.evolutionProposals)
-    ? parsed.evolutionProposals
-    : [],
-  evolutionSnapshots: Array.isArray(parsed.evolutionSnapshots)
-    ? parsed.evolutionSnapshots
-    : [],
-};
+    }
+  }
+  const mergedWebProviders = { ...base.webProviders };
+  if (parsed.webProviders && typeof parsed.webProviders === "object") {
+    for (const id of WEB_PROVIDER_IDS) {
+      const incoming = (parsed.webProviders as Partial<Record<WebProviderId, StoredWebProviderConfig>>)[id];
+      if (incoming) {
+        const defaultProfile = base.webProviders[id].selectorProfile;
+        mergedWebProviders[id] = {
+          ...base.webProviders[id],
+          ...incoming,
+          proxy: {
+            ...base.webProviders[id].proxy,
+            ...(incoming.proxy ?? {}),
+          },
+          antiBot: {
+            ...base.webProviders[id].antiBot,
+            ...(incoming.antiBot ?? {}),
+          },
+          selectorProfile: {
+            ...defaultProfile,
+            ...(incoming.selectorProfile ?? {}),
+            selectors: {
+              ...defaultProfile.selectors,
+              ...(incoming.selectorProfile?.selectors ?? {}),
+            },
+          },
+          ...(id === "ai_studio_web"
+            ? {
+                playgroundConfig: {
+                  ...createDefaultAiStudioPlaygroundConfig(),
+                  ...(incoming.playgroundConfig ?? {}),
+                },
+              }
+            : {}),
+        };
+      }
+    }
+  }
+  return {
+    ...base,
+    ...parsed,
+    auth: { ...base.auth, ...(parsed.auth ?? {}) },
+    geminiPool: {
+      ...base.geminiPool,
+      ...(parsed.geminiPool ?? {}),
+      proxy: { ...emptyProxyConfig(), ...(parsed.geminiPool?.proxy ?? {}) },
+      keys: Array.isArray(parsed.geminiPool?.keys) ? parsed.geminiPool.keys : base.geminiPool.keys,
+    },
+    zaiPool: {
+      ...base.zaiPool,
+      ...(parsed.zaiPool ?? {}),
+      proxy: { ...emptyProxyConfig(), ...(parsed.zaiPool?.proxy ?? {}) },
+      keys: Array.isArray(parsed.zaiPool?.keys) ? parsed.zaiPool.keys : base.zaiPool.keys,
+    },
+    webProviders: mergedWebProviders,
+    discoveredModels,
+    categories: mergedCats,
+    settings: {
+      ...base.settings,
+      ...(parsed.settings ?? {}),
+      contextBudgets: {
+        ...base.settings.contextBudgets,
+        ...(parsed.settings?.contextBudgets ?? {}),
+      },
+    },
+    combos: Array.isArray(parsed.combos) ? parsed.combos : base.combos,
+    customApis: Array.isArray(parsed.customApis)
+      ? parsed.customApis.map((api) => ({ ...api, proxy: { ...emptyProxyConfig(), ...(api.proxy ?? {}) } }))
+      : [],
+    logs: Array.isArray(parsed.logs) ? parsed.logs : base.logs,
+    hourlyTraffic:
+      Array.isArray(parsed.hourlyTraffic) && parsed.hourlyTraffic.length > 0
+        ? parsed.hourlyTraffic
+        : base.hourlyTraffic,
+    evolutionConstitution: parsed.evolutionConstitution
+      ? {
+          weights: {
+            ...base.evolutionConstitution.weights,
+            ...(parsed.evolutionConstitution.weights ?? {}),
+          },
+          targets: {
+            ...base.evolutionConstitution.targets,
+            ...(parsed.evolutionConstitution.targets ?? {}),
+          },
+        }
+      : base.evolutionConstitution,
+    telemetryEvents: Array.isArray(parsed.telemetryEvents) ? parsed.telemetryEvents : [],
+    evolutionProposals: Array.isArray(parsed.evolutionProposals) ? parsed.evolutionProposals : [],
+    evolutionSnapshots: Array.isArray(parsed.evolutionSnapshots) ? parsed.evolutionSnapshots : [],
+  };
 }
 
 export class FileStoreRepository implements StoreRepository {

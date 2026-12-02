@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import type { ChatMessage, ChatRequest, ProviderResult, StructuredOutputSpec, ToolCall } from "../contract";
 import { decryptSecret, isValidOutboundEndpoint } from "./crypto";
+import { defaultOutboundClient, type OutboundClient } from "./outbound";
 import { DomDriftError, type ResilienceManager } from "./resilience";
 import type {
   StoreRepository,
@@ -119,9 +120,7 @@ export function extractToolCallsFromText(text: string): ToolCall[] | null {
         function: {
           name: parsed.name,
           arguments:
-            typeof parsed.arguments === "string"
-              ? parsed.arguments
-              : JSON.stringify(parsed.arguments ?? {}),
+            typeof parsed.arguments === "string" ? parsed.arguments : JSON.stringify(parsed.arguments ?? {}),
         },
       },
     ];
@@ -137,11 +136,7 @@ export const GEMINI_FREE_MODELS = [
   "gemini-3.5-flash-lite",
 ] as const;
 
-export const ZAI_FREE_MODELS = [
-  "glm-4.7-flash",
-  "glm-4.5-flash",
-  "glm-4.6v-flash",
-] as const;
+export const ZAI_FREE_MODELS = ["glm-4.7-flash", "glm-4.5-flash", "glm-4.6v-flash"] as const;
 
 export class GeminiUpstreamError extends Error {
   readonly status: number;
@@ -156,6 +151,8 @@ export class GeminiUpstreamError extends Error {
 }
 
 export class GeminiApiPoolService {
+  constructor(private readonly outbound: OutboundClient = defaultOutboundClient) {}
+
   private rrCursor = 0;
 
   private selectAvailableKey(store: StoreRepository, model: string): StoredGeminiKey | null {
@@ -218,7 +215,7 @@ export class GeminiApiPoolService {
       }
 
       const started = Date.now();
-      const res = await fetch(
+      const res = await this.outbound.fetch(
         "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
         {
           method: "POST",
@@ -228,6 +225,7 @@ export class GeminiApiPoolService {
           },
           body: JSON.stringify(payload),
         },
+        store.get().geminiPool.proxy,
       );
 
       if (res.status === 429) {
@@ -259,9 +257,7 @@ export class GeminiApiPoolService {
       const latency = Date.now() - started;
       store.update((draft) => {
         draft.geminiPool.requestsToday += 1;
-        draft.geminiPool.avgLatencyMs = Math.round(
-          draft.geminiPool.avgLatencyMs * 0.8 + latency * 0.2,
-        );
+        draft.geminiPool.avgLatencyMs = Math.round(draft.geminiPool.avgLatencyMs * 0.8 + latency * 0.2);
         const target = draft.geminiPool.keys.find((k) => k.id === selected.id);
         if (target) {
           target.status = "ACTIVE";
@@ -356,6 +352,8 @@ export class GeminiApiPoolService {
 }
 
 export class ZAiApiPoolService {
+  constructor(private readonly outbound: OutboundClient = defaultOutboundClient) {}
+
   private rrCursor = 0;
 
   private selectAvailableKey(store: StoreRepository, model: string): StoredGeminiKey | null {
@@ -423,14 +421,18 @@ export class ZAiApiPoolService {
       }
 
       const started = Date.now();
-      const res = await fetch(endpoint, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${apiKey}`,
+      const res = await this.outbound.fetch(
+        endpoint,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${apiKey}`,
+          },
+          body: JSON.stringify(payload),
         },
-        body: JSON.stringify(payload),
-      });
+        store.get().zaiPool.proxy,
+      );
 
       if (res.status === 429) {
         const bodyText = await res.text().catch(() => "RATE_LIMIT");
@@ -555,6 +557,8 @@ export class ZAiApiPoolService {
 }
 
 export class CustomApiService {
+  constructor(private readonly outbound: OutboundClient = defaultOutboundClient) {}
+
   async infer(
     custom: StoredCustomApiProvider,
     store: StoreRepository,
@@ -568,20 +572,24 @@ export class CustomApiService {
     const apiKey = decryptSecret(custom.encryptedApiKey);
     const endpoint = `${custom.baseUrl.replace(/\/$/, "")}/chat/completions`;
     const started = Date.now();
-    const res = await fetch(endpoint, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
+    const res = await this.outbound.fetch(
+      endpoint,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
+        },
+        body: JSON.stringify({
+          model: chat.model,
+          messages: chat.messages,
+          tools: chat.tools,
+          tool_choice: chat.tool_choice,
+          stream: Boolean(onStreamDelta),
+        }),
       },
-      body: JSON.stringify({
-        model: chat.model,
-        messages: chat.messages,
-        tools: chat.tools,
-        tool_choice: chat.tool_choice,
-        stream: Boolean(onStreamDelta),
-      }),
-    });
+      custom.proxy,
+    );
 
     if (res.status === 429) {
       const txt = await res.text().catch(() => "429 Rate Limit");
@@ -704,10 +712,7 @@ export function buildWebProviderInferenceWrapper(
           err instanceof Error ? err.message : "Anti-bot challenge detected",
         );
       } else {
-        resilience.recordFailure(
-          cfg.id,
-          err instanceof Error ? err.message : "Web provider error",
-        );
+        resilience.recordFailure(cfg.id, err instanceof Error ? err.message : "Web provider error");
       }
       throw err;
     }

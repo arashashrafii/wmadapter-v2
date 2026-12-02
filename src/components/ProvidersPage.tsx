@@ -23,6 +23,7 @@ import {
 } from "lucide-react";
 import {
   type AdminProvider,
+  type ApiKeyValidationResult,
   type AiStudioPlaygroundConfig,
   type BrowserDriverMode,
   type HealSelectorsResult,
@@ -32,11 +33,7 @@ import {
   type SelectorVerificationSummary,
   wmadapterClient,
 } from "../api/wmadapterClient";
-import {
-  CircuitBreakerBadge,
-  ProviderStateBadge,
-  TosClassTag,
-} from "./StatusBadge";
+import { CircuitBreakerBadge, ProviderStateBadge, TosClassTag } from "./StatusBadge";
 
 const SESSION_GUIDES: Record<string, { url: string; steps: string[]; field?: string }> = {
   deepseek_web: {
@@ -59,11 +56,17 @@ const SESSION_GUIDES: Record<string, { url: string; steps: string[]; field?: str
   },
   ai_studio_web: {
     url: "https://aistudio.google.com/",
-    steps: ["Sign in to AI Studio in its dedicated Chrome profile.", "Close the dedicated Chrome window before testing the profile."],
+    steps: [
+      "Sign in to AI Studio in its dedicated Chrome profile.",
+      "Close the dedicated Chrome window before testing the profile.",
+    ],
   },
   z_ai_web: {
     url: "https://chat.z.ai/",
-    steps: ["Sign in to Z.ai in its dedicated Chrome profile.", "Close the dedicated Chrome window before testing the profile."],
+    steps: [
+      "Sign in to Z.ai in its dedicated Chrome profile.",
+      "Close the dedicated Chrome window before testing the profile.",
+    ],
   },
 };
 
@@ -86,7 +89,9 @@ interface ProvidersPageProps {
     action: ProviderActionRequest["action"],
     payload?: ProviderActionRequest["payload"],
   ) => Promise<ProviderActionResponse | void>;
-  onNavigate?: (tab: "overview" | "providers" | "routing" | "jobs" | "clients" | "evolution" | "logs") => void;
+  onNavigate?: (
+    tab: "overview" | "providers" | "routing" | "jobs" | "clients" | "evolution" | "logs",
+  ) => void;
   onRefresh: () => Promise<void>;
   onNotify: (kind: "ok" | "warn" | "err", text: string) => void;
 }
@@ -132,6 +137,16 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
   const [proxyUser, setProxyUser] = useState("");
   const [proxyPass, setProxyPass] = useState("");
 
+  // API provider egress proxy + key validation (Gemini / Z.ai / custom OpenAI)
+  const [apiProxyEnabled, setApiProxyEnabled] = useState(false);
+  const [apiProxyUrl, setApiProxyUrl] = useState("");
+  const [apiProxyUser, setApiProxyUser] = useState("");
+  const [apiProxyPass, setApiProxyPass] = useState("");
+  const [apiProxySaving, setApiProxySaving] = useState(false);
+  const [keyTestResult, setKeyTestResult] = useState<ApiKeyValidationResult | null>(null);
+  const [keyTestPending, setKeyTestPending] = useState<string | null>(null);
+  const [apiProxyTarget, setApiProxyTarget] = useState<{ id: string; name: string } | null>(null);
+
   // StorageState Import/Export Modal
   const [stateProvider, setStateProvider] = useState<AdminProvider | null>(null);
   const [importCookies, setImportCookies] = useState(true);
@@ -158,9 +173,7 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
   const [healingSelectors, setHealingSelectors] = useState(false);
   const [savingAiStudio, setSavingAiStudio] = useState(false);
 
-  const safeApis = providers.filter(
-    (p) => p.kind === "official_api_pool" || p.kind === "custom_openai_api",
-  );
+  const safeApis = providers.filter((p) => p.kind === "official_api_pool" || p.kind === "custom_openai_api");
   const browserSessions = providers.filter((p) => p.kind === "browser_session");
   const keyDrawerProvider = providers.find((p) => p.id === keyDrawerProviderId) ?? null;
   const selectorDrawerProvider = providers.find((p) => p.id === selectorDrawerProviderId) ?? null;
@@ -207,6 +220,9 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
 
   const openKeyDrawer = (provider: AdminProvider) => {
     setKeyDrawerProviderId(provider.id);
+    setNewApiKey("");
+    setKeyTestResult(null);
+    void loadApiProxy(provider.id);
     if (provider.id === "z_ai_api") {
       setNewRpmLimit(20);
       setNewRpdLimit(2000);
@@ -232,9 +248,118 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
     } else {
       setCustomName("OpenRouter (:free)");
       setCustomBaseUrl("https://openrouter.ai/api/v1");
-      setCustomModelsText(
-        "qwen/qwen3-coder:free, deepseek/deepseek-chat-v3-0324:free",
+      setCustomModelsText("qwen/qwen3-coder:free, deepseek/deepseek-chat-v3-0324:free");
+    }
+  };
+
+  const loadApiProxy = async (providerId: string) => {
+    setKeyTestResult(null);
+    setApiProxyPass("");
+    try {
+      const res = await wmadapterClient.getApiProxy(providerId);
+      setApiProxyEnabled(res.proxy.enabled);
+      setApiProxyUrl(res.proxy.url);
+      setApiProxyUser(res.proxy.username);
+    } catch {
+      setApiProxyEnabled(false);
+      setApiProxyUrl("");
+      setApiProxyUser("");
+    }
+  };
+
+  const handleSaveApiProxy = async (providerId: string) => {
+    setApiProxySaving(true);
+    try {
+      const res = await wmadapterClient.updateApiProxy(providerId, {
+        enabled: apiProxyEnabled,
+        url: apiProxyUrl.trim(),
+        username: apiProxyUser.trim(),
+        ...(apiProxyPass.trim() ? { password: apiProxyPass.trim() } : {}),
+      });
+      setApiProxyPass("");
+      onNotify(
+        "ok",
+        res.proxy.enabled
+          ? `Egress proxy enabled for ${providerId}: ${res.proxy.url}`
+          : `Egress proxy disabled for ${providerId} (direct connection)`,
       );
+      await onRefresh();
+    } catch (err) {
+      onNotify("err", err instanceof Error ? err.message : "Failed to save API proxy");
+    } finally {
+      setApiProxySaving(false);
+    }
+  };
+
+  const apiProxyPayload = () => ({
+    enabled: apiProxyEnabled,
+    url: apiProxyUrl.trim(),
+    username: apiProxyUser.trim(),
+    ...(apiProxyPass.trim() ? { password: apiProxyPass.trim() } : {}),
+  });
+
+  const handleTestStoredKey = async (providerId: string, keyId: string) => {
+    setKeyTestPending(keyId);
+    setKeyTestResult(null);
+    try {
+      setKeyTestResult(await wmadapterClient.validateApiKey({ providerId, keyId }));
+    } catch (err) {
+      onNotify("err", err instanceof Error ? err.message : "Key validation failed");
+    } finally {
+      setKeyTestPending(null);
+    }
+  };
+
+  const handleTestNewKey = async (providerId: string) => {
+    if (!newApiKey.trim()) return;
+    setKeyTestPending("new");
+    setKeyTestResult(null);
+    try {
+      setKeyTestResult(await wmadapterClient.validateApiKey({ providerId, apiKey: newApiKey.trim() }));
+    } catch (err) {
+      onNotify("err", err instanceof Error ? err.message : "Key validation failed");
+    } finally {
+      setKeyTestPending(null);
+    }
+  };
+
+  const handleTestStoredCustom = async (id: string) => {
+    setKeyTestPending(id);
+    try {
+      const res = await wmadapterClient.validateApiKey({
+        providerId: "custom_openai_api",
+        keyId: id,
+      });
+      onNotify(
+        res.ok ? "ok" : "err",
+        `${res.ok ? "Key accepted" : "Key rejected"} · ${res.latencyMs}ms · egress: ${res.proxy} — ${res.message}`,
+      );
+    } catch (err) {
+      onNotify("err", err instanceof Error ? err.message : "Key validation failed");
+    } finally {
+      setKeyTestPending(null);
+    }
+  };
+
+  const openApiProxyModal = async (provider: AdminProvider) => {
+    setApiProxyTarget({ id: provider.id, name: provider.name });
+    await loadApiProxy(provider.id);
+  };
+
+  const handleTestCustomApi = async () => {
+    setKeyTestPending("custom");
+    setKeyTestResult(null);
+    try {
+      const res = await wmadapterClient.validateApiKey({
+        providerId: "custom_openai_api",
+        apiKey: customApiKey.trim() || undefined,
+        baseUrl: customBaseUrl.trim(),
+      });
+      setKeyTestResult(res);
+    } catch (err) {
+      onNotify("err", err instanceof Error ? err.message : "Connection test failed");
+    } finally {
+      setKeyTestPending(null);
     }
   };
 
@@ -269,6 +394,7 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
           .split(",")
           .map((s) => s.trim())
           .filter(Boolean),
+        proxy: apiProxyPayload(),
       });
       onNotify("ok", `Added custom provider ${customName}`);
       setShowCustomModal(false);
@@ -308,7 +434,10 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
         username: proxyUser.trim(),
         password: proxyPass.trim() || undefined,
       });
-      onNotify("ok", `Saved proxy settings for ${proxyProvider.name}. Reopen its sign-in window to apply them.`);
+      onNotify(
+        "ok",
+        `Saved proxy settings for ${proxyProvider.name}. Reopen its sign-in window to apply them.`,
+      );
       setProxyProvider(null);
       await onRefresh();
     } catch (err) {
@@ -335,7 +464,14 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
     if (checkOnly) setTokenValidated(false);
     try {
       const pastedToken = stateProvider.id === "deepseek_web" ? stateJson.trim() : "";
-      const result = await wmadapterClient.importStorageState(stateProvider.id, importCookies ? (stateProvider.id === "deepseek_web" ? { sessionToken: pastedToken, checkOnly } : { cookieHeader: stateJson, checkOnly }) : { storageStateJson: stateJson });
+      const result = await wmadapterClient.importStorageState(
+        stateProvider.id,
+        importCookies
+          ? stateProvider.id === "deepseek_web"
+            ? { sessionToken: pastedToken, checkOnly }
+            : { cookieHeader: stateJson, checkOnly }
+          : { storageStateJson: stateJson },
+      );
       if (result.verificationNote) {
         if (stateProvider.id === "deepseek_web") setTokenValidated(true);
         // A pasted DeepSeek token is validated and then stored in one action:
@@ -374,7 +510,9 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
     if (!stateProvider || stateImportPending) return;
     setStateImportPending(true);
     const draft = stateProvider.id === "deepseek_web" ? stateJson.trim() : "";
-    setStateImportNote(draft ? "Saving the validated token and testing chat…" : "Testing chat with the saved session…");
+    setStateImportNote(
+      draft ? "Saving the validated token and testing chat…" : "Testing chat with the saved session…",
+    );
     try {
       if (draft) {
         await wmadapterClient.importStorageState(stateProvider.id, { sessionToken: draft });
@@ -386,9 +524,11 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
       setStateImportNote(`Live chat replied: ${reply}`);
     } catch (err) {
       const message = err instanceof Error ? err.message : "Live chat test failed.";
-      setStateImportNote(message === "Provider page returned HTTP 403."
-        ? "Chat test stopped before sending a message. The provider blocked the browser page (HTTP 403). Use Validate token to verify the credential separately."
-        : message);
+      setStateImportNote(
+        message === "Provider page returned HTTP 403."
+          ? "Chat test stopped before sending a message. The provider blocked the browser page (HTTP 403). Use Validate token to verify the credential separately."
+          : message,
+      );
     } finally {
       setStateImportPending(false);
     }
@@ -623,9 +763,7 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
                               m.isEnabled ? "bg-emerald-400" : "bg-slate-600"
                             }`}
                           />
-                          <code className="truncate font-mono text-[11px] text-slate-100">
-                            {m.id}
-                          </code>
+                          <code className="truncate font-mono text-[11px] text-slate-100">{m.id}</code>
                         </div>
                         <div className="mt-0.5 truncate font-mono text-[10px] text-slate-400">
                           {m.capabilities.join(" · ")}
@@ -685,9 +823,7 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
                   <span className="text-slate-300">Clear</span>
                 )}
                 {provider.selectorProfile && (
-                  <span className="text-[10px] text-slate-500">
-                    sel v{provider.selectorProfile.version}
-                  </span>
+                  <span className="text-[10px] text-slate-500">sel v{provider.selectorProfile.version}</span>
                 )}
               </div>
             </div>
@@ -764,7 +900,8 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
             <div className="rounded-md border border-slate-800 bg-[#0B101B] p-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="text-xs font-medium text-slate-200">
-                  {provider.id === "z_ai_api" ? "Z.ai Official Free Key Pool" : "Google AI Studio Key Pool"} ({provider.apiKeys?.length ?? 0} keys encrypted)
+                  {provider.id === "z_ai_api" ? "Z.ai Official Free Key Pool" : "Google AI Studio Key Pool"} (
+                  {provider.apiKeys?.length ?? 0} keys encrypted)
                 </div>
                 <button
                   type="button"
@@ -965,13 +1102,31 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
             </button>
 
             {provider.kind === "custom_openai_api" && (
-              <button
-                type="button"
-                onClick={() => void handleDeleteCustom(provider.id)}
-                className="rounded border border-rose-500/35 bg-rose-500/10 p-1.5 text-rose-300 hover:bg-rose-500/20 cursor-pointer"
-              >
-                <Trash2 className="h-3.5 w-3.5" />
-              </button>
+              <>
+                <button
+                  type="button"
+                  disabled={keyTestPending === provider.id}
+                  onClick={() => void handleTestStoredCustom(provider.id)}
+                  className="rounded border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap cursor-pointer"
+                >
+                  {keyTestPending === provider.id ? "Testing…" : "Test key"}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void openApiProxyModal(provider)}
+                  className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800 whitespace-nowrap cursor-pointer"
+                >
+                  <Globe className="h-3.5 w-3.5 text-slate-400" />
+                  Proxy
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleDeleteCustom(provider.id)}
+                  className="rounded border border-rose-500/35 bg-rose-500/10 p-1.5 text-rose-300 hover:bg-rose-500/20 cursor-pointer"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                </button>
+              </>
             )}
           </div>
         </div>
@@ -983,16 +1138,19 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h1 className="text-xl font-semibold tracking-tight text-slate-100">
-            Providers &amp; Auth
-          </h1>
-          <p className="mt-1 text-sm text-slate-400">
-            Connect API providers and sign in to web providers.
-          </p>
+          <h1 className="text-xl font-semibold tracking-tight text-slate-100">Providers &amp; Auth</h1>
+          <p className="mt-1 text-sm text-slate-400">Connect API providers and sign in to web providers.</p>
         </div>
         <button
           type="button"
-          onClick={() => setShowCustomModal(true)}
+          onClick={() => {
+            setKeyTestResult(null);
+            setApiProxyEnabled(false);
+            setApiProxyUrl("");
+            setApiProxyUser("");
+            setApiProxyPass("");
+            setShowCustomModal(true);
+          }}
           className="inline-flex items-center gap-1.5 rounded-md bg-blue-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-blue-500 whitespace-nowrap shrink-0 cursor-pointer"
         >
           <Plus className="h-3.5 w-3.5" />
@@ -1019,9 +1177,7 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
           </h2>
           <span className="text-xs text-amber-300 font-mono">tos: experimental/web</span>
         </div>
-        <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
-          {browserSessions.map(renderProviderCard)}
-        </div>
+        <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">{browserSessions.map(renderProviderCard)}</div>
       </section>
 
       {/* Official API Key Pool Drawer (Gemini & Z.ai) */}
@@ -1072,9 +1228,7 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
                     <div className="flex items-start justify-between gap-2">
                       <div>
                         <div className="flex items-center gap-2">
-                          <span className="text-sm font-medium text-slate-100">
-                            {k.projectLabel}
-                          </span>
+                          <span className="text-sm font-medium text-slate-100">{k.projectLabel}</span>
                           <span
                             className={`font-mono text-[11px] ${
                               k.status === "ACTIVE"
@@ -1085,9 +1239,7 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
                             }`}
                           >
                             {k.status}
-                            {k.cooldownRemainingSeconds > 0
-                              ? ` · ${k.cooldownRemainingSeconds}s`
-                              : ""}
+                            {k.cooldownRemainingSeconds > 0 ? ` · ${k.cooldownRemainingSeconds}s` : ""}
                           </span>
                         </div>
                         <div className="mt-1 font-mono text-xs text-slate-400">
@@ -1095,6 +1247,14 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
                         </div>
                       </div>
                       <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={keyTestPending === k.id}
+                          onClick={() => void handleTestStoredKey(keyDrawerProvider.id, k.id)}
+                          className="rounded border border-slate-700 bg-slate-900 px-2 py-1 text-[11px] text-slate-300 hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
+                        >
+                          {keyTestPending === k.id ? "Testing…" : "Test"}
+                        </button>
                         <button
                           type="button"
                           onClick={() =>
@@ -1123,6 +1283,103 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
                 ))}
               </div>
 
+              <section className="rounded-lg border border-slate-800 bg-[#111827] p-4 space-y-3">
+                <div className="flex items-center justify-between">
+                  <div>
+                    <div className="text-xs font-semibold uppercase tracking-wider text-slate-300">
+                      Egress proxy for this provider
+                    </div>
+                    <p className="mt-1 text-[11px] text-slate-400">
+                      Used for key validation, model discovery and every chat request to this provider.
+                      HTTP/HTTPS CONNECT proxy, for example <code>http://127.0.0.1:8080</code>.
+                    </p>
+                  </div>
+                  <label className="inline-flex items-center gap-1.5 text-xs text-slate-300">
+                    <input
+                      type="checkbox"
+                      checked={apiProxyEnabled}
+                      onChange={(e) => setApiProxyEnabled(e.target.checked)}
+                      className="h-3.5 w-3.5 accent-blue-500"
+                    />
+                    Enabled
+                  </label>
+                </div>
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  <div className="sm:col-span-2">
+                    <label className="block text-[11px] text-slate-400 mb-1">Proxy URL</label>
+                    <input
+                      type="text"
+                      value={apiProxyUrl}
+                      disabled={!apiProxyEnabled}
+                      onChange={(e) => setApiProxyUrl(e.target.value)}
+                      placeholder="http://127.0.0.1:8080"
+                      className="w-full rounded border border-slate-700 bg-[#0B101B] px-2.5 py-1.5 font-mono text-xs text-slate-100 focus:border-blue-500 focus:outline-none disabled:opacity-50"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] text-slate-400 mb-1">Username (optional)</label>
+                    <input
+                      type="text"
+                      value={apiProxyUser}
+                      disabled={!apiProxyEnabled}
+                      onChange={(e) => setApiProxyUser(e.target.value)}
+                      className="w-full rounded border border-slate-700 bg-[#0B101B] px-2.5 py-1.5 text-xs text-slate-100 focus:border-blue-500 focus:outline-none disabled:opacity-50"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] text-slate-400 mb-1">Password (optional)</label>
+                    <input
+                      type="password"
+                      value={apiProxyPass}
+                      disabled={!apiProxyEnabled}
+                      onChange={(e) => setApiProxyPass(e.target.value)}
+                      placeholder="Leave blank to keep the saved password"
+                      className="w-full rounded border border-slate-700 bg-[#0B101B] px-2.5 py-1.5 text-xs text-slate-100 focus:border-blue-500 focus:outline-none disabled:opacity-50"
+                    />
+                  </div>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] text-slate-500">
+                    Direct connection is used when the proxy is disabled.
+                  </span>
+                  <button
+                    type="button"
+                    disabled={apiProxySaving}
+                    onClick={() => void handleSaveApiProxy(keyDrawerProvider.id)}
+                    className="rounded border border-blue-500/40 bg-blue-500/10 px-2.5 py-1 text-[11px] text-blue-200 hover:bg-blue-500/20 disabled:opacity-50 cursor-pointer"
+                  >
+                    {apiProxySaving ? "Saving…" : "Save proxy"}
+                  </button>
+                </div>
+              </section>
+
+              {keyTestResult && (
+                <div
+                  role="status"
+                  className={`rounded-lg border p-3 text-xs ${
+                    keyTestResult.ok
+                      ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-100"
+                      : "border-rose-500/40 bg-rose-500/10 text-rose-100"
+                  }`}
+                >
+                  <div className="flex items-center gap-2 font-semibold">
+                    {keyTestResult.ok ? (
+                      <CheckCircle2 className="h-4 w-4" />
+                    ) : (
+                      <AlertTriangle className="h-4 w-4" />
+                    )}
+                    {keyTestResult.ok ? "Key accepted" : "Key rejected"}
+                    <span className="font-normal opacity-80">
+                      · {keyTestResult.latencyMs}ms · egress: {keyTestResult.proxy}
+                    </span>
+                  </div>
+                  <p className="mt-1 opacity-90">{keyTestResult.message}</p>
+                  {keyTestResult.keyId === undefined && keyTestResult.maskedKey && (
+                    <p className="mt-1 font-mono opacity-70">{keyTestResult.maskedKey}</p>
+                  )}
+                </div>
+              )}
+
               <form
                 onSubmit={(e) => void handleAddKey(e)}
                 className="rounded-lg border border-slate-800 bg-[#111827] p-4 space-y-3"
@@ -1141,7 +1398,9 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
                       type="text"
                       value={newProjectLabel}
                       onChange={(e) => setNewProjectLabel(e.target.value)}
-                      placeholder={keyDrawerProvider.id === "z_ai_api" ? "e.g. zai-free-01" : "e.g. gcp-free-01"}
+                      placeholder={
+                        keyDrawerProvider.id === "z_ai_api" ? "e.g. zai-free-01" : "e.g. gcp-free-01"
+                      }
                       className="w-full rounded border border-slate-700 bg-[#0B101B] px-2.5 py-1.5 text-xs text-slate-100 focus:border-blue-500 focus:outline-none"
                     />
                   </div>
@@ -1180,12 +1439,7 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
                 <div className="flex flex-wrap gap-2">
                   {(keyDrawerProvider.id === "z_ai_api"
                     ? ["glm-4.7-flash", "glm-4.5-flash", "glm-4.6v-flash"]
-                    : [
-                        "gemini-4-hydrogen",
-                        "gemini-3.8-flash",
-                        "gemini-3.6-flash",
-                        "gemini-3.5-flash-lite",
-                      ]
+                    : ["gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite"]
                   ).map((m) => (
                     <button
                       key={m}
@@ -1201,7 +1455,15 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
                     </button>
                   ))}
                 </div>
-                <div className="flex justify-end">
+                <div className="flex flex-wrap items-center justify-end gap-2">
+                  <button
+                    type="button"
+                    disabled={!newApiKey.trim() || keyTestPending === "new"}
+                    onClick={() => void handleTestNewKey(keyDrawerProvider.id)}
+                    className="rounded border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-slate-200 hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
+                  >
+                    {keyTestPending === "new" ? "Testing…" : "Test key"}
+                  </button>
                   <button
                     type="submit"
                     className="inline-flex items-center gap-1.5 rounded bg-blue-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-blue-500 cursor-pointer"
@@ -1224,9 +1486,7 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
             className="w-full max-w-md rounded-lg border border-slate-700 bg-[#111827] p-5 space-y-4 shadow-2xl"
           >
             <div className="flex items-center justify-between border-b border-slate-800 pb-3">
-              <h3 className="text-sm font-semibold text-slate-100">
-                Add Custom OpenAI-Compatible API
-              </h3>
+              <h3 className="text-sm font-semibold text-slate-100">Add Custom OpenAI-Compatible API</h3>
               <button
                 type="button"
                 onClick={() => setShowCustomModal(false)}
@@ -1306,7 +1566,75 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
                 className="w-full rounded border border-slate-700 bg-[#0B101B] px-3 py-1.5 font-mono text-xs text-slate-100 focus:border-blue-500 focus:outline-none"
               />
             </div>
-            <div className="flex justify-end gap-2 pt-2">
+            <section className="rounded-lg border border-slate-800 bg-[#0B101B] p-3 space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-300">
+                  Egress proxy (optional)
+                </span>
+                <label className="inline-flex items-center gap-1.5 text-xs text-slate-300">
+                  <input
+                    type="checkbox"
+                    checked={apiProxyEnabled}
+                    onChange={(e) => setApiProxyEnabled(e.target.checked)}
+                    className="h-3.5 w-3.5 accent-blue-500"
+                  />
+                  Enabled
+                </label>
+              </div>
+              <input
+                type="text"
+                value={apiProxyUrl}
+                disabled={!apiProxyEnabled}
+                onChange={(e) => setApiProxyUrl(e.target.value)}
+                placeholder="http://127.0.0.1:8080 (HTTP/HTTPS)"
+                className="w-full rounded border border-slate-700 bg-[#0B101B] px-2.5 py-1.5 font-mono text-xs text-slate-100 focus:border-blue-500 focus:outline-none disabled:opacity-50"
+              />
+              <div className="grid grid-cols-2 gap-2">
+                <input
+                  type="text"
+                  value={apiProxyUser}
+                  disabled={!apiProxyEnabled}
+                  onChange={(e) => setApiProxyUser(e.target.value)}
+                  placeholder="Username"
+                  className="w-full rounded border border-slate-700 bg-[#0B101B] px-2.5 py-1.5 text-xs text-slate-100 focus:border-blue-500 focus:outline-none disabled:opacity-50"
+                />
+                <input
+                  type="password"
+                  value={apiProxyPass}
+                  disabled={!apiProxyEnabled}
+                  onChange={(e) => setApiProxyPass(e.target.value)}
+                  placeholder="Password"
+                  className="w-full rounded border border-slate-700 bg-[#0B101B] px-2.5 py-1.5 text-xs text-slate-100 focus:border-blue-500 focus:outline-none disabled:opacity-50"
+                />
+              </div>
+            </section>
+
+            {keyTestResult && (
+              <div
+                role="status"
+                className={`rounded border p-2.5 text-xs ${
+                  keyTestResult.ok
+                    ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-100"
+                    : "border-rose-500/40 bg-rose-500/10 text-rose-100"
+                }`}
+              >
+                <div className="font-semibold">
+                  {keyTestResult.ok ? "Connection OK" : "Connection failed"} · {keyTestResult.latencyMs}ms ·
+                  egress: {keyTestResult.proxy}
+                </div>
+                <p className="mt-0.5 opacity-90">{keyTestResult.message}</p>
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center justify-end gap-2 pt-2">
+              <button
+                type="button"
+                disabled={keyTestPending === "custom" || !customName.trim() || !customBaseUrl.trim()}
+                onClick={() => void handleTestCustomApi()}
+                className="mr-auto rounded border border-blue-500/40 bg-blue-500/10 px-3 py-1.5 text-xs text-blue-200 hover:bg-blue-500/20 disabled:opacity-50 cursor-pointer"
+              >
+                {keyTestPending === "custom" ? "Testing…" : "Test connection"}
+              </button>
               <button
                 type="button"
                 onClick={() => setShowCustomModal(false)}
@@ -1322,6 +1650,81 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
               </button>
             </div>
           </form>
+        </div>
+      )}
+
+      {/* API egress proxy modal (custom OpenAI-compatible providers) */}
+      {apiProxyTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
+          <div className="w-full max-w-md rounded-lg border border-slate-700 bg-[#111827] p-5 space-y-4 shadow-2xl">
+            <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+              <h3 className="text-sm font-semibold text-slate-100">
+                API egress proxy — {apiProxyTarget.name}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setApiProxyTarget(null)}
+                className="rounded p-1 text-slate-400 hover:bg-slate-800"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <label className="flex items-center gap-2 text-xs text-slate-300">
+              <input
+                type="checkbox"
+                checked={apiProxyEnabled}
+                onChange={(e) => setApiProxyEnabled(e.target.checked)}
+                className="h-3.5 w-3.5 accent-blue-500"
+              />
+              Route this provider through a proxy
+            </label>
+            <input
+              type="text"
+              value={apiProxyUrl}
+              disabled={!apiProxyEnabled}
+              onChange={(e) => setApiProxyUrl(e.target.value)}
+              placeholder="http://127.0.0.1:8080"
+              className="w-full rounded border border-slate-700 bg-[#0B101B] px-3 py-1.5 font-mono text-xs text-slate-100 focus:border-blue-500 focus:outline-none disabled:opacity-50"
+            />
+            <div className="grid grid-cols-2 gap-2">
+              <input
+                type="text"
+                value={apiProxyUser}
+                disabled={!apiProxyEnabled}
+                onChange={(e) => setApiProxyUser(e.target.value)}
+                placeholder="Username"
+                className="w-full rounded border border-slate-700 bg-[#0B101B] px-3 py-1.5 text-xs text-slate-100 focus:border-blue-500 focus:outline-none disabled:opacity-50"
+              />
+              <input
+                type="password"
+                value={apiProxyPass}
+                disabled={!apiProxyEnabled}
+                onChange={(e) => setApiProxyPass(e.target.value)}
+                placeholder="Password (leave blank to keep)"
+                className="w-full rounded border border-slate-700 bg-[#0B101B] px-3 py-1.5 text-xs text-slate-100 focus:border-blue-500 focus:outline-none disabled:opacity-50"
+              />
+            </div>
+            <div className="flex justify-end gap-2 border-t border-slate-800 pt-3">
+              <button
+                type="button"
+                onClick={() => setApiProxyTarget(null)}
+                className="rounded border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-slate-300"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={apiProxySaving}
+                onClick={async () => {
+                  await handleSaveApiProxy(apiProxyTarget.id);
+                  setApiProxyTarget(null);
+                }}
+                className="rounded bg-blue-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-blue-500 disabled:opacity-50"
+              >
+                {apiProxySaving ? "Saving…" : "Save proxy"}
+              </button>
+            </div>
+          </div>
         </div>
       )}
 
@@ -1408,104 +1811,189 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
         </div>
       )}
 
-      {stateProvider && (() => {
-        const guide = importCookies ? SESSION_GUIDES[stateProvider.id] : undefined;
-        const canImport = !importCookies || Boolean(guide?.field);
-        const closeGuide = () => {
-          setStateJson("");
-          setStateProvider(null);
-        };
-        return (
-          <div className="fixed inset-0 z-50 grid place-items-center bg-black/75 p-4">
-            <form
-              role="dialog"
-              aria-modal="true"
-              aria-labelledby="provider-session-heading"
-              onSubmit={(e) => { e.preventDefault(); void handleImportState(); }}
-              className="max-h-[calc(100dvh-2rem)] w-full max-w-2xl overflow-y-auto rounded-xl border border-slate-700 bg-[#111827] p-5 shadow-2xl sm:p-6"
-            >
-              <div className="flex items-start justify-between gap-4">
-                <h3 id="provider-session-heading" className="text-xl font-semibold text-slate-100">
-                  {stateProvider.name} <span className="text-slate-400">{importCookies ? "login" : "session JSON"}</span>
-                </h3>
-                <button type="button" onClick={closeGuide} disabled={stateImportPending} aria-label="Close session guide" className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-white">
-                  <X className="h-5 w-5" />
-                </button>
-              </div>
-
-              {guide && (
-                <div className="mt-5 space-y-4">
-                  <a href={guide.url} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-2 rounded-md border border-blue-500/40 px-3 py-2 text-sm text-blue-200 hover:bg-blue-500/10">
-                    <Globe className="h-4 w-4" /> Open {new URL(guide.url).hostname}
-                  </a>
-                  <section className="rounded-lg border border-slate-700 bg-[#0B101B] p-4">
-                    <h4 className="text-sm font-semibold text-slate-100">{guide.field ? "Find your session credential" : "Use a dedicated Chrome profile"}</h4>
-                    <ol className="mt-2 list-decimal space-y-2 pl-5 text-sm text-slate-300">
-                      {guide.steps.map((step) => <li key={step}>{step}</li>)}
-                    </ol>
-                    {guide.field && <p className="mt-3 text-xs text-amber-200">Treat this value like a password. Paste it only into this form.</p>}
-                  </section>
+      {stateProvider &&
+        (() => {
+          const guide = importCookies ? SESSION_GUIDES[stateProvider.id] : undefined;
+          const canImport = !importCookies || Boolean(guide?.field);
+          const closeGuide = () => {
+            setStateJson("");
+            setStateProvider(null);
+          };
+          return (
+            <div className="fixed inset-0 z-50 grid place-items-center bg-black/75 p-4">
+              <form
+                role="dialog"
+                aria-modal="true"
+                aria-labelledby="provider-session-heading"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void handleImportState();
+                }}
+                className="max-h-[calc(100dvh-2rem)] w-full max-w-2xl overflow-y-auto rounded-xl border border-slate-700 bg-[#111827] p-5 shadow-2xl sm:p-6"
+              >
+                <div className="flex items-start justify-between gap-4">
+                  <h3 id="provider-session-heading" className="text-xl font-semibold text-slate-100">
+                    {stateProvider.name}{" "}
+                    <span className="text-slate-400">{importCookies ? "login" : "session JSON"}</span>
+                  </h3>
+                  <button
+                    type="button"
+                    onClick={closeGuide}
+                    disabled={stateImportPending}
+                    aria-label="Close session guide"
+                    className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-white"
+                  >
+                    <X className="h-5 w-5" />
+                  </button>
                 </div>
-              )}
 
-              {canImport && (
-                <label className="mt-5 block space-y-2 text-sm text-slate-200">
-                  <span>{guide?.field ?? "Session JSON"}</span>
-                  {guide?.field && (
-                    <span className="flex flex-wrap gap-2 text-xs">
-                      {stateProvider.hasStorageState && <span className="rounded bg-slate-800 px-2 py-1 text-slate-200">Saved session</span>}
-                      {tokenValidated && (
-                        <span className="inline-flex items-center gap-1 rounded bg-emerald-500/15 px-2 py-1 text-emerald-300">
-                          <CheckCircle2 className="h-3.5 w-3.5" /> Token validated
-                        </span>
-                      )}
-                    </span>
-                  )}
-                  {guide?.field ? (
-                    <input type="password" autoComplete="off" spellCheck={false} disabled={stateImportPending}
-                      placeholder={stateProvider.hasStorageState ? "Enter a new value to replace the saved session" : undefined}
-                      value={stateJson} onChange={(e) => { setStateJson(e.target.value); setTokenValidated(false); }}
-                      className="w-full rounded-md border border-slate-700 bg-[#0B101B] p-3 font-mono text-sm focus:border-blue-500 focus:outline-none"
-                    />
-                  ) : (
-                    <textarea rows={10} spellCheck={false} disabled={stateImportPending}
-                      value={stateJson} onChange={(e) => setStateJson(e.target.value)}
-                      className="w-full rounded-md border border-slate-700 bg-[#0B101B] p-3 font-mono text-sm focus:border-blue-500 focus:outline-none"
-                    />
-                  )}
-                </label>
-              )}
-
-              {stateImportNote && <p role="status" className="mt-4 rounded-md border border-slate-700 bg-[#0B101B] p-3 text-sm text-slate-200">{stateImportNote}</p>}
-
-              <div className="mt-5 flex flex-wrap items-center justify-end gap-2 border-t border-slate-800 pt-4">
-                {!importCookies && (
-                  <button type="button" onClick={handleDownloadState} className="mr-auto inline-flex items-center gap-2 px-2 py-2 text-sm text-slate-300 hover:text-white">
-                    <Download className="h-4 w-4" /> Export JSON
-                  </button>
-                )}
-                <button type="button" onClick={closeGuide} disabled={stateImportPending} className="rounded-md px-3 py-2 text-sm text-slate-300 hover:bg-slate-800">Close</button>
                 {guide && (
-                  <button type="button" disabled={stateImportPending || (stateProvider.id === "deepseek_web" && Boolean(stateJson.trim()) && !tokenValidated)} onClick={() => void handleTestChat()} className="rounded-md border border-blue-500/40 px-3 py-2 text-sm text-blue-200 disabled:opacity-50">
-                    {stateProvider.id === "deepseek_web" && stateJson.trim() ? "Save and test chat" : "Test chat"}
-                  </button>
+                  <div className="mt-5 space-y-4">
+                    <a
+                      href={guide.url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-2 rounded-md border border-blue-500/40 px-3 py-2 text-sm text-blue-200 hover:bg-blue-500/10"
+                    >
+                      <Globe className="h-4 w-4" /> Open {new URL(guide.url).hostname}
+                    </a>
+                    <section className="rounded-lg border border-slate-700 bg-[#0B101B] p-4">
+                      <h4 className="text-sm font-semibold text-slate-100">
+                        {guide.field ? "Find your session credential" : "Use a dedicated Chrome profile"}
+                      </h4>
+                      <ol className="mt-2 list-decimal space-y-2 pl-5 text-sm text-slate-300">
+                        {guide.steps.map((step) => (
+                          <li key={step}>{step}</li>
+                        ))}
+                      </ol>
+                      {guide.field && (
+                        <p className="mt-3 text-xs text-amber-200">
+                          Treat this value like a password. Paste it only into this form.
+                        </p>
+                      )}
+                    </section>
+                  </div>
                 )}
-                {guide?.field && (
-                  <button type="button" disabled={stateImportPending || (!stateJson.trim() && stateProvider.id !== "deepseek_web")} onClick={() => void handleImportState(true)} className="rounded-md border border-blue-500/40 px-3 py-2 text-sm text-blue-200 disabled:opacity-50">
-                    {stateProvider.id === "deepseek_web" && !stateJson.trim() ? "Validate saved token" : stateProvider.id === "deepseek_web" ? "Validate & save token" : "Validate cookies"}
-                  </button>
-                )}
+
                 {canImport && (
-                  <button type="submit" disabled={stateImportPending || !stateJson.trim()} className="inline-flex items-center gap-2 rounded-md bg-blue-600 px-4 py-2 text-sm font-semibold text-white hover:bg-blue-500 disabled:opacity-50">
-                    <Upload className="h-4 w-4" />
-                    {stateImportPending ? "Working…" : guide?.field ? "Save session" : "Import JSON"}
-                  </button>
+                  <label className="mt-5 block space-y-2 text-sm text-slate-200">
+                    <span>{guide?.field ?? "Session JSON"}</span>
+                    {guide?.field && (
+                      <span className="flex flex-wrap gap-2 text-xs">
+                        {stateProvider.hasStorageState && (
+                          <span className="rounded bg-slate-800 px-2 py-1 text-slate-200">Saved session</span>
+                        )}
+                        {tokenValidated && (
+                          <span className="inline-flex items-center gap-1 rounded bg-emerald-500/15 px-2 py-1 text-emerald-300">
+                            <CheckCircle2 className="h-3.5 w-3.5" /> Token validated
+                          </span>
+                        )}
+                      </span>
+                    )}
+                    {guide?.field ? (
+                      <input
+                        type="password"
+                        autoComplete="off"
+                        spellCheck={false}
+                        disabled={stateImportPending}
+                        placeholder={
+                          stateProvider.hasStorageState
+                            ? "Enter a new value to replace the saved session"
+                            : undefined
+                        }
+                        value={stateJson}
+                        onChange={(e) => {
+                          setStateJson(e.target.value);
+                          setTokenValidated(false);
+                        }}
+                        className="w-full rounded-md border border-slate-700 bg-[#0B101B] p-3 font-mono text-sm focus:border-blue-500 focus:outline-none"
+                      />
+                    ) : (
+                      <textarea
+                        rows={10}
+                        spellCheck={false}
+                        disabled={stateImportPending}
+                        value={stateJson}
+                        onChange={(e) => setStateJson(e.target.value)}
+                        className="w-full rounded-md border border-slate-700 bg-[#0B101B] p-3 font-mono text-sm focus:border-blue-500 focus:outline-none"
+                      />
+                    )}
+                  </label>
                 )}
-              </div>
-            </form>
-          </div>
-        );
-      })()}
+
+                {stateImportNote && (
+                  <p
+                    role="status"
+                    className="mt-4 rounded-md border border-slate-700 bg-[#0B101B] p-3 text-sm text-slate-200"
+                  >
+                    {stateImportNote}
+                  </p>
+                )}
+
+                <div className="mt-5 flex flex-wrap items-center justify-end gap-2 border-t border-slate-800 pt-4">
+                  {!importCookies && (
+                    <button
+                      type="button"
+                      onClick={handleDownloadState}
+                      className="mr-auto inline-flex items-center gap-2 px-2 py-2 text-sm text-slate-300 hover:text-white"
+                    >
+                      <Download className="h-4 w-4" /> Export JSON
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={closeGuide}
+                    disabled={stateImportPending}
+                    className="rounded-md px-3 py-2 text-sm text-slate-300 hover:bg-slate-800"
+                  >
+                    Close
+                  </button>
+                  {guide && (
+                    <button
+                      type="button"
+                      disabled={
+                        stateImportPending ||
+                        (stateProvider.id === "deepseek_web" && Boolean(stateJson.trim()) && !tokenValidated)
+                      }
+                      onClick={() => void handleTestChat()}
+                      className="rounded-md border border-blue-500/40 px-3 py-2 text-sm text-blue-200 disabled:opacity-50"
+                    >
+                      {stateProvider.id === "deepseek_web" && stateJson.trim()
+                        ? "Save and test chat"
+                        : "Test chat"}
+                    </button>
+                  )}
+                  {guide?.field && (
+                    <button
+                      type="button"
+                      disabled={
+                        stateImportPending || (!stateJson.trim() && stateProvider.id !== "deepseek_web")
+                      }
+                      onClick={() => void handleImportState(true)}
+                      className="rounded-md border border-blue-500/40 px-3 py-2 text-sm text-blue-200 disabled:opacity-50"
+                    >
+                      {stateProvider.id === "deepseek_web" && !stateJson.trim()
+                        ? "Validate saved token"
+                        : stateProvider.id === "deepseek_web"
+                          ? "Validate & save token"
+                          : "Validate cookies"}
+                    </button>
+                  )}
+                  {canImport && (
+                    <button
+                      type="submit"
+                      disabled={stateImportPending || !stateJson.trim()}
+                      className="inline-flex items-center gap-2 rounded-md bg-blue-600 px-4 py-2 text-sm font-semibold text-white hover:bg-blue-500 disabled:opacity-50"
+                    >
+                      <Upload className="h-4 w-4" />
+                      {stateImportPending ? "Working…" : guide?.field ? "Save session" : "Import JSON"}
+                    </button>
+                  )}
+                </div>
+              </form>
+            </div>
+          );
+        })()}
 
       {/* Selectors & Self-Healing Health Drawer */}
       {selectorDrawerProvider && (
@@ -1534,19 +2022,31 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
             </div>
 
             <div className="flex-1 overflow-y-auto p-5 space-y-5">
-              {(selectorDrawerProvider.state === "CHALLENGE_PAUSED" || selectorDrawerProvider.state === "NEEDS_AUTH") && (
-                <p className="text-sm text-amber-300">Restore the provider session before testing chat selectors.</p>
+              {(selectorDrawerProvider.state === "CHALLENGE_PAUSED" ||
+                selectorDrawerProvider.state === "NEEDS_AUTH") && (
+                <p className="text-sm text-amber-300">
+                  Restore the provider session before testing chat selectors.
+                </p>
               )}
-              {healError && <p role="alert" className="text-sm text-rose-300">{healError}</p>}
+              {healError && (
+                <p role="alert" className="text-sm text-rose-300">
+                  {healError}
+                </p>
+              )}
               {/* Top Action Bar */}
               <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800 bg-[#111827] p-3.5">
                 <div className="text-xs text-slate-300">
-                  Ordered fallback chains (top-to-bottom). Edit 1 locator per line or run self-heal verification.
+                  Ordered fallback chains (top-to-bottom). Edit 1 locator per line or run self-heal
+                  verification.
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
-                    disabled={healingSelectors || selectorDrawerProvider.state === "CHALLENGE_PAUSED" || selectorDrawerProvider.state === "NEEDS_AUTH"}
+                    disabled={
+                      healingSelectors ||
+                      selectorDrawerProvider.state === "CHALLENGE_PAUSED" ||
+                      selectorDrawerProvider.state === "NEEDS_AUTH"
+                    }
                     onClick={() => void handleTestAndHealSelectors()}
                     className="inline-flex items-center gap-1.5 rounded bg-orange-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-orange-500 disabled:opacity-50 whitespace-nowrap cursor-pointer"
                   >
@@ -1674,16 +2174,16 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
                         Proposed Fallback Chain Updates
                       </div>
                       <div className="space-y-1 font-mono text-[11px]">
-                        {(["promptInput", "sendButton", "modelPickerTrigger", "modelOptionList"] as const).map(
-                          (slotKey) => (
-                            <div key={slotKey} className="flex flex-wrap items-baseline gap-2">
-                              <span className="text-cyan-300 w-36 shrink-0">{slotKey}:</span>
-                              <span className="text-emerald-300 break-all">
-                                {healResult.proposedSelectors[slotKey]?.[0] ?? "(unchanged)"}
-                              </span>
-                            </div>
-                          ),
-                        )}
+                        {(
+                          ["promptInput", "sendButton", "modelPickerTrigger", "modelOptionList"] as const
+                        ).map((slotKey) => (
+                          <div key={slotKey} className="flex flex-wrap items-baseline gap-2">
+                            <span className="text-cyan-300 w-36 shrink-0">{slotKey}:</span>
+                            <span className="text-emerald-300 break-all">
+                              {healResult.proposedSelectors[slotKey]?.[0] ?? "(unchanged)"}
+                            </span>
+                          </div>
+                        ))}
                       </div>
                     </div>
                   )}

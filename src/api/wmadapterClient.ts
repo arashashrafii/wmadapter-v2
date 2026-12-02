@@ -7,13 +7,7 @@ export type TosRiskClass = "safe" | "experimental/web";
 export type BrowserDriverMode = "playwright" | "simulated";
 
 export type ProviderReadinessState =
-  | "HEALTHY"
-  | "COOLDOWN"
-  | "CIRCUIT_OPEN"
-  | "NEEDS_AUTH"
-  | "CHALLENGE_PAUSED"
-  | "DOM_DRIFT"
-  | "DISABLED";
+  "HEALTHY" | "COOLDOWN" | "CIRCUIT_OPEN" | "NEEDS_AUTH" | "CHALLENGE_PAUSED" | "DOM_DRIFT" | "DISABLED";
 
 export type CircuitBreakerState = "CLOSED" | "OPEN" | "HALF_OPEN";
 
@@ -75,21 +69,11 @@ export interface ProviderResilience {
   activeRequests: number;
 }
 
-export type ModelCapability =
-  | "coding"
-  | "reasoning"
-  | "research"
-  | "fast"
-  | "vision"
-  | "image_gen";
+export type ModelCapability = "coding" | "reasoning" | "research" | "fast" | "vision" | "image_gen";
 
 export type TaskCategory = ModelCapability;
 
-export type DistributionPolicy =
-  | "least-loaded"
-  | "sticky-spillover"
-  | "round-robin"
-  | "api-first-then-web";
+export type DistributionPolicy = "least-loaded" | "sticky-spillover" | "round-robin" | "api-first-then-web";
 
 export interface DiscoveredModel {
   id: string;
@@ -292,6 +276,34 @@ export interface AdminOverviewResponse {
   hourlyTraffic: HourlyTrafficPoint[];
 }
 
+export interface ApiProxyConfig {
+  enabled: boolean;
+  url: string;
+  username: string;
+  /** True when a password is stored (the value itself is never returned). */
+  hasPassword?: boolean;
+}
+
+export interface ApiProxyResponse {
+  ok: boolean;
+  providerId: string;
+  proxy: ApiProxyConfig;
+}
+
+export interface ApiKeyValidationResult {
+  ok: boolean;
+  providerId: string;
+  keyId?: string;
+  maskedKey?: string;
+  status: number | null;
+  latencyMs: number;
+  reason?: string;
+  message: string;
+  proxy: string;
+  modelCount?: number;
+  sampleModels?: string[];
+}
+
 export interface AdminProvidersResponse {
   providers: AdminProvider[];
   allWebProvidersPaused: boolean;
@@ -331,11 +343,7 @@ export interface ProviderActionResponse {
   doctorChecks?: Array<{ check: string; status: "pass" | "warn" | "fail"; detail: string }>;
 }
 
-export type ComboStrategy =
-  | "priority_fallback"
-  | "round_robin"
-  | "quota_aware"
-  | "sticky_session";
+export type ComboStrategy = "priority_fallback" | "round_robin" | "quota_aware" | "sticky_session";
 
 export interface ComboStep {
   id: string;
@@ -401,12 +409,7 @@ export interface AdminJobsResponse {
 }
 
 export type LogCategory =
-  | "info"
-  | "warning"
-  | "antibot_challenge"
-  | "dom_drift"
-  | "rate_limit_429"
-  | "breaker_tripped";
+  "info" | "warning" | "antibot_challenge" | "dom_drift" | "rate_limit_429" | "breaker_tripped";
 
 export interface GatewayLogEntry {
   id: string;
@@ -481,12 +484,7 @@ export interface ChallengeLinkStreamNotice {
 }
 
 export type TelemetryOutcome =
-  | "success"
-  | "malformed_tool_call"
-  | "rate_limit_429"
-  | "challenge_triggered"
-  | "dom_drift"
-  | "error";
+  "success" | "malformed_tool_call" | "rate_limit_429" | "challenge_triggered" | "dom_drift" | "error";
 
 export interface TelemetryEventRecord {
   id: string;
@@ -548,11 +546,7 @@ export interface FitnessSnapshot {
   }>;
 }
 
-export type EvolutionProposalTier =
-  | "config_tuning"
-  | "prompt_tuning"
-  | "selector_patch"
-  | "code_patch";
+export type EvolutionProposalTier = "config_tuning" | "prompt_tuning" | "selector_patch" | "code_patch";
 
 export interface EvolutionProposalRecord {
   id: string;
@@ -714,10 +708,7 @@ export class WMAdapterClient {
     return this.requestJson<AdminProvidersResponse>("/admin/providers");
   }
 
-  performProviderAction(
-    providerId: string,
-    req: ProviderActionRequest,
-  ): Promise<ProviderActionResponse> {
+  performProviderAction(providerId: string, req: ProviderActionRequest): Promise<ProviderActionResponse> {
     return this.requestJson<ProviderActionResponse>(
       `/admin/providers/${encodeURIComponent(providerId)}/action`,
       { method: "POST", body: JSON.stringify(req) },
@@ -728,10 +719,10 @@ export class WMAdapterClient {
     providerId: string,
     proxy: { enabled: boolean; url: string; username: string; password?: string },
   ): Promise<{ ok: boolean }> {
-    return this.requestJson<{ ok: boolean }>(
-      `/admin/providers/${encodeURIComponent(providerId)}/proxy`,
-      { method: "PUT", body: JSON.stringify(proxy) },
-    );
+    return this.requestJson<{ ok: boolean }>(`/admin/providers/${encodeURIComponent(providerId)}/proxy`, {
+      method: "PUT",
+      body: JSON.stringify(proxy),
+    });
   }
 
   getStorageState(providerId: string): Promise<{ storageStateJson: string }> {
@@ -747,7 +738,13 @@ export class WMAdapterClient {
     );
   }
 
-  importStorageState(providerId: string, state: { storageStateJson: string } | { cookieHeader: string; checkOnly?: boolean } | { sessionToken: string; checkOnly?: boolean }): Promise<{ ok: boolean; verificationNote?: string }> {
+  importStorageState(
+    providerId: string,
+    state:
+      | { storageStateJson: string }
+      | { cookieHeader: string; checkOnly?: boolean }
+      | { sessionToken: string; checkOnly?: boolean },
+  ): Promise<{ ok: boolean; verificationNote?: string }> {
     return this.requestJson<{ ok: boolean; verificationNote?: string }>(
       `/admin/providers/${encodeURIComponent(providerId)}/storage-state`,
       { method: "POST", body: JSON.stringify(state) },
@@ -759,8 +756,36 @@ export class WMAdapterClient {
     baseUrl: string;
     apiKey: string;
     models: string[];
+    proxy?: { enabled: boolean; url: string; username: string; password?: string };
   }): Promise<{ ok: boolean; id: string }> {
     return this.requestJson<{ ok: boolean; id: string }>("/admin/custom-apis", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  getApiProxy(providerId: string): Promise<ApiProxyResponse> {
+    return this.requestJson<ApiProxyResponse>(`/admin/api-proxy/${encodeURIComponent(providerId)}`);
+  }
+
+  updateApiProxy(
+    providerId: string,
+    payload: { enabled: boolean; url: string; username: string; password?: string },
+  ): Promise<ApiProxyResponse> {
+    return this.requestJson<ApiProxyResponse>(`/admin/api-proxy/${encodeURIComponent(providerId)}`, {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  validateApiKey(payload: {
+    providerId: string;
+    keyId?: string;
+    apiKey?: string;
+    customApiId?: string;
+    baseUrl?: string;
+  }): Promise<ApiKeyValidationResult> {
+    return this.requestJson<ApiKeyValidationResult>("/admin/api-keys/validate", {
       method: "POST",
       body: JSON.stringify(payload),
     });
@@ -869,10 +894,7 @@ export class WMAdapterClient {
     });
   }
 
-  toggleModelEnabled(
-    providerId: string,
-    modelId: string,
-  ): Promise<{ ok: boolean; model: DiscoveredModel }> {
+  toggleModelEnabled(providerId: string, modelId: string): Promise<{ ok: boolean; model: DiscoveredModel }> {
     return this.requestJson(
       `/admin/providers/${encodeURIComponent(providerId)}/models/${encodeURIComponent(modelId)}/toggle`,
       { method: "POST" },
@@ -915,10 +937,7 @@ export class WMAdapterClient {
     });
   }
 
-  healProviderSelectors(
-    providerId: string,
-    reason?: string,
-  ): Promise<{ ok: boolean } & HealSelectorsResult> {
+  healProviderSelectors(providerId: string, reason?: string): Promise<{ ok: boolean } & HealSelectorsResult> {
     return this.requestJson(`/admin/providers/${encodeURIComponent(providerId)}/selectors/heal`, {
       method: "POST",
       body: JSON.stringify({ reason }),
@@ -1042,8 +1061,7 @@ export class WMAdapterClient {
         } else if (eventName === "error") {
           handlers.onError?.({
             message: String(parsed.message ?? "Playground stream failed"),
-            challengeUrl:
-              typeof parsed.challengeUrl === "string" ? parsed.challengeUrl : undefined,
+            challengeUrl: typeof parsed.challengeUrl === "string" ? parsed.challengeUrl : undefined,
             domDriftHealReport:
               parsed.domDriftHealReport && typeof parsed.domDriftHealReport === "object"
                 ? (parsed.domDriftHealReport as HealSelectorsResult)
@@ -1135,9 +1153,7 @@ export class WMAdapterClient {
     });
   }
 
-  rollbackSnapshot(
-    snapshotId: string,
-  ): Promise<{ ok: boolean; snapshotId: string; proposalTitle: string }> {
+  rollbackSnapshot(snapshotId: string): Promise<{ ok: boolean; snapshotId: string; proposalTitle: string }> {
     return this.requestJson(`/admin/evolution/rollback/${encodeURIComponent(snapshotId)}`, {
       method: "POST",
     });

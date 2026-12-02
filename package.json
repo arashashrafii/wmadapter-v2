@@ -21,7 +21,7 @@
     "format": "prettier --write .",
     "format:check": "prettier --check .",
     "test": "npm run test:unit",
-    "test:unit": "node --import tsx --test tests/audit-e2e.test.ts tests/humanized-browser.test.ts tests/store-sqlite.test.ts"
+    "test:unit": "node --import tsx --test tests/audit-e2e.test.ts tests/humanized-browser.test.ts tests/store-sqlite.test.ts tests/api-keys.test.ts"
   },
   "repository": {
     "type": "git",
@@ -70,6 +70,7 @@
     "tailwindcss": "^4.3.5",
     "tsx": "^4.23.15",
     "typescript": "^7.0.2",
+    "undici": "^7.30.3",
     "vite": "^8.4.0",
     "ws": "^8.23.1"
   },

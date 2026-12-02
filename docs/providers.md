@@ -141,6 +141,29 @@ Verify the session by sending a chat completion to the selected provider.
 6. **Read**: a new `.ds-markdown` block, or an in-place rewrite of the last one, is
    accepted once the text is stable and the stop control disappeared.
 
+### API provider proxies and key validation
+
+API-key providers can use their own egress proxy (different providers often need
+different exit regions):
+
+1. Open **Providers & Auth → Gemini/Z.ai → Keys** (or **Proxy** on a custom API card).
+2. Enable **Egress proxy**, enter `http://user:pass@host:port` (HTTP/HTTPS CONNECT)
+   and save. The password is encrypted with the same AES-256-GCM envelope.
+3. Every request for that provider now uses the proxy: key validation, model
+   discovery and `/v1` chat calls.
+
+**Validate keys** (`POST /admin/api-keys/validate`):
+
+- With a pasted key (before saving) or `keyId`/`customApiId` for a stored key.
+- The probe is `GET {baseUrl}/models` with `Authorization: Bearer <key>` through
+  the provider proxy, so a 200 proves both the credential and the egress path.
+- The response includes `status`, `latencyMs`, `proxy`, `reason`
+  (`unauthorized` / `forbidden` / `rate_limited` / `proxy_error` / `network_error`
+  / `timeout`) and a human message. Keys are never echoed back.
+
+API providers accept HTTP/HTTPS proxies; browser providers additionally accept
+SOCKS5 through Playwright.
+
 ## 4. Web Tool-Calling Bridge
 
 Browser chat UIs do not natively accept OpenAI's `tools` JSON array. When a coding agent (like OpenCode or OpenClaw) sends tool definitions to a web provider, `injectWebToolBridge()` (`src/server/providersV2.ts`):

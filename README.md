@@ -54,6 +54,12 @@ Free-tier developer APIs (Google AI Studio, Z.ai, NVIDIA NIM, Groq, OpenRouter) 
   Per-provider circuit breakers (`CLOSED` -> `OPEN` -> `HALF_OPEN`), exponential `429` cooldowns + per-model lockouts, consecutive turn-streak caps, serialized concurrency=1 humanized turn jitter, and an instant **Emergency Pause All Web Providers** switch.
 - **Anti-Detect Humanized Browser Turns**
   Every web turn is driven the way a person drives a chat console: a coherent per-profile Chrome fingerprint (UA + Client Hints + locale + timezone + viewport, persisted in `profiles/<provider>/.wmadapter-fingerprint.json`), an init script that removes `navigator.webdriver`, headless plugin gaps and permission quirks, curved pointer paths with hover dwell, key-by-key typing with realistic cadence (`Shift` for shifted keys, `Shift+Enter` for newlines, think-pauses between words), a verified composer write, and `Enter` on a focused composer before any button fallback. Long agent prompts are typed for a stretch and pasted for the remainder. See [Humanized browser turns](#humanized-browser-turns).
+- **API Key Validation & Per-Provider Egress Proxies**
+  Every API-key provider (Gemini pool, Z.ai pool, custom OpenAI-compatible) can route
+  through its own HTTP/SOCKS egress proxy, with encrypted proxy passwords. **Test key**
+  performs one authenticated model-list call through the same proxy path used for chat
+  and reports status, latency, egress and an actionable failure reason — without ever
+  echoing the key.
 - **Human-in-the-Loop Challenge Link Pause & Auto-Resume**
   When a browser session hits a Captcha, Cloudflare Turnstile, or login wall mid-stream, WMAdapter freezes that provider's queue, emits a signed one-time **`/challenge/:token`** URL into the open SSE stream, keeps the HTTP connection alive with keepalive heartbeats, and auto-resumes the exact request once you solve the challenge in the remote WebSocket viewport.
 - **Self-Healing DOM Selector Engine (`DOM_DRIFT` + Network Stream Tap)**
