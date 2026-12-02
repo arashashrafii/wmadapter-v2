@@ -326,6 +326,7 @@ export type ProviderActionType =
   | "reset_breaker"
   | "toggle_enabled"
   | "add_api_key"
+  | "update_api_key"
   | "remove_api_key"
   | "toggle_api_key"
   | "rotate_key"
@@ -341,6 +342,8 @@ export interface ProviderActionRequest {
     rpdLimit?: number;
     assignedModels?: string[];
     antiBot?: AntiBotPolicy;
+    proxy?: { enabled: boolean; url: string; username: string; password?: string };
+    status?: "ACTIVE" | "DISABLED";
   };
 }
 
@@ -791,6 +794,7 @@ export class WMAdapterClient {
     apiKey?: string;
     customApiId?: string;
     baseUrl?: string;
+    proxy?: { enabled: boolean; url: string; username: string; password?: string };
   }): Promise<ApiKeyValidationResult> {
     return this.requestJson<ApiKeyValidationResult>("/admin/api-keys/validate", {
       method: "POST",

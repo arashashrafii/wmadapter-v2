@@ -37,6 +37,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   model" switch that updates every client config at once.
 - Contextual help: a `HelpTip` question-mark control on every page and on the
   non-obvious sections (outcomes, access mode, proxies, backup, combo steps).
+- API key editing: label, RPM/RPD, assigned models, replacement key and status
+  are editable in place from the key drawer (`update_api_key`).
+- Saving an API key now also saves the surrounding egress proxy atomically;
+  testing a key uses the proxy currently shown in the form, even before saving.
 
 ### Changed
 
@@ -54,6 +58,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and saves in one action.
 - DeepSeek health checks could report an AWS WAF / CloudFront interstitial as a
   healthy page, then fail the turn after a wasted click cycle.
+- The provider drawer no longer unmounts during a background refresh, which had
+  discarded an enabled proxy and made it look like the setting reverted.
+- A slow initial proxy load can no longer overwrite a proxy saved moments later.
 - Image generation no longer returns a placeholder 1×1 PNG from a live driver;
   when no verified image flow exists the endpoint returns a clear 503 instead of
   a fake success.

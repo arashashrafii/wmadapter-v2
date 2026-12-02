@@ -101,8 +101,28 @@ export function registerProviderRoutes(app: Express, ctx: AppContext): void {
       const rawKey = String(payload.apiKey ?? "").trim();
       if (!rawKey) throw new HttpError(400, "API key is required");
       const isZai = providerId === "z_ai_api";
+      const proxyInput = payload.proxy as
+        | { enabled?: boolean; url?: string; username?: string; password?: string }
+        | undefined;
+      if (proxyInput?.enabled && proxyInput.url?.trim()) {
+        try {
+          parseProxyUrl(proxyInput.url);
+        } catch (error) {
+          throw new HttpError(400, error instanceof Error ? error.message : "Invalid proxy URL");
+        }
+      }
       store.update((draft) => {
         const targetPool = isZai ? draft.zaiPool : draft.geminiPool;
+        if (proxyInput) {
+          targetPool.proxy = {
+            enabled: Boolean(proxyInput.enabled && proxyInput.url?.trim()),
+            url: proxyInput.enabled ? String(proxyInput.url ?? "").trim() : "",
+            username: String(proxyInput.username ?? "").trim(),
+            encryptedPassword: proxyInput.password?.trim()
+              ? encryptSecret(proxyInput.password.trim())
+              : (targetPool.proxy?.encryptedPassword ?? ""),
+          };
+        }
         targetPool.keys.push(
           buildMaskedKeyRecord(
             String(payload.projectLabel ?? (isZai ? "zai-free-project" : "gemini-project")),
@@ -125,6 +145,39 @@ export function registerProviderRoutes(app: Express, ctx: AppContext): void {
         message: `${isZai ? "Z.ai" : "Gemini"} API key added to pool (encrypted at rest)`,
         discoveredCount: discovery?.discovered.length ?? 0,
       });
+    }
+
+    if (action === "update_api_key" && payload.keyId) {
+      const isZai = providerId === "z_ai_api";
+      const rawKey = String(payload.apiKey ?? "").trim();
+      let changed = false;
+      store.update((draft) => {
+        const pool = isZai ? draft.zaiPool : draft.geminiPool;
+        const target = pool.keys.find((key) => key.id === payload.keyId);
+        if (!target) return;
+        changed = true;
+        if (typeof payload.projectLabel === "string" && payload.projectLabel.trim()) {
+          target.projectLabel = payload.projectLabel.trim();
+        }
+        if (rawKey) {
+          target.encryptedKey = encryptSecret(rawKey);
+          target.maskedKey = maskSecret(rawKey);
+          target.status = "ACTIVE";
+          target.cooldownUntilMs = 0;
+        }
+        if (typeof payload.rpmLimit === "number" && payload.rpmLimit >= 0) target.rpmLimit = payload.rpmLimit;
+        if (typeof payload.rpdLimit === "number" && payload.rpdLimit >= 0) target.rpdLimit = payload.rpdLimit;
+        if (Array.isArray(payload.assignedModels)) {
+          target.assignedModels = (payload.assignedModels as string[]).filter(Boolean);
+        }
+        if (payload.status === "ACTIVE" || payload.status === "DISABLED") {
+          target.status = payload.status;
+          if (payload.status === "ACTIVE") target.cooldownUntilMs = 0;
+        }
+      });
+      if (!changed) throw new HttpError(404, "Unknown API key id.");
+      store.appendLog("info", providerId, "api_key_updated", `Updated details for key ${String(payload.keyId)}`);
+      return res.json({ ok: true, message: "API key updated" });
     }
 
     if (action === "remove_api_key" && payload.keyId) {
@@ -786,9 +839,18 @@ export function registerProviderRoutes(app: Express, ctx: AppContext): void {
     let proxy: StoredProxyConfig | undefined;
     let baseUrl: string | undefined;
 
+    const draftProxy = body.proxy
+      ? {
+          enabled: Boolean(body.proxy.enabled),
+          url: String(body.proxy.url ?? ""),
+          username: String(body.proxy.username ?? ""),
+          encryptedPassword: body.proxy.password ? encryptSecret(String(body.proxy.password)) : "",
+        }
+      : undefined;
+
     if (providerId === "gemini_api" || providerId === "z_ai_api") {
       const pool: StoredApiPool = providerId === "z_ai_api" ? data.zaiPool : data.geminiPool;
-      proxy = pool.proxy;
+      proxy = draftProxy ?? pool.proxy;
       if (!apiKey && body.keyId) {
         const stored = pool.keys.find((k) => k.id === body.keyId);
         if (!stored) throw new HttpError(404, "Unknown key id for this pool.");
@@ -801,14 +863,7 @@ export function registerProviderRoutes(app: Express, ctx: AppContext): void {
       baseUrl = custom?.baseUrl ?? String(body.baseUrl ?? "").trim();
       if (!baseUrl) throw new HttpError(400, "Provide a base URL (or customApiId) to validate.");
       // A draft proxy (with plaintext password) is accepted for pre-save tests.
-      proxy = body.proxy
-        ? {
-            enabled: Boolean(body.proxy.enabled),
-            url: String(body.proxy.url ?? ""),
-            username: String(body.proxy.username ?? ""),
-            encryptedPassword: body.proxy.password ? encryptSecret(String(body.proxy.password)) : "",
-          }
-        : custom?.proxy;
+      proxy = draftProxy ?? custom?.proxy;
       if (!apiKey && custom) {
         apiKey = custom.encryptedApiKey ? decryptSecret(custom.encryptedApiKey) : "";
         maskedKey = custom.maskedKey;

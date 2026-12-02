@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useRef, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -110,6 +110,10 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
     Record<string, NonNullable<ProviderActionResponse["doctorChecks"]>>
   >({});
   const [keyDrawerProviderId, setKeyDrawerProviderId] = useState<string | null>(null);
+  // Snapshot of the provider shown in the drawer. Keeping it independent of the
+  // live props list means a background refresh cannot unmount the drawer and
+  // discard unsaved proxy/key form state.
+  const [keyDrawerSnapshot, setKeyDrawerSnapshot] = useState<AdminProvider | null>(null);
   const [discoveringProviderId, setDiscoveringProviderId] = useState<string | null>(null);
   const [togglingModelKey, setTogglingModelKey] = useState<string | null>(null);
 
@@ -146,6 +150,16 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
   const [apiProxySaving, setApiProxySaving] = useState(false);
   const [keyTestResult, setKeyTestResult] = useState<ApiKeyValidationResult | null>(null);
   const [keyTestPending, setKeyTestPending] = useState<string | null>(null);
+  const [proxyNote, setProxyNote] = useState("");
+  const proxyLoadSeq = useRef(0);
+  const [editingKey, setEditingKey] = useState<{
+    id: string;
+    projectLabel: string;
+    rpmLimit: number;
+    rpdLimit: number;
+    assignedModelsText: string;
+    apiKey: string;
+  } | null>(null);
   const [apiProxyTarget, setApiProxyTarget] = useState<{ id: string; name: string } | null>(null);
 
   // StorageState Import/Export Modal
@@ -176,7 +190,8 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
 
   const safeApis = providers.filter((p) => p.kind === "official_api_pool" || p.kind === "custom_openai_api");
   const browserSessions = providers.filter((p) => p.kind === "browser_session");
-  const keyDrawerProvider = providers.find((p) => p.id === keyDrawerProviderId) ?? null;
+  const keyDrawerProvider =
+    providers.find((p) => p.id === keyDrawerProviderId) ?? keyDrawerSnapshot;
   const selectorDrawerProvider = providers.find((p) => p.id === selectorDrawerProviderId) ?? null;
 
   const handleDoctor = async (providerId: string) => {
@@ -221,6 +236,8 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
 
   const openKeyDrawer = (provider: AdminProvider) => {
     setKeyDrawerProviderId(provider.id);
+    setKeyDrawerSnapshot(provider);
+    setEditingKey(null);
     setNewApiKey("");
     setKeyTestResult(null);
     void loadApiProxy(provider.id);
@@ -254,22 +271,30 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
   };
 
   const loadApiProxy = async (providerId: string) => {
+    const seq = ++proxyLoadSeq.current;
     setKeyTestResult(null);
     setApiProxyPass("");
+    setProxyNote("");
     try {
       const res = await wmadapterClient.getApiProxy(providerId);
+      // Ignore a slow load that resolves after the user already saved a proxy.
+      if (seq !== proxyLoadSeq.current) return;
       setApiProxyEnabled(res.proxy.enabled);
       setApiProxyUrl(res.proxy.url);
       setApiProxyUser(res.proxy.username);
     } catch {
+      if (seq !== proxyLoadSeq.current) return;
       setApiProxyEnabled(false);
       setApiProxyUrl("");
       setApiProxyUser("");
     }
   };
 
-  const handleSaveApiProxy = async (providerId: string) => {
+  const handleSaveApiProxy = async (providerId: string): Promise<boolean> => {
     setApiProxySaving(true);
+    setProxyNote("");
+    // Bump the load sequence: any in-flight initial load must not overwrite this.
+    proxyLoadSeq.current += 1;
     try {
       const res = await wmadapterClient.updateApiProxy(providerId, {
         enabled: apiProxyEnabled,
@@ -277,16 +302,26 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
         username: apiProxyUser.trim(),
         ...(apiProxyPass.trim() ? { password: apiProxyPass.trim() } : {}),
       });
+      setApiProxyEnabled(res.proxy.enabled);
+      setApiProxyUrl(res.proxy.url);
+      setApiProxyUser(res.proxy.username);
       setApiProxyPass("");
+      setProxyNote(
+        res.proxy.enabled
+          ? `Saved — traffic uses ${res.proxy.url}`
+          : "Saved — direct connection (no proxy)",
+      );
+      setKeyDrawerSnapshot((snapshot) => (snapshot ? { ...snapshot } : snapshot));
       onNotify(
         "ok",
         res.proxy.enabled
-          ? `Egress proxy enabled for ${providerId}: ${res.proxy.url}`
+          ? `Egress proxy saved for ${providerId}: ${res.proxy.url}`
           : `Egress proxy disabled for ${providerId} (direct connection)`,
       );
-      await onRefresh();
+      return true;
     } catch (err) {
       onNotify("err", err instanceof Error ? err.message : "Failed to save API proxy");
+      return false;
     } finally {
       setApiProxySaving(false);
     }
@@ -303,7 +338,13 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
     setKeyTestPending(keyId);
     setKeyTestResult(null);
     try {
-      setKeyTestResult(await wmadapterClient.validateApiKey({ providerId, keyId }));
+      setKeyTestResult(
+        await wmadapterClient.validateApiKey({
+          providerId,
+          keyId,
+          proxy: apiProxyPayload(),
+        }),
+      );
     } catch (err) {
       onNotify("err", err instanceof Error ? err.message : "Key validation failed");
     } finally {
@@ -379,9 +420,36 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
           : isZai
             ? ["glm-4.7-flash", "glm-4.5-flash", "glm-4.6v-flash"]
             : ["gemini-4-hydrogen"],
+      // Saving a key also saves the proxy shown above it, so "enabled" never
+      // silently reverts to direct when the drawer is reopened.
+      proxy: apiProxyPayload(),
     });
     setNewProjectLabel("");
     setNewApiKey("");
+    if (apiProxyEnabled) {
+      setProxyNote(`Saved with key — traffic uses ${apiProxyUrl}`);
+    }
+  };
+
+  const handleSaveKeyEdit = async (providerId: string) => {
+    if (!editingKey) return;
+    setKeyTestPending("edit");
+    try {
+      await onProviderAction(providerId, "update_api_key", {
+        keyId: editingKey.id,
+        projectLabel: editingKey.projectLabel,
+        rpmLimit: editingKey.rpmLimit,
+        rpdLimit: editingKey.rpdLimit,
+        assignedModels: editingKey.assignedModelsText
+          .split(",")
+          .map((value) => value.trim())
+          .filter(Boolean),
+        ...(editingKey.apiKey.trim() ? { apiKey: editingKey.apiKey.trim() } : {}),
+      });
+      setEditingKey(null);
+    } finally {
+      setKeyTestPending(null);
+    }
   };
 
   const handleAddCustomApi = async (e: React.FormEvent) => {
@@ -1275,6 +1343,22 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
                       <div className="flex items-center gap-1.5">
                         <button
                           type="button"
+                          onClick={() =>
+                            setEditingKey({
+                              id: k.id,
+                              projectLabel: k.projectLabel,
+                              rpmLimit: k.rpmLimit,
+                              rpdLimit: k.rpdLimit,
+                              assignedModelsText: k.assignedModels.join(", "),
+                              apiKey: "",
+                            })
+                          }
+                          className="rounded border border-slate-700 bg-slate-900 px-2 py-1 text-[11px] text-slate-300 hover:bg-slate-800 cursor-pointer"
+                        >
+                          Edit
+                        </button>
+                        <button
+                          type="button"
                           disabled={keyTestPending === k.id}
                           onClick={() => void handleTestStoredKey(keyDrawerProvider.id, k.id)}
                           className="rounded border border-slate-700 bg-slate-900 px-2 py-1 text-[11px] text-slate-300 hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
@@ -1305,6 +1389,80 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
                         </button>
                       </div>
                     </div>
+                    {editingKey?.id === k.id && (
+                      <div className="mt-2 space-y-2 rounded border border-slate-800 bg-[#0B101B] p-3">
+                        <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                          <label className="text-[11px] text-slate-400">
+                            Label
+                            <input
+                              value={editingKey.projectLabel}
+                              onChange={(event) =>
+                                setEditingKey({ ...editingKey, projectLabel: event.target.value })
+                              }
+                              className="mt-1 w-full rounded border border-slate-700 bg-[#111827] px-2 py-1 text-xs text-slate-100"
+                            />
+                          </label>
+                          <label className="text-[11px] text-slate-400">
+                            RPM
+                            <input
+                              type="number"
+                              value={editingKey.rpmLimit}
+                              onChange={(event) =>
+                                setEditingKey({ ...editingKey, rpmLimit: Number(event.target.value) })
+                              }
+                              className="mt-1 w-full rounded border border-slate-700 bg-[#111827] px-2 py-1 font-mono text-xs text-slate-100"
+                            />
+                          </label>
+                          <label className="text-[11px] text-slate-400">
+                            RPD
+                            <input
+                              type="number"
+                              value={editingKey.rpdLimit}
+                              onChange={(event) =>
+                                setEditingKey({ ...editingKey, rpdLimit: Number(event.target.value) })
+                              }
+                              className="mt-1 w-full rounded border border-slate-700 bg-[#111827] px-2 py-1 font-mono text-xs text-slate-100"
+                            />
+                          </label>
+                        </div>
+                        <label className="block text-[11px] text-slate-400">
+                          Models (comma-separated)
+                          <input
+                            value={editingKey.assignedModelsText}
+                            onChange={(event) =>
+                              setEditingKey({ ...editingKey, assignedModelsText: event.target.value })
+                            }
+                            className="mt-1 w-full rounded border border-slate-700 bg-[#111827] px-2 py-1 font-mono text-xs text-slate-100"
+                          />
+                        </label>
+                        <label className="block text-[11px] text-slate-400">
+                          Replace key (leave blank to keep {k.maskedKey})
+                          <input
+                            type="password"
+                            value={editingKey.apiKey}
+                            onChange={(event) => setEditingKey({ ...editingKey, apiKey: event.target.value })}
+                            className="mt-1 w-full rounded border border-slate-700 bg-[#111827] px-2 py-1 font-mono text-xs text-slate-100"
+                          />
+                        </label>
+                        <div className="flex justify-end gap-2">
+                          <button
+                            type="button"
+                            onClick={() => setEditingKey(null)}
+                            className="rounded border border-slate-700 px-2 py-1 text-[11px] text-slate-300"
+                          >
+                            Cancel
+                          </button>
+                          <button
+                            type="button"
+                            disabled={keyTestPending === "edit"}
+                            onClick={() => void handleSaveKeyEdit(keyDrawerProvider.id)}
+                            className="rounded bg-blue-600 px-2.5 py-1 text-[11px] font-semibold text-white disabled:opacity-50"
+                          >
+                            {keyTestPending === "edit" ? "Saving…" : "Save changes"}
+                          </button>
+                        </div>
+                      </div>
+                    )}
                   </div>
                 ))}
               </div>
@@ -1316,8 +1474,17 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
                       Egress proxy for this provider
                     </div>
                     <p className="mt-1 text-[11px] text-slate-400">
-                      Used for key validation, model discovery and every chat request to this provider.
-                      HTTP/HTTPS CONNECT proxy, for example <code>http://127.0.0.1:8080</code>.
+                      Used for key validation, model discovery and every chat request. Saving a key
+                      below also saves this proxy. HTTP/HTTPS CONNECT, e.g.{" "}
+                      <code>http://127.0.0.1:8080</code>.
+                    </p>
+                    <p className="mt-1 text-[11px]">
+                      <span className={apiProxyEnabled ? "text-emerald-300" : "text-slate-500"}>
+                        {apiProxyEnabled
+                          ? `Enabled — ${apiProxyUrl || "set a URL"}`
+                          : "Direct connection (disabled)"}
+                      </span>
+                      {proxyNote && <span className="ml-2 text-emerald-300">{proxyNote}</span>}
                     </p>
                   </div>
                   <label className="inline-flex items-center gap-1.5 text-xs text-slate-300">
