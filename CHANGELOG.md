@@ -44,6 +44,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Browser providers keep one warm Playwright session per profile and reuse the
+  current chat page across turns (idle timeout 5 min, `WMADAPTER_SESSION_IDLE_MS`),
+  matching the Python v1 runtime. Previously every request launched a new
+  Chromium, navigated to the provider root (creating a new chat) and closed it,
+  and an extra health check launched a second browser first. Challenge/login
+  turns close the warm session so the remote viewport can take the profile.
+
 - `server.ts` is now a thin entrypoint. HTTP features live in
   `src/server/app/routes/*` behind an explicit `AppContext`; WebSocket and
   process bootstrap are separate modules.

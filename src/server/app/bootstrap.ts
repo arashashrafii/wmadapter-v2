@@ -73,7 +73,8 @@ export async function bootstrap(ctx: AppContext, app: Express): Promise<void> {
     clearInterval(evolutionTicker);
     state.clear();
     jobs.clear();
-    // Flushes the SQLite WAL and closes the handle; safe no-op for the JSON store.
+    // Close the warm browser session, then flush the SQLite WAL.
+    void router.getBrowserDriver().shutdown?.();
     store.close?.();
     void closeOutboundAgents();
     server.close(() => process.exit(0));

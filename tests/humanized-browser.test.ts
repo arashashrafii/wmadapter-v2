@@ -194,6 +194,7 @@ test(
   { skip: !hasChrome },
   async () => {
     const callbacks: Array<Record<string, unknown>> = [];
+    let pageLoads = 0;
     const server = http.createServer((req, res) => {
       if (req.url === "/api/v0/__probe" && req.method === "POST") {
         let raw = "";
@@ -210,6 +211,7 @@ test(
         res.end('data: {"v":"OK"}\n\ndata: [DONE]\n\n');
         return;
       }
+      if (req.url === "/" || req.url === "") pageLoads += 1;
       res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
       res.end(MOCK_HTML);
     });
@@ -260,7 +262,8 @@ test(
       };
 
       const driver = new PlaywrightDriver();
-      const health = await driver.checkHealth(provider as never);
+      try {
+        const health = await driver.checkHealth(provider as never);
       assert.equal(health.ok, true, `health should settle on the chat shell (got: ${health.detail})`);
 
       const reply = await driver.infer(
@@ -271,6 +274,17 @@ test(
         true,
       );
       assert.equal(reply.content, "OK");
+      const second = await driver.infer(
+        provider as never,
+        "deepseek-chat",
+        [{ role: "user", content: "Second turn" }],
+        null,
+        true,
+      );
+      assert.equal(second.content, "OK");
+      // One load for checkHealth, one for the first turn; the second turn must
+      // reuse the warm page instead of opening a new Chromium/chat.
+      assert.equal(pageLoads, 2, `expected warm session reuse, saw ${pageLoads} page loads`);
 
       // What the page observed: real key events (not fill()), a curved pointer
       // trail, and the stored userToken restored on the provider origin.
@@ -287,6 +301,9 @@ test(
       assert.ok(Number(probe.mouseMoves) > 10, `expected a pointer trail, got ${probe.mouseMoves} moves`);
       assert.equal(probe.mouseTrusted, true, "pointer events must be trusted");
       assert.equal(probe.tokenRestored, true, "saved userToken must be restored before the app boots");
+      } finally {
+        await driver.shutdown();
+      }
     } finally {
       for (const [key, value] of Object.entries({
         WMADAPTER_DATA_DIR: previousEnv.data,

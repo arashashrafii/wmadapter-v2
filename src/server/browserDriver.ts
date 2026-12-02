@@ -88,6 +88,8 @@ export interface BrowserHealthResult {
 }
 
 export interface BrowserDriver {
+  /** Closes any warm browser session (graceful shutdown). */
+  shutdown?(): Promise<void>;
   readonly mode: BrowserDriverMode;
   checkHealth(cfg: StoredWebProviderConfig): Promise<BrowserHealthResult>;
   discoverModels(cfg: StoredWebProviderConfig): Promise<DiscoveredModelCandidate[]>;
@@ -494,14 +496,59 @@ export class PlaywrightDriver implements BrowserDriver {
   private readonly fallback = new SimulatedBrowserDriver();
   private readonly aiStudioAdapter = new AiStudioWebAdapter();
   private readonly fingerprints = new Map<string, BrowserFingerprint>();
-  private readonly chatTestContexts = new Map<
+  /**
+   * Long-lived browser sessions, one per provider profile.
+   *
+   * The Python v1 adapter kept a single BrowserManager page per provider and
+   * reused it for every conversation. Launching a fresh Chromium and creating a
+   * new chat for every request (the first v2 implementation) produces a burst of
+   * cold page loads, new chat sessions and repeated navigation that a provider
+   * can distinguish from a person. Sessions now stay warm, are serialized per
+   * profile, and expire after an idle period.
+   */
+  private readonly sessions = new Map<
     string,
     {
       context: Record<string, unknown> & { close(): Promise<void> };
+      page: PlaywrightLikePage & {
+        goto: (url: string, opts?: Record<string, unknown>) => Promise<{ status(): number } | null>;
+      };
       fingerprint: string;
       ready: boolean;
+      lastUsedMs: number;
+      idleTimer?: NodeJS.Timeout;
     }
   >();
+
+  private sessionIdleMs(): number {
+    const raw = Number(process.env.WMADAPTER_SESSION_IDLE_MS ?? "");
+    return Number.isFinite(raw) && raw > 0 ? raw : 5 * 60_000;
+  }
+
+  private touchSession(profileDir: string, session: { lastUsedMs: number; idleTimer?: NodeJS.Timeout }): void {
+    session.lastUsedMs = Date.now();
+    if (session.idleTimer) clearTimeout(session.idleTimer);
+    session.idleTimer = setTimeout(() => {
+      const current = this.sessions.get(profileDir);
+      if (current && current.lastUsedMs === session.lastUsedMs) void this.closeSession(profileDir);
+    }, this.sessionIdleMs());
+    session.idleTimer.unref?.();
+  }
+
+  /** Closes one warm session so a one-off browser task can take the profile. */
+  private async closeSession(profileDir: string): Promise<void> {
+    const session = this.sessions.get(profileDir);
+    if (!session) return;
+    this.sessions.delete(profileDir);
+    if (session.idleTimer) clearTimeout(session.idleTimer);
+    await session.context.close().catch(() => {});
+  }
+
+  /** Closes every warm session (graceful shutdown / tests). */
+  async shutdown(): Promise<void> {
+    const dirs = [...this.sessions.keys()];
+    await Promise.all(dirs.map((dir) => this.closeSession(dir)));
+  }
 
   private async loadPlaywright(): Promise<{
     chromium: {
@@ -1189,6 +1236,9 @@ export class PlaywrightDriver implements BrowserDriver {
     if (!pw) {
       return this.fallback.checkHealth(cfg);
     }
+
+    // Free the warm profile so this one-off context can own it.
+    await this.closeSession(cfg.profileDir).catch(() => {});
     try {
       if (!fs.existsSync(cfg.profileDir)) {
         fs.mkdirSync(cfg.profileDir, { recursive: true, mode: 0o700 });
@@ -1343,6 +1393,9 @@ export class PlaywrightDriver implements BrowserDriver {
     if (!pw) {
       return this.fallback.discoverModels(cfg);
     }
+
+    // Free the warm profile so this one-off context can own it.
+    await this.closeSession(cfg.profileDir).catch(() => {});
     try {
       if (!fs.existsSync(cfg.profileDir)) {
         fs.mkdirSync(cfg.profileDir, { recursive: true, mode: 0o700 });
@@ -1439,6 +1492,9 @@ export class PlaywrightDriver implements BrowserDriver {
   async extractInteractiveSnapshot(cfg: StoredWebProviderConfig): Promise<CompactDomSnapshot> {
     const pw = await this.loadPlaywright();
     if (!pw) return this.fallback.extractInteractiveSnapshot(cfg);
+
+    // Free the warm profile so this one-off context can own it.
+    await this.closeSession(cfg.profileDir).catch(() => {});
     try {
       if (!fs.existsSync(cfg.profileDir)) {
         fs.mkdirSync(cfg.profileDir, { recursive: true, mode: 0o700 });
@@ -1477,6 +1533,9 @@ export class PlaywrightDriver implements BrowserDriver {
     if (!pw) {
       return this.fallback.verifySelectors(cfg, selectors, snapshotHint);
     }
+
+    // Free the warm profile so this one-off context can own it.
+    await this.closeSession(cfg.profileDir).catch(() => {});
     try {
       if (!fs.existsSync(cfg.profileDir)) {
         fs.mkdirSync(cfg.profileDir, { recursive: true, mode: 0o700 });
@@ -1570,7 +1629,7 @@ export class PlaywrightDriver implements BrowserDriver {
           messages,
           structuredOutput,
           requireLive,
-          keepTab || this.chatTestContexts.has(cfg.profileDir),
+          keepTab,
         ),
       );
     this.chatTurns.set(cfg.profileDir, turn);
@@ -1594,59 +1653,84 @@ export class PlaywrightDriver implements BrowserDriver {
       if (requireLive) throw new Error("Chrome is unavailable.");
       return this.fallback.infer(cfg, model, messages, structuredOutput);
     }
-    if (!keepTab) {
-      const health = await this.checkHealth(cfg);
-      if (!health.ok && (requireLive || health.challengeType)) {
-        const err = new Error(health.detail) as Error & { challengeType?: string };
-        err.challengeType = health.challengeType ?? undefined;
-        throw err;
-      }
-    }
 
     try {
       const profileDir = cfg.profileDir;
       const fingerprint = JSON.stringify([cfg.encryptedStorageState, cfg.loginUrl, cfg.proxy]);
-      let cached = keepTab ? this.chatTestContexts.get(profileDir) : undefined;
-      if (cached && cached.fingerprint !== fingerprint) {
-        this.chatTestContexts.delete(profileDir);
-        await cached.context.close();
-        cached = undefined;
-      }
       fs.mkdirSync(profileDir, { recursive: true, mode: 0o700 });
-      const context = (cached?.context ??
-        (await pw.chromium.launchPersistentContext(
+
+      let session = this.sessions.get(profileDir);
+      if (session && session.fingerprint !== fingerprint) {
+        await this.closeSession(profileDir);
+        session = undefined;
+      }
+      if (session) {
+        const closed = (session.page as unknown as { isClosed?: () => boolean }).isClosed?.() ?? false;
+        if (closed) {
+          await this.closeSession(profileDir);
+          session = undefined;
+        }
+      }
+
+      const providerOrigin = new URL(cfg.loginUrl).origin;
+      if (!session) {
+        const context = (await pw.chromium.launchPersistentContext(
           profileDir,
           this.buildContextOptions(cfg, true),
-        ))) as Record<string, unknown> & {
-        on: (event: "close", listener: () => void) => void;
-        newPage: () => Promise<Record<string, unknown>>;
-        pages: () => Array<Record<string, unknown>>;
-        addCookies?: (cookies: unknown[]) => Promise<void>;
-        addInitScript: Parameters<PlaywrightDriver["restoreSession"]>[1]["addInitScript"];
-        close: () => Promise<void>;
-      };
-      const newContext = !cached;
-      if (keepTab && newContext) {
-        cached = { context, fingerprint, ready: false };
-        this.chatTestContexts.set(profileDir, cached);
-        context.on("close", () => {
-          if (this.chatTestContexts.get(profileDir)?.context === context)
-            this.chatTestContexts.delete(profileDir);
-        });
-      }
-      try {
-        if (newContext) await this.restoreSession(cfg, context);
-        const existingPage = context.pages()[0];
-        const page = (existingPage ?? (await context.newPage())) as unknown as PlaywrightLikePage & {
+        )) as Record<string, unknown> & {
+          on: (event: "close", listener: () => void) => void;
+          newPage: () => Promise<Record<string, unknown>>;
+          pages: () => Array<Record<string, unknown>>;
+          addCookies?: (cookies: unknown[]) => Promise<void>;
+          addInitScript: Parameters<PlaywrightDriver["restoreSession"]>[1]["addInitScript"];
+          close: () => Promise<void>;
+        };
+        await this.restoreSession(cfg, context);
+        const page = (context.pages()[0] ?? (await context.newPage())) as unknown as PlaywrightLikePage & {
           goto: (url: string, opts?: Record<string, unknown>) => Promise<{ status(): number } | null>;
         };
-        if (!cached?.ready || !existingPage || new URL(page.url()).origin !== new URL(cfg.loginUrl).origin) {
-          const response = await page.goto(cfg.loginUrl, { waitUntil: "domcontentloaded", timeout: 25_000 });
+        session = {
+          context,
+          page,
+          fingerprint,
+          ready: false,
+          lastUsedMs: Date.now(),
+        };
+        this.sessions.set(profileDir, session);
+        context.on("close", () => {
+          if (this.sessions.get(profileDir)?.context === context) this.sessions.delete(profileDir);
+        });
+        const response = await page.goto(cfg.loginUrl, {
+          waitUntil: "domcontentloaded",
+          timeout: 25_000,
+        });
+        const status = response?.status();
+        if (status && status >= 400) throw new Error(`Provider page returned HTTP ${status}.`);
+        session.ready = true;
+      } else {
+        // Warm page: stay on the current conversation. Re-navigating to the root
+        // creates a brand-new chat on every turn, which is a strong automation
+        // signal (and loses the model's conversation context).
+        const currentUrl = session.page.url();
+        let sameOrigin = false;
+        try {
+          sameOrigin = new URL(currentUrl).origin === providerOrigin;
+        } catch {
+          sameOrigin = false;
+        }
+        if (!sameOrigin || currentUrl === "about:blank") {
+          const response = await session.page.goto(cfg.loginUrl, {
+            waitUntil: "domcontentloaded",
+            timeout: 25_000,
+          });
           const status = response?.status();
           if (status && status >= 400) throw new Error(`Provider page returned HTTP ${status}.`);
-          if (cached) cached.ready = true;
         }
+      }
+      this.touchSession(profileDir, session);
+      const page = session.page;
 
+      try {
         if (cfg.id === "ai_studio_web") {
           return await this.aiStudioAdapter.inferOnPlaywrightPage(page, cfg, model, messages);
         }
@@ -1754,7 +1838,8 @@ export class PlaywrightDriver implements BrowserDriver {
           tap.detach();
         }
       } finally {
-        if (!keepTab) await context.close();
+        // The page stays warm for the next turn; idle eviction closes it.
+        this.touchSession(profileDir, session);
       }
     } catch (err) {
       if (err instanceof Error && err.name === "DomDriftError") {
@@ -1768,6 +1853,9 @@ export class PlaywrightDriver implements BrowserDriver {
           type: challengeType,
           detail: err instanceof Error ? err.message : "Challenge detected",
         };
+        // A challenge/login wall needs human interaction; free the profile so
+        // the remote login viewport can open it.
+        await this.closeSession(cfg.profileDir).catch(() => {});
       }
       if (requireLive) throw err;
       if (
@@ -1801,6 +1889,9 @@ export class PlaywrightDriver implements BrowserDriver {
     if (!pw) {
       throw new Error("Playwright is unavailable for live sign-in.");
     }
+
+    // Free the warm profile so this one-off context can own it.
+    await this.closeSession(cfg.profileDir).catch(() => {});
     let closeContext: (() => Promise<void>) | undefined;
     try {
       if (!fs.existsSync(cfg.profileDir)) {
