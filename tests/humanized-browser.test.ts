@@ -91,8 +91,10 @@ test("stealth script is syntactically valid, self-contained, and hides automatio
   const script = buildStealthInitScript(fingerprint);
   assert.ok(!/\b__name\b/.test(script), "injected script must not reference Node-only helpers");
   assert.ok(!/require\(|import\s/.test(script));
-  const fn = new Function(`return ${script}`) as () => void;
-  assert.doesNotThrow(() => fn(), "IIFE body must compile in a plain JS context");
+  // Compile-only: executing it needs a real DOM (Node < 21 has no `navigator`).
+  assert.doesNotThrow(() => {
+    new Function(`return ${script}`);
+  }, "IIFE body must compile in a plain JS context");
   assert.match(script, /webdriver/);
   assert.match(script, /hardwareConcurrency/);
 });
