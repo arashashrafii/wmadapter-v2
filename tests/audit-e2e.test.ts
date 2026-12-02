@@ -103,7 +103,9 @@ test("WMAdapter v2 full end-to-end audit suite", { timeout: 60_000 }, async (t) 
   });
 
   await t.test("1. Auth gating, First-Run Onboarding, & SSRF protections", async () => {
-    const st0 = await fetch(`${baseUrl}/api/auth/status`).then((r) => r.json() as Promise<{ onboardingRequired: boolean; authenticated: boolean }>);
+    const st0 = await fetch(`${baseUrl}/api/auth/status`).then(
+      (r) => r.json() as Promise<{ onboardingRequired: boolean; authenticated: boolean }>,
+    );
     assert.equal(st0.onboardingRequired, true);
     assert.equal(st0.authenticated, false);
 
@@ -157,7 +159,7 @@ test("WMAdapter v2 full end-to-end audit suite", { timeout: 60_000 }, async (t) 
     assert.equal(ssrfRes.status, 400);
   });
 
-  await t.test("2. AES-256-GCM encryption at rest in data/store.json", async () => {
+  await t.test("2. AES-256-GCM encryption at rest in the persistent store", async () => {
     // Save encrypted proxy password too
     const proxyRes = await fetch(`${baseUrl}/admin/providers/deepseek_web/proxy`, {
       method: "PUT",
@@ -171,11 +173,29 @@ test("WMAdapter v2 full end-to-end audit suite", { timeout: 60_000 }, async (t) 
     });
     assert.equal(proxyRes.status, 200);
 
-    const rawStore = fs.readFileSync(path.join(dataDir, "store.json"), "utf8");
-    assert.equal(rawStore.includes("AIzaAuditDummyKey12345678"), false, "Gemini key must not be plaintext on disk");
-    assert.equal(rawStore.includes("zai_audit_dummy_secret_key"), false, "Z.ai key must not be plaintext on disk");
+    // Default store is SQLite (with a WAL sidecar); the JSON store remains a
+    // supported fallback via WMADAPTER_STORE=json.
+    const storeFiles = fs
+      .readdirSync(dataDir)
+      .filter((name) => name === "store.json" || name === "wmadapter.db" || name === "wmadapter.db-wal");
+    assert.ok(storeFiles.length > 0, "a persistent store must exist on disk");
+    const rawStore = storeFiles.map((name) => fs.readFileSync(path.join(dataDir, name), "utf8")).join("\n");
+    assert.equal(
+      rawStore.includes("AIzaAuditDummyKey12345678"),
+      false,
+      "Gemini key must not be plaintext on disk",
+    );
+    assert.equal(
+      rawStore.includes("zai_audit_dummy_secret_key"),
+      false,
+      "Z.ai key must not be plaintext on disk",
+    );
     assert.equal(rawStore.includes(gatewayKey), false, "Gateway key must not be plaintext on disk");
-    assert.equal(rawStore.includes("super-secret-proxy-password"), false, "Proxy password must not be plaintext on disk");
+    assert.equal(
+      rawStore.includes("super-secret-proxy-password"),
+      false,
+      "Proxy password must not be plaintext on disk",
+    );
     assert.ok(rawStore.includes('"v2:'), "Secrets must use v2 AES-256-GCM envelope");
 
     // Disable proxy again so simulated health checks don't confuse
@@ -188,12 +208,43 @@ test("WMAdapter v2 full end-to-end audit suite", { timeout: 60_000 }, async (t) 
 
   await t.test("3. Task Classifier (<1ms) and Category Load Distributor unit verification", async () => {
     const start = performance.now();
-    const c1 = classifyTask({ requestedModel: "auto/smart", messages: [{ role: "user", content: "Fix this TypeScript stack trace: TypeError at src/app.ts:42" }], client: "opencode", endpoint: "chat" });
-    const c2 = classifyTask({ requestedModel: "auto/smart", messages: [{ role: "user", content: "hi" }], client: "generic", endpoint: "chat" });
-    const c3 = classifyTask({ requestedModel: "auto/smart", messages: [{ role: "user", content: "analyze", }], client: "generic", endpoint: "chat", taskHeader: "research" });
-    const c4 = classifyTask({ requestedModel: "auto/vision", messages: [{ role: "user", content: "describe" }], client: "generic", endpoint: "chat" });
-    const c5 = classifyTask({ requestedModel: "auto/smart", messages: [{ role: "user", content: "draw" }], client: "generic", endpoint: "images" });
-    const c6 = classifyTask({ requestedModel: "auto/smart", messages: [{ role: "user", content: "Prove theorem for NP completeness " + "x".repeat(6500) }], client: "generic", endpoint: "chat" });
+    const c1 = classifyTask({
+      requestedModel: "auto/smart",
+      messages: [{ role: "user", content: "Fix this TypeScript stack trace: TypeError at src/app.ts:42" }],
+      client: "opencode",
+      endpoint: "chat",
+    });
+    const c2 = classifyTask({
+      requestedModel: "auto/smart",
+      messages: [{ role: "user", content: "hi" }],
+      client: "generic",
+      endpoint: "chat",
+    });
+    const c3 = classifyTask({
+      requestedModel: "auto/smart",
+      messages: [{ role: "user", content: "analyze" }],
+      client: "generic",
+      endpoint: "chat",
+      taskHeader: "research",
+    });
+    const c4 = classifyTask({
+      requestedModel: "auto/vision",
+      messages: [{ role: "user", content: "describe" }],
+      client: "generic",
+      endpoint: "chat",
+    });
+    const c5 = classifyTask({
+      requestedModel: "auto/smart",
+      messages: [{ role: "user", content: "draw" }],
+      client: "generic",
+      endpoint: "images",
+    });
+    const c6 = classifyTask({
+      requestedModel: "auto/smart",
+      messages: [{ role: "user", content: "Prove theorem for NP completeness " + "x".repeat(6500) }],
+      client: "generic",
+      endpoint: "chat",
+    });
     const elapsed = performance.now() - start;
 
     assert.equal(c1.category, "coding");
@@ -257,101 +308,104 @@ test("WMAdapter v2 full end-to-end audit suite", { timeout: 60_000 }, async (t) 
     }
   });
 
-  await t.test("4. Gateway endpoints (/v1/models, combos, responses, completions, images resilience)", async () => {
-    const modelsRes = await fetch(`${baseUrl}/v1/models`, {
-      headers: { Authorization: `Bearer ${gatewayKey}` },
-    }).then((r) => r.json() as Promise<{ data: Array<{ id: string }> }>);
-    const ids = modelsRes.data.map((m) => m.id);
-    assert.ok(ids.includes("auto/smart"));
-    assert.ok(ids.includes("coding/balanced"));
-    assert.ok(ids.includes("reasoning/deep"));
-    assert.ok(ids.includes("qwen-chat"));
-    assert.ok(ids.includes("glm-4.7-flash"));
+  await t.test(
+    "4. Gateway endpoints (/v1/models, combos, responses, completions, images resilience)",
+    async () => {
+      const modelsRes = await fetch(`${baseUrl}/v1/models`, {
+        headers: { Authorization: `Bearer ${gatewayKey}` },
+      }).then((r) => r.json() as Promise<{ data: Array<{ id: string }> }>);
+      const ids = modelsRes.data.map((m) => m.id);
+      assert.ok(ids.includes("auto/smart"));
+      assert.ok(ids.includes("coding/balanced"));
+      assert.ok(ids.includes("reasoning/deep"));
+      assert.ok(ids.includes("qwen-chat"));
+      assert.ok(ids.includes("glm-4.7-flash"));
 
-    // Disable gemini_api & z_ai_api dummy keys so combo tests route cleanly to simulated web providers without real upstream HTTP 400
-    await fetch(`${baseUrl}/admin/providers/gemini_api/action`, {
-      method: "POST",
-      headers: adminHeaders(),
-      body: JSON.stringify({ action: "toggle_enabled" }),
-    });
-    await fetch(`${baseUrl}/admin/providers/z_ai_api/action`, {
-      method: "POST",
-      headers: adminHeaders(),
-      body: JSON.stringify({ action: "toggle_enabled" }),
-    });
+      // Disable gemini_api & z_ai_api dummy keys so combo tests route cleanly to simulated web providers without real upstream HTTP 400
+      await fetch(`${baseUrl}/admin/providers/gemini_api/action`, {
+        method: "POST",
+        headers: adminHeaders(),
+        body: JSON.stringify({ action: "toggle_enabled" }),
+      });
+      await fetch(`${baseUrl}/admin/providers/z_ai_api/action`, {
+        method: "POST",
+        headers: adminHeaders(),
+        body: JSON.stringify({ action: "toggle_enabled" }),
+      });
 
-    // Test coding/balanced & reasoning/deep combos
-    const chatRes = await fetch(`${baseUrl}/v1/chat/completions`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${gatewayKey}`,
-      },
-      body: JSON.stringify({
-        model: "coding/balanced",
-        messages: [{ role: "user", content: "Return ok" }],
-      }),
-    });
-    assert.equal(chatRes.status, 200);
+      // Test coding/balanced & reasoning/deep combos
+      const chatRes = await fetch(`${baseUrl}/v1/chat/completions`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${gatewayKey}`,
+        },
+        body: JSON.stringify({
+          model: "coding/balanced",
+          messages: [{ role: "user", content: "Return ok" }],
+        }),
+      });
+      assert.equal(chatRes.status, 200);
 
-    const resp1 = await fetch(`${baseUrl}/v1/responses`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${gatewayKey}`,
-      },
-      body: JSON.stringify({
-        model: "reasoning/deep",
-        input: "Explain concurrency",
-      }),
-    }).then((r) => r.json() as Promise<{ id: string; conversation_id: string; output_text: string }>);
-    assert.ok(resp1.id.startsWith("resp_"));
-    assert.ok(resp1.output_text.length > 0);
+      const resp1 = await fetch(`${baseUrl}/v1/responses`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${gatewayKey}`,
+        },
+        body: JSON.stringify({
+          model: "reasoning/deep",
+          input: "Explain concurrency",
+        }),
+      }).then((r) => r.json() as Promise<{ id: string; conversation_id: string; output_text: string }>);
+      assert.ok(resp1.id.startsWith("resp_"));
+      assert.ok(resp1.output_text.length > 0);
 
-    const cmpl = await fetch(`${baseUrl}/v1/completions`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${gatewayKey}`,
-      },
-      body: JSON.stringify({
-        model: "qwen-chat",
-        prompt: "Write hello",
-      }),
-    });
-    assert.equal(cmpl.status, 200);
+      const cmpl = await fetch(`${baseUrl}/v1/completions`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${gatewayKey}`,
+        },
+        body: JSON.stringify({
+          model: "qwen-chat",
+          prompt: "Write hello",
+        }),
+      });
+      assert.equal(cmpl.status, 200);
 
-    // Image generation succeeds when qwen_web healthy, then returns 503 when paused
-    const imgOk = await fetch(`${baseUrl}/v1/images/generations`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${gatewayKey}`,
-      },
-      body: JSON.stringify({ model: "qwen-image-3.0", prompt: "Server rack", size: "1024x1024" }),
-    });
-    assert.equal(imgOk.status, 200);
+      // Image generation succeeds when qwen_web healthy, then returns 503 when paused
+      const imgOk = await fetch(`${baseUrl}/v1/images/generations`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${gatewayKey}`,
+        },
+        body: JSON.stringify({ model: "qwen-image-3.0", prompt: "Server rack", size: "1024x1024" }),
+      });
+      assert.equal(imgOk.status, 200);
 
-    await fetch(`${baseUrl}/admin/providers/qwen_web/action`, {
-      method: "POST",
-      headers: adminHeaders(),
-      body: JSON.stringify({ action: "pause" }),
-    });
-    const imgPaused = await fetch(`${baseUrl}/v1/images/generations`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${gatewayKey}`,
-      },
-      body: JSON.stringify({ model: "qwen-image-3.0", prompt: "Server rack", size: "1024x1024" }),
-    });
-    assert.equal(imgPaused.status, 503);
-    await fetch(`${baseUrl}/admin/providers/qwen_web/action`, {
-      method: "POST",
-      headers: adminHeaders(),
-      body: JSON.stringify({ action: "resume" }),
-    });
-  });
+      await fetch(`${baseUrl}/admin/providers/qwen_web/action`, {
+        method: "POST",
+        headers: adminHeaders(),
+        body: JSON.stringify({ action: "pause" }),
+      });
+      const imgPaused = await fetch(`${baseUrl}/v1/images/generations`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${gatewayKey}`,
+        },
+        body: JSON.stringify({ model: "qwen-image-3.0", prompt: "Server rack", size: "1024x1024" }),
+      });
+      assert.equal(imgPaused.status, 503);
+      await fetch(`${baseUrl}/admin/providers/qwen_web/action`, {
+        method: "POST",
+        headers: adminHeaders(),
+        body: JSON.stringify({ action: "resume" }),
+      });
+    },
+  );
 
   await t.test("5. Async Job 202 + Idempotency-Key deduplication & 409 mismatch", async () => {
     const idemKey = `audit-idem-${Date.now()}`;
@@ -478,7 +532,10 @@ test("WMAdapter v2 full end-to-end audit suite", { timeout: 60_000 }, async (t) 
     }
 
     assert.equal(verifiedChallenge, true, "SSE stream should emit one-time /challenge/:token link");
-    assert.ok(fullSse.includes("reasoning_content"), "Challenge link notice should appear in reasoning_content");
+    assert.ok(
+      fullSse.includes("reasoning_content"),
+      "Challenge link notice should appear in reasoning_content",
+    );
     assert.ok(fullSse.includes("data: [DONE]"), "Held SSE stream should resume and finish with [DONE]");
   });
 
@@ -519,7 +576,12 @@ test("WMAdapter v2 full end-to-end audit suite", { timeout: 60_000 }, async (t) 
         r.json() as Promise<{
           constitution: {
             weights: Record<string, number>;
-            targets: { maxChallengeRatePct: number; minToolSuccessPct: number; targetMedianLatencyMs: number; minSafeApiSharePct: number };
+            targets: {
+              maxChallengeRatePct: number;
+              minToolSuccessPct: number;
+              targetMedianLatencyMs: number;
+              minSafeApiSharePct: number;
+            };
           };
         }>,
     );
@@ -537,14 +599,19 @@ test("WMAdapter v2 full end-to-end audit suite", { timeout: 60_000 }, async (t) 
           },
         },
       }),
-    }).then((r) => r.json() as Promise<{ ok: boolean; constitution: { targets: { minSafeApiSharePct: number } } }>);
+    }).then(
+      (r) => r.json() as Promise<{ ok: boolean; constitution: { targets: { minSafeApiSharePct: number } } }>,
+    );
     assert.equal(constRes.constitution.targets.minSafeApiSharePct, 80);
 
     // Approve Tier-1 selector_patch proposal -> restores deepseek_web health and creates snapshot
-    const approveRes = await fetch(`${baseUrl}/admin/evolution/proposals/${encodeURIComponent(healProposalId)}/approve`, {
-      method: "POST",
-      headers: adminHeaders(),
-    });
+    const approveRes = await fetch(
+      `${baseUrl}/admin/evolution/proposals/${encodeURIComponent(healProposalId)}/approve`,
+      {
+        method: "POST",
+        headers: adminHeaders(),
+      },
+    );
     assert.equal(approveRes.status, 200);
     const approveJson = (await approveRes.json()) as {
       ok: boolean;

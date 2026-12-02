@@ -1,0 +1,714 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+import type { Express } from "express";
+
+import type { AppContext } from "../context";
+import { redact } from "../../../security";
+import { HttpError } from "../../../validation";
+import { decryptSecret, encryptSecret, maskSecret } from "../../crypto";
+import { sanitizeSelectorMap } from "../../browser/selectorHealer";
+import { ZAI_FREE_MODELS } from "../../providersV2";
+import { InvalidDeepSeekTokenError, normalizeDeepSeekUserToken } from "../../deepseekToken";
+import { PlaywrightDriver } from "../../browserDriver";
+import {
+  type AiStudioPlaygroundConfig,
+  buildMaskedKeyRecord,
+  createDefaultAiStudioPlaygroundConfig,
+  createDefaultSelectorProfile,
+  type SelectorSlotKey,
+  type StoredAntiBotConfig,
+  type WebProviderId,
+  WEB_PROVIDER_IDS,
+} from "../../store";
+
+/**
+ * Provider registry endpoints: provider cards, model discovery/toggles,
+ * credential import (DeepSeek userToken, Qwen cookies, storageState), proxy
+ * configuration, selector profiles and diagnostic actions.
+ */
+export function registerProviderRoutes(app: Express, ctx: AppContext): void {
+  const { store, resilience, router: gatewayRouter, startedAtMs } = ctx;
+
+  app.get("/admin/overview", (_req, res) => {
+    const data = store.get();
+    const providers = gatewayRouter.getAllProviderViews();
+    const healthyCount = providers.filter((p) => p.state === "HEALTHY").length;
+    const antiBotAlerts = providers.filter(
+      (p) => p.state === "CHALLENGE_PAUSED" || p.state === "NEEDS_AUTH" || p.state === "DOM_DRIFT",
+    ).length;
+    const domDriftAlerts = providers.filter((p) => p.state === "DOM_DRIFT").length;
+    const totalRequests = providers.reduce((s, p) => s + Number(p.requestsToday || 0), 0);
+    const avgLatencyMs = Math.round(
+      providers.reduce((s, p) => s + Number(p.avgLatencyMs || 0), 0) / Math.max(1, providers.length),
+    );
+    const jobSnap = gatewayRouter.listJobs();
+
+    res.json({
+      gatewayHealth: "ok",
+      gatewayReady: healthyCount > 0,
+      driverMode: gatewayRouter.getBrowserDriver().mode,
+      uptimeSeconds: Math.floor((Date.now() - startedAtMs) / 1000),
+      allWebProvidersPaused: resilience.allWebProvidersPaused,
+      gatewayApiKeyMasked: maskSecret(store.getGatewayApiKeyPlaintext()),
+      kpis: {
+        activeHealthyProviders: healthyCount,
+        totalProviders: providers.length,
+        requestsToday: totalRequests,
+        antiBotAlerts,
+        domDriftAlerts,
+        avgLatencyMs,
+        activeQueueDepth: jobSnap.queuedCount,
+        activeRequests: jobSnap.activeCount,
+      },
+      providers,
+      hourlyTraffic: data.hourlyTraffic,
+    });
+  });
+
+  app.get("/admin/providers", (_req, res) => {
+    res.json({
+      providers: gatewayRouter.getAllProviderViews(),
+      allWebProvidersPaused: resilience.allWebProvidersPaused,
+      driverMode: gatewayRouter.getBrowserDriver().mode,
+    });
+  });
+
+  app.post("/admin/providers/:id/action", async (req, res) => {
+    const providerId = req.params.id;
+    const body = (req.body ?? {}) as { action?: string; payload?: Record<string, unknown> };
+    const action = body.action ?? "run_doctor";
+    const payload = body.payload ?? {};
+
+    const data = store.get();
+
+    if (action === "add_api_key") {
+      const rawKey = String(payload.apiKey ?? "").trim();
+      if (!rawKey) throw new HttpError(400, "API key is required");
+      const isZai = providerId === "z_ai_api";
+      store.update((draft) => {
+        const targetPool = isZai ? draft.zaiPool : draft.geminiPool;
+        targetPool.keys.push(
+          buildMaskedKeyRecord(
+            String(payload.projectLabel ?? (isZai ? "zai-free-project" : "gemini-project")),
+            rawKey,
+            Number(payload.rpmLimit ?? (isZai ? 20 : 15)),
+            Number(payload.rpdLimit ?? (isZai ? 2000 : 1500)),
+            Array.isArray(payload.assignedModels)
+              ? (payload.assignedModels as string[])
+              : isZai
+                ? [...ZAI_FREE_MODELS]
+                : ["gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.6-flash"],
+          ),
+        );
+      });
+      resilience.resumeProvider(providerId);
+      store.appendLog("info", providerId, "api_key_added", `Added project key (${maskSecret(rawKey)})`);
+      const discovery = await gatewayRouter.discovery.discoverForProvider(providerId).catch(() => null);
+      return res.json({
+        ok: true,
+        message: `${isZai ? "Z.ai" : "Gemini"} API key added to pool (encrypted at rest)`,
+        discoveredCount: discovery?.discovered.length ?? 0,
+      });
+    }
+
+    if (action === "remove_api_key" && payload.keyId) {
+      const isZai = providerId === "z_ai_api";
+      store.update((draft) => {
+        if (isZai) {
+          draft.zaiPool.keys = draft.zaiPool.keys.filter((k) => k.id !== payload.keyId);
+        } else {
+          draft.geminiPool.keys = draft.geminiPool.keys.filter((k) => k.id !== payload.keyId);
+        }
+      });
+      store.appendLog("warning", providerId, "api_key_removed", `Removed key ${String(payload.keyId)}`);
+      return res.json({ ok: true, message: "API key removed" });
+    }
+
+    if (action === "toggle_api_key" && payload.keyId) {
+      const isZai = providerId === "z_ai_api";
+      store.update((draft) => {
+        const keys = isZai ? draft.zaiPool.keys : draft.geminiPool.keys;
+        const k = keys.find((x) => x.id === payload.keyId);
+        if (k) {
+          k.status = k.status === "DISABLED" ? "ACTIVE" : "DISABLED";
+          k.cooldownUntilMs = 0;
+        }
+      });
+      return res.json({ ok: true, message: "API key status updated" });
+    }
+
+    if (action === "rotate_key") {
+      const isZai = providerId === "z_ai_api";
+      store.update((draft) => {
+        const keys = isZai ? draft.zaiPool.keys : draft.geminiPool.keys;
+        if (keys.length > 1) {
+          const first = keys.shift();
+          if (first) keys.push(first);
+        }
+      });
+      return res.json({ ok: true, message: "Key priority queue rotated" });
+    }
+
+    if (action === "update_antibot" && payload.antiBot) {
+      if (!WEB_PROVIDER_IDS.includes(providerId as WebProviderId)) {
+        throw new HttpError(404, `Unknown web provider ${providerId}`);
+      }
+      const wpId = providerId as WebProviderId;
+      store.update((draft) => {
+        draft.webProviders[wpId].antiBot = payload.antiBot as StoredAntiBotConfig;
+      });
+      store.appendLog(
+        "info",
+        providerId,
+        "antibot_updated",
+        `Updated anti-bot jitter & turn caps for ${providerId}`,
+      );
+      return res.json({ ok: true, message: "Anti-bot configuration saved" });
+    }
+
+    if (action === "toggle_enabled") {
+      let nowEnabled = true;
+      if (providerId === "gemini_api") {
+        store.update((d) => {
+          d.geminiPool.enabled = !d.geminiPool.enabled;
+          nowEnabled = d.geminiPool.enabled;
+        });
+      } else if (providerId === "z_ai_api") {
+        store.update((d) => {
+          d.zaiPool.enabled = !d.zaiPool.enabled;
+          nowEnabled = d.zaiPool.enabled;
+        });
+      } else if (providerId in data.webProviders) {
+        store.update((d) => {
+          const target = d.webProviders[providerId as WebProviderId];
+          target.enabled = !target.enabled;
+          nowEnabled = target.enabled;
+        });
+      } else {
+        store.update((d) => {
+          const c = d.customApis.find((x) => x.id === providerId);
+          if (c) {
+            c.enabled = !c.enabled;
+            nowEnabled = c.enabled;
+          }
+        });
+      }
+      if (nowEnabled) {
+        resilience.resumeProvider(providerId);
+      }
+      return res.json({
+        ok: true,
+        message: `${nowEnabled ? "Enabled" : "Disabled"} ${providerId}`,
+      });
+    }
+
+    if (action === "pause") {
+      resilience.pauseProvider(providerId);
+      return res.json({ ok: true, message: `Paused ${providerId}` });
+    }
+
+    if (action === "resume" || action === "solve_challenge") {
+      store.update((d) => {
+        if (providerId === "gemini_api") d.geminiPool.enabled = true;
+        else if (providerId === "z_ai_api") d.zaiPool.enabled = true;
+        else if (providerId in d.webProviders) d.webProviders[providerId as WebProviderId].enabled = true;
+        else {
+          const c = d.customApis.find((x) => x.id === providerId);
+          if (c) c.enabled = true;
+        }
+      });
+      resilience.resumeProvider(providerId);
+      return res.json({ ok: true, message: `Resumed ${providerId}` });
+    }
+
+    if (action === "simulate_challenge") {
+      resilience.freezeOnChallenge(
+        providerId,
+        "cloudflare",
+        "Simulated Cloudflare Turnstile challenge — queue frozen cleanly without retrying",
+      );
+      return res.json({ ok: true, message: `Simulated challenge freeze on ${providerId}` });
+    }
+
+    if (action === "reset_breaker") {
+      resilience.resetBreaker(providerId);
+      return res.json({ ok: true, message: `Circuit breaker reset for ${providerId}` });
+    }
+
+    if (action === "run_doctor") {
+      if (WEB_PROVIDER_IDS.includes(providerId as WebProviderId)) {
+        const wp = data.webProviders[providerId as WebProviderId];
+        const check = await gatewayRouter.getBrowserDriver().checkHealth(wp);
+        if (!check.ok && check.challengeType) {
+          resilience.freezeOnChallenge(wp.id, check.challengeType, check.detail);
+        }
+        store.appendLog(check.ok ? "info" : "antibot_challenge", wp.id, "doctor_check", check.detail);
+        const doctorChecks: Array<{ check: string; status: "pass" | "warn" | "fail"; detail: string }> = [
+          { check: "Browser Driver Mode", status: "pass", detail: check.driverMode },
+          {
+            check: "Proxy Route",
+            status: wp.id === "ai_studio_web" && !wp.proxy.enabled ? "warn" : "pass",
+            detail: wp.proxy.enabled ? wp.proxy.url : "Direct VPS egress",
+          },
+          {
+            check: "Session & Challenge Probe",
+            status: check.ok ? "pass" : "fail",
+            detail: check.detail,
+          },
+        ];
+        if (wp.id === "ai_studio_web") {
+          const pg = wp.playgroundConfig ?? createDefaultAiStudioPlaygroundConfig();
+          doctorChecks.push(
+            {
+              check: "Google Browser Hardening",
+              status: "pass",
+              detail: "Persistent profile + AutomationControlled disabled + IsolateOrigins",
+            },
+            {
+              check: "Playground Capabilities",
+              status: "pass",
+              detail: `Search=${pg.enableGoogleSearchGrounding ? "ON" : "OFF"} · URL=${pg.enableUrlContext ? "ON" : "OFF"} · Code=${pg.enableCodeExecution ? "ON" : "OFF"} · Thinking=${pg.thinkingLevel}`,
+            },
+          );
+        }
+        return res.json({
+          ok: check.ok,
+          message: check.detail,
+          doctorChecks,
+        });
+      }
+
+      if (providerId === "gemini_api") {
+        const activeKeys = data.geminiPool.keys.filter((k) => k.status === "ACTIVE").length;
+        return res.json({
+          ok: activeKeys > 0,
+          message:
+            activeKeys > 0
+              ? `Gemini Free Pool ready (${activeKeys} active keys)`
+              : "Add at least one Google AI Studio API key",
+          doctorChecks: [
+            { check: "Endpoint", status: "pass", detail: "generativelanguage.googleapis.com/v1beta/openai" },
+            { check: "Active Keys", status: activeKeys > 0 ? "pass" : "warn", detail: `${activeKeys} keys` },
+          ],
+        });
+      }
+
+      if (providerId === "z_ai_api") {
+        const activeKeys = data.zaiPool.keys.filter((k) => k.status === "ACTIVE").length;
+        return res.json({
+          ok: activeKeys > 0,
+          message:
+            activeKeys > 0
+              ? `Z.ai Official Free Pool ready (${activeKeys} active keys)`
+              : "Add at least one Z.ai API key",
+          doctorChecks: [
+            { check: "Endpoint", status: "pass", detail: "api.z.ai/api/paas/v4" },
+            { check: "Active Keys", status: activeKeys > 0 ? "pass" : "warn", detail: `${activeKeys} keys` },
+          ],
+        });
+      }
+
+      return res.json({
+        ok: true,
+        message: `${providerId} passed diagnostic check`,
+        doctorChecks: [{ check: "OpenAI-Compatible HTTP", status: "pass", detail: "Ready" }],
+      });
+    }
+
+    throw new HttpError(400, `Unsupported action: ${action}`);
+  });
+
+  app.put("/admin/providers/:id/proxy", (req, res) => {
+    const providerId = req.params.id as WebProviderId;
+    const data = store.get();
+    if (!WEB_PROVIDER_IDS.includes(providerId) || !(providerId in data.webProviders)) {
+      throw new HttpError(404, `Unknown browser provider: ${providerId}`);
+    }
+    const body = (req.body ?? {}) as {
+      enabled?: boolean;
+      url?: string;
+      username?: string;
+      password?: string;
+    };
+    const proxyUrl = String(body.url ?? "").trim();
+    if (body.enabled) {
+      try {
+        const parsed = new URL(proxyUrl);
+        if (!["http:", "https:", "socks5:", "socks5h:"].includes(parsed.protocol)) {
+          throw new Error("Unsupported proxy scheme");
+        }
+      } catch {
+        throw new HttpError(400, "Invalid proxy URL (use http://, https://, or socks5://)");
+      }
+    }
+
+    store.update((draft) => {
+      const target = draft.webProviders[providerId].proxy;
+      target.enabled = Boolean(body.enabled);
+      target.url = proxyUrl;
+      target.username = String(body.username ?? "").trim();
+      if (typeof body.password === "string" && body.password.trim()) {
+        target.encryptedPassword = encryptSecret(body.password.trim());
+      } else if (!body.enabled) {
+        target.encryptedPassword = "";
+      }
+    });
+    store.appendLog("info", providerId, "proxy_updated", `Updated VPS proxy config for ${providerId}`);
+    res.json({ ok: true });
+  });
+
+  app.get("/admin/providers/:id/storage-state", (req, res) => {
+    const providerId = req.params.id as WebProviderId;
+    const wp = store.get().webProviders[providerId];
+    if (!wp) throw new HttpError(404, `Unknown browser provider: ${providerId}`);
+    const stateJson = wp.encryptedStorageState ? decryptSecret(wp.encryptedStorageState) : "{}";
+    res.json({ storageStateJson: stateJson });
+  });
+
+  app.post("/admin/providers/:id/storage-state", async (req, res) => {
+    const providerId = req.params.id as WebProviderId;
+    const wp = store.get().webProviders[providerId];
+    if (!wp) throw new HttpError(404, `Unknown browser provider: ${providerId}`);
+    const body = req.body as
+      | { storageStateJson?: string; cookieHeader?: string; sessionToken?: string; checkOnly?: boolean }
+      | undefined;
+    let sessionToken = body?.sessionToken;
+    let checkingSavedToken = false;
+    if (providerId === "deepseek_web" && body?.checkOnly && sessionToken === "") {
+      checkingSavedToken = true;
+      const saved = decryptSecret(wp.encryptedStorageState);
+      const state = saved
+        ? (JSON.parse(saved) as {
+            origins?: Array<{ origin: string; localStorage?: Array<{ name: string; value: string }> }>;
+          })
+        : null;
+      const origin = Array.isArray(state?.origins)
+        ? state.origins.find((entry) => entry?.origin === "https://chat.deepseek.com")
+        : undefined;
+      sessionToken = Array.isArray(origin?.localStorage)
+        ? origin.localStorage.find((entry) => entry?.name === "userToken")?.value
+        : undefined;
+      if (typeof sessionToken !== "string" || !sessionToken.trim())
+        throw new HttpError(400, "No DeepSeek userToken is saved. Paste a token to check it.");
+    }
+    let raw = String(body?.storageStateJson ?? "").trim();
+    if (typeof sessionToken === "string") {
+      if (providerId !== "deepseek_web") {
+        throw new HttpError(400, "Paste the userToken value from DeepSeek Local Storage.");
+      }
+      let storageValue: string;
+      try {
+        storageValue = normalizeDeepSeekUserToken(sessionToken).storageValue;
+      } catch (error) {
+        throw new HttpError(
+          400,
+          error instanceof InvalidDeepSeekTokenError ? error.message : "Invalid DeepSeek userToken.",
+        );
+      }
+      raw = JSON.stringify({
+        cookies: [],
+        origins: [
+          { origin: new URL(wp.loginUrl).origin, localStorage: [{ name: "userToken", value: storageValue }] },
+        ],
+      });
+    } else if (typeof body?.cookieHeader === "string") {
+      const header = body.cookieHeader.trim().replace(/^Cookie:[ \t]*/i, "");
+      if (!header || /[\r\n]/.test(header)) {
+        throw new HttpError(400, "Paste one Cookie request header from the provider.");
+      }
+      const url = new URL("/", wp.loginUrl).href;
+      const cookies = header.split(";").map((pair) => {
+        const match = pair.trim().match(/^([!#$%&'*+.^_`|~0-9A-Za-z-]+)=([^\s;,]*)$/);
+        if (!match) throw new HttpError(400, "Invalid Cookie header. Expected name=value pairs.");
+        return { name: match[1], value: match[2], url, secure: url.startsWith("https:") };
+      });
+      raw = JSON.stringify({ cookies, origins: [] });
+    } else {
+      if (!raw) throw new HttpError(400, "storageStateJson cannot be empty");
+      try {
+        JSON.parse(raw);
+      } catch {
+        throw new HttpError(400, "Invalid JSON in storageStateJson");
+      }
+    }
+    const encryptedStorageState = encryptSecret(raw);
+    if (body?.checkOnly) {
+      if (providerId === "deepseek_web" && typeof sessionToken === "string") {
+        let token = "";
+        try {
+          token = normalizeDeepSeekUserToken(sessionToken).value;
+        } catch (error) {
+          throw new HttpError(
+            400,
+            error instanceof InvalidDeepSeekTokenError ? error.message : "Invalid DeepSeek userToken.",
+          );
+        }
+        try {
+          const response = await fetch("https://chat.deepseek.com/api/v0/users/current", {
+            headers: { Authorization: `Bearer ${token}` },
+            redirect: "error",
+            signal: AbortSignal.timeout(12_000),
+          });
+          if (!response.ok) {
+            throw new HttpError(
+              409,
+              `DeepSeek account check returned HTTP ${response.status}. No session was saved.`,
+            );
+          }
+          const result = (await response.json()) as {
+            code?: number;
+            data?: { biz_code?: number; biz_data?: { token?: string } };
+          };
+          if (result.code !== 0 || result.data?.biz_code !== 0 || !result.data.biz_data?.token) {
+            throw new HttpError(409, "DeepSeek did not accept the session credential. No session was saved.");
+          }
+          res.json({
+            ok: true,
+            saved: checkingSavedToken,
+            verificationNote: checkingSavedToken
+              ? "The DeepSeek token saved for this provider is valid."
+              : "DeepSeek accepted this token. It is not stored yet.",
+          });
+        } catch (error) {
+          if (error instanceof HttpError) throw error;
+          throw new HttpError(502, "Could not reach the DeepSeek account service. No session was saved.");
+        }
+        return;
+      }
+      const driver = gatewayRouter.getBrowserDriver();
+      if (driver.mode !== "playwright")
+        throw new HttpError(503, "Live checking requires Chrome. No session was saved.");
+      const profileDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "wmadapter-session-check-"));
+      try {
+        await driver.infer(
+          { ...wp, profileDir, encryptedStorageState },
+          wp.models[0] ?? wp.id,
+          [{ role: "user", content: "Reply with OK." }],
+          null,
+          true,
+        );
+        res.json({
+          ok: true,
+          verificationNote: "The provider returned a live chat response. The session has not been saved.",
+        });
+      } catch (error) {
+        const message = error instanceof Error ? error.message : "";
+        const detail =
+          /^(Provider page returned HTTP \d+\.|Provider login required|The provider page timed out in Chrome\.|Could not open the provider page in Chrome\.)$/.test(
+            message,
+          )
+            ? message
+            : "The provider did not complete the live chat test.";
+        throw new HttpError(409, `${detail} No session was saved.`);
+      } finally {
+        await fs.promises.rm(profileDir, { recursive: true, force: true }).catch(() => {});
+      }
+      return;
+    }
+    store.update((draft) => {
+      draft.webProviders[providerId].encryptedStorageState = encryptedStorageState;
+    });
+    resilience.resumeProvider(providerId);
+    store.appendLog(
+      "info",
+      providerId,
+      "storage_state_imported",
+      `Encrypted storageState imported for ${providerId}`,
+    );
+    if (typeof sessionToken === "string" || typeof body?.cookieHeader === "string") {
+      res.json({ ok: true, discoveredCount: 0 });
+      return;
+    }
+    const discovery = await gatewayRouter.discovery.discoverForProvider(providerId).catch(() => null);
+    res.json({ ok: true, discoveredCount: discovery?.discovered.length ?? 0 });
+  });
+
+  const activeProviderChatTests = new Set<WebProviderId>();
+
+  app.post("/admin/providers/:id/test-chat", async (req, res) => {
+    const id = req.params.id as WebProviderId;
+    const provider = store.get().webProviders[id];
+    if (!provider || !WEB_PROVIDER_IDS.includes(id)) throw new HttpError(404, "Unknown web provider.");
+    if (!provider.enabled) throw new HttpError(409, "Enable the provider before testing chat.");
+    const driver = gatewayRouter.getBrowserDriver();
+    if (driver.mode !== "playwright") throw new HttpError(503, "Live chat testing requires Chrome.");
+
+    if (activeProviderChatTests.has(id)) throw new HttpError(409, "A chat test is already running.");
+    activeProviderChatTests.add(id);
+    try {
+      const reply = await driver.infer(
+        provider,
+        provider.models[0] ?? provider.id,
+        [{ role: "user", content: "Reply with OK." }],
+        null,
+        true,
+        Boolean(provider.encryptedStorageState),
+      );
+      if (!reply.content?.trim()) throw new Error("Empty provider response.");
+      res.json({ reply: reply.content.slice(0, 500) });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "";
+      const known =
+        /^(Provider page returned HTTP \d+\.|Provider login required|The provider page timed out in Chrome\.|Could not open the provider page in Chrome\.)$/.test(
+          message,
+        );
+      if (!known) {
+        const blocked = /blocked this browser|bot challenge|CloudFront|403/i.test(message);
+        if (blocked) {
+          throw new HttpError(
+            409,
+            "The provider edge blocked this browser. This is a network/IP-level bot check (Cloudflare / AWS WAF), not an expired token: use a residential or rotating proxy for this provider, or open the browser visibly once. The saved token is unchanged.",
+          );
+        }
+        const challenged = (driver as PlaywrightDriver).failedChallenge;
+        if (challenged) {
+          const where =
+            challenged.type === "login_wall" ? "sign in again" : "complete the human verification";
+          throw new HttpError(409, `${challenged.detail} Open the provider page and ${where}.`);
+        }
+      }
+      const detail = known ? message : "The provider did not return a live chat response.";
+      throw new HttpError(409, detail);
+    } finally {
+      activeProviderChatTests.delete(id);
+    }
+  });
+
+  app.post("/admin/providers/:id/discover", async (req, res) => {
+    const providerId = String(req.params.id ?? "").trim();
+    if (!providerId) throw new HttpError(400, "Provider id is required");
+    try {
+      const result = await gatewayRouter.discovery.discoverForProvider(providerId);
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      throw new HttpError(404, err instanceof Error ? err.message : `Discovery failed for ${providerId}`);
+    }
+  });
+
+  app.post("/admin/providers/:id/models/:modelId/toggle", (req, res) => {
+    const providerId = String(req.params.id ?? "").trim();
+    const modelId = String(req.params.modelId ?? "").trim();
+    try {
+      const model = gatewayRouter.discovery.toggleModelEnabled(providerId, modelId);
+      res.json({ ok: true, model });
+    } catch (err) {
+      throw new HttpError(404, err instanceof Error ? err.message : "Model not found");
+    }
+  });
+
+  app.get("/admin/providers/:id/selectors", (req, res) => {
+    const providerId = req.params.id as WebProviderId;
+    if (!WEB_PROVIDER_IDS.includes(providerId)) {
+      throw new HttpError(404, `Unknown browser provider: ${providerId}`);
+    }
+    const wp = store.get().webProviders[providerId];
+    const snap = resilience.getSnapshot(wp.id, true, wp.enabled);
+    res.json({
+      ok: true,
+      providerId,
+      state: snap.state,
+      reasonCode: snap.reasonCode,
+      selectorProfile: wp.selectorProfile,
+      selectorHealMode: store.get().settings.selectorHealMode,
+    });
+  });
+
+  app.put("/admin/providers/:id/selectors", async (req, res) => {
+    const providerId = req.params.id as WebProviderId;
+    if (!WEB_PROVIDER_IDS.includes(providerId)) {
+      throw new HttpError(404, `Unknown browser provider: ${providerId}`);
+    }
+    const body = (req.body ?? {}) as {
+      selectors?: Record<string, unknown>;
+      resetDefaults?: boolean;
+      verify?: boolean;
+    };
+    const wp = store.get().webProviders[providerId];
+    const nextSelectors = body.resetDefaults
+      ? createDefaultSelectorProfile(providerId).selectors
+      : sanitizeSelectorMap(body.selectors ?? {}, wp.selectorProfile.selectors);
+
+    const verifications = body.verify
+      ? await gatewayRouter.getBrowserDriver().verifySelectors(wp, nextSelectors)
+      : [];
+    const nowIso = new Date().toISOString();
+
+    store.update((draft) => {
+      const target = draft.webProviders[providerId];
+      target.selectorProfile = {
+        ...target.selectorProfile,
+        version: (target.selectorProfile.version || 1) + 1,
+        updatedAt: nowIso,
+        ...(body.verify ? { lastVerifiedAt: nowIso } : {}),
+        source: body.resetDefaults ? "default" : "manual",
+        selectors: nextSelectors,
+      };
+    });
+    resilience.clearDomDrift(providerId);
+    store.appendLog(
+      "info",
+      providerId,
+      "selectors_updated",
+      `Updated ${body.resetDefaults ? "default " : ""}DOM selector fallback chains on ${providerId}`,
+    );
+    res.json({
+      ok: true,
+      selectorProfile: store.get().webProviders[providerId].selectorProfile,
+      verifications,
+    });
+  });
+
+  app.post("/admin/providers/:id/selectors/heal", async (req, res) => {
+    const providerId = req.params.id as WebProviderId;
+    if (!WEB_PROVIDER_IDS.includes(providerId)) {
+      throw new HttpError(404, `Unknown browser provider: ${providerId}`);
+    }
+    const body = (req.body ?? {}) as { reason?: string };
+    const result = await gatewayRouter.runHealProviderSelectors(
+      providerId,
+      body.reason || "Operator triggered Test & Heal Selectors",
+      true,
+    );
+    res.json({ ok: true, ...result });
+  });
+
+  app.put("/admin/providers/:id/ai-studio-config", (req, res) => {
+    const providerId = req.params.id;
+    if (providerId !== "ai_studio_web") {
+      throw new HttpError(404, "AI Studio Playground config is only supported for ai_studio_web");
+    }
+    const body = (req.body ?? {}) as Partial<AiStudioPlaygroundConfig>;
+    const validLevels = new Set(["low", "medium", "high"]);
+    if (body.thinkingLevel && !validLevels.has(body.thinkingLevel)) {
+      throw new HttpError(400, "Invalid thinkingLevel (must be low, medium, or high)");
+    }
+
+    store.update((draft) => {
+      const current =
+        draft.webProviders.ai_studio_web.playgroundConfig ?? createDefaultAiStudioPlaygroundConfig();
+      draft.webProviders.ai_studio_web.playgroundConfig = {
+        enableGoogleSearchGrounding:
+          typeof body.enableGoogleSearchGrounding === "boolean"
+            ? body.enableGoogleSearchGrounding
+            : current.enableGoogleSearchGrounding,
+        enableUrlContext:
+          typeof body.enableUrlContext === "boolean" ? body.enableUrlContext : current.enableUrlContext,
+        enableCodeExecution:
+          typeof body.enableCodeExecution === "boolean"
+            ? body.enableCodeExecution
+            : current.enableCodeExecution,
+        thinkingLevel: body.thinkingLevel ?? current.thinkingLevel,
+      };
+    });
+    const saved = store.get().webProviders.ai_studio_web.playgroundConfig!;
+    store.appendLog(
+      "info",
+      "ai_studio_web",
+      "ai_studio_config_updated",
+      `Updated AI Studio Playground flags (Search=${saved.enableGoogleSearchGrounding}, UrlContext=${saved.enableUrlContext}, CodeExec=${saved.enableCodeExecution}, Thinking=${saved.thinkingLevel})`,
+    );
+    res.json({ ok: true, playgroundConfig: saved });
+  });
+}

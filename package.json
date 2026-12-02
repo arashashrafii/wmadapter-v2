@@ -1,8 +1,11 @@
 {
-  "name": "wmadapter",
-  "version": "1.0.0",
-  "description": "Web Model Adapter is a local OpenAI-compatible gateway for authenticated DeepSeek Web and Qwen Web sessions. It drives provider web pages through a user-owned browser profile and exposes the verified HTTP boundary to OpenCode, Hermes, OpenClaw, and compatible clients. It does not use the paid DeepSeek API.",
+  "name": "wmadapter-v2",
+  "version": "2.0.0",
+  "description": "Self-hosted OpenAI-compatible gateway that unifies official free-tier API pools with humanized Playwright browser sessions (DeepSeek Web, Qwen Web, Z.ai Web, Google AI Studio).",
   "main": "dist/server.js",
+  "bin": {
+    "wmadapter-v2": "bin/wmadapter.mjs"
+  },
   "directories": {
     "doc": "docs",
     "test": "tests"
@@ -11,24 +14,42 @@
     "dev": "tsx server.ts",
     "build": "vite build && tsc",
     "start": "NODE_ENV=production node dist/server.js",
-    "lint": "tsc --noEmit && tsc -p tsconfig.client.json --noEmit",
-    "test": "playwright test"
+    "start:product": "node bin/wmadapter.mjs serve",
+    "start:test": "node bin/wmadapter.mjs serve --test",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.client.json --noEmit",
+    "lint": "npm run typecheck",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "test": "npm run test:unit",
+    "test:unit": "node --import tsx --test tests/audit-e2e.test.ts tests/humanized-browser.test.ts tests/store-sqlite.test.ts"
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/arashashrafii/wmadapter.git"
+    "url": "git+https://github.com/arashashrafii/wmadapter-v2.git"
   },
-  "keywords": [],
-  "author": "",
-  "license": "ISC",
+  "keywords": [
+    "openai-compatible",
+    "gateway",
+    "playwright",
+    "llm",
+    "deepseek",
+    "qwen",
+    "z-ai",
+    "browser-automation",
+    "ai-agents",
+    "typescript"
+  ],
+  "author": "Arash Ashrafi",
+  "license": "MIT",
   "type": "commonjs",
   "bugs": {
-    "url": "https://github.com/arashashrafii/wmadapter/issues"
+    "url": "https://github.com/arashashrafii/wmadapter-v2/issues"
   },
-  "homepage": "https://github.com/arashashrafii/wmadapter#readme",
+  "homepage": "https://github.com/arashashrafii/wmadapter-v2#readme",
   "devDependencies": {
-    "@playwright/test": "^1.63.0",
-    "@types/node": "^26.4.1"
+    "@types/node": "^26.4.1",
+    "playwright": "^1.65.1",
+    "prettier": "^3.10.1"
   },
   "dependencies": {
     "@tailwindcss/vite": "^4.3.5",
@@ -51,5 +72,17 @@
     "typescript": "^7.0.2",
     "vite": "^8.4.0",
     "ws": "^8.23.1"
-  }
+  },
+  "engines": {
+    "node": ">=20.19.0"
+  },
+  "files": [
+    "dist",
+    "bin",
+    "src",
+    "docs",
+    "README.md",
+    "LICENSE",
+    "CHANGELOG.md"
+  ]
 }

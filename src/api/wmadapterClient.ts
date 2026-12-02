@@ -740,10 +740,17 @@ export class WMAdapterClient {
     );
   }
 
-  importStorageState(providerId: string, storageStateJson: string): Promise<{ ok: boolean }> {
-    return this.requestJson<{ ok: boolean }>(
+  testProviderChat(providerId: string): Promise<{ reply: string }> {
+    return this.requestJson<{ reply: string }>(
+      `/admin/providers/${encodeURIComponent(providerId)}/test-chat`,
+      { method: "POST" },
+    );
+  }
+
+  importStorageState(providerId: string, state: { storageStateJson: string } | { cookieHeader: string; checkOnly?: boolean } | { sessionToken: string; checkOnly?: boolean }): Promise<{ ok: boolean; verificationNote?: string }> {
+    return this.requestJson<{ ok: boolean; verificationNote?: string }>(
       `/admin/providers/${encodeURIComponent(providerId)}/storage-state`,
-      { method: "POST", body: JSON.stringify({ storageStateJson }) },
+      { method: "POST", body: JSON.stringify(state) },
     );
   }
 

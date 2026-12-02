@@ -1,14 +1,12 @@
 import React, { useState } from "react";
 import { ArrowRight, Cpu, Lock, ShieldCheck } from "lucide-react";
-import { type BrowserDriverMode, wmadapterClient } from "../api/wmadapterClient";
+import { wmadapterClient } from "../api/wmadapterClient";
 
 interface OnboardingWizardProps {
-  driverMode: BrowserDriverMode;
   onComplete: () => Promise<void>;
 }
 
 export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
-  driverMode,
   onComplete,
 }) => {
   const [password, setPassword] = useState("");
@@ -51,16 +49,8 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
             </div>
             <div>
               <h1 className="text-base font-bold text-slate-100">
-                WMAdapter v2 — Set Dashboard Password
+                Create an admin password
               </h1>
-              <p className="text-xs text-slate-400">
-                First-Run Setup · Driver:{" "}
-                <span className="font-mono text-cyan-300">
-                  {driverMode === "simulated"
-                    ? "Sandbox Simulation Mode"
-                    : "Playwright Live Browser"}
-                </span>
-              </p>
             </div>
           </div>
         </div>

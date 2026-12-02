@@ -1,10 +1,11 @@
+import { HttpError } from "../validation";
 import crypto from "node:crypto";
 import type { ChatRequest, ProviderResult, StructuredOutputSpec } from "../contract";
 import {
   type HealSelectorsResult,
   SelectorHealerService,
 } from "./browser/selectorHealer";
-import type { BrowserDriver } from "./browserDriver";
+import { type BrowserDriver, PlaywrightDriver } from "./browserDriver";
 import { ModelDiscoveryService } from "./discovery/modelDiscovery";
 import { EvolutionProposalEngine } from "./evolution/proposalEngine";
 import { TelemetryCollector } from "./evolution/telemetryCollector";
@@ -105,7 +106,10 @@ export interface FallbackHopTrace {
     | "skipped_no_keys"
     | "failed_429"
     | "failed_dom_drift"
-    | "failed_error";
+    | "failed_error"
+    | "needs_auth"
+    | "challenge_paused"
+    | "dom_drift";
   latencyMs: number;
   detail?: string;
 }
@@ -1166,6 +1170,49 @@ export class SmartGatewayRouter {
             latencyMs,
             detail: err.message,
           });
+        } else if (
+          err instanceof Error &&
+          err.message.startsWith("Provider login required") &&
+          this.driver instanceof PlaywrightDriver
+        ) {
+          // The saved DeepSeek userToken expires or is revoked upstream. Pause
+          // the provider in NEEDS_AUTH instead of retrying it every turn.
+          this.resilience.freezeOnChallenge(
+            webCfg.id,
+            "login_wall",
+            `${webCfg.name} needs a fresh session: the saved token is no longer accepted.`,
+          );
+          hops.push({
+            providerId: webCfg.id,
+            modelId: step.modelId,
+            outcome: "needs_auth",
+            latencyMs,
+            detail: err.message,
+          });
+        } else if (
+          err instanceof Error &&
+          (err as { challengeType?: string }).challengeType &&
+          !(err instanceof DomDriftError)
+        ) {
+          const type = (err as { challengeType?: "cloudflare" | "captcha" | "login_wall" }).challengeType ?? "captcha";
+          this.resilience.freezeOnChallenge(webCfg.id, type, err.message);
+          hops.push({
+            providerId: webCfg.id,
+            modelId: step.modelId,
+            outcome: "challenge_paused",
+            latencyMs,
+            detail: err.message,
+          });
+        } else if (this.driver instanceof PlaywrightDriver && this.driver.lastDomDrift) {
+          const drift = this.driver.lastDomDrift;
+          this.resilience.markDomDrift(webCfg.id, drift.reason);
+          hops.push({
+            providerId: webCfg.id,
+            modelId: step.modelId,
+            outcome: "dom_drift",
+            latencyMs,
+            detail: drift.reason,
+          });
         } else {
           this.telemetry.record({
             outcome: "error",
@@ -1315,12 +1362,22 @@ export class SmartGatewayRouter {
   async runHealProviderSelectors(
     providerId: WebProviderId,
     reason?: string,
+    manual = false,
   ): Promise<HealSelectorsResult> {
     const wp = this.store.get().webProviders[providerId];
     if (!wp) {
       throw new Error(`Unknown web provider: ${providerId}`);
     }
+    if (manual) {
+      const { state } = this.resilience.getSnapshot(wp.id, true, wp.enabled);
+      if (state === "CHALLENGE_PAUSED" || state === "NEEDS_AUTH") {
+        throw new HttpError(409, "Restore the provider session before testing chat selectors.");
+      }
+    }
     const snapshot = await this.driver.extractInteractiveSnapshot(wp);
+    if (manual && snapshot.nodes.length === 0) {
+      throw new HttpError(409, "No interactive elements were found. Check that the provider chat opens before testing selectors.");
+    }
     return this.selectorHealer.healProviderSelectors({
       providerId,
       snapshot,

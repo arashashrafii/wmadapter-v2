@@ -72,6 +72,25 @@ export interface ResponseTapHandle {
   detach: () => void;
 }
 
+/** One resolved UI anchor: a selector plus the element's viewport box. */
+export interface AnchorInfo {
+  selector: string;
+  box: { x: number; y: number; width: number; height: number } | null;
+}
+
+export interface AnchorLocator {
+  count: () => Promise<number>;
+  first: () => {
+    isVisible: (opts?: Record<string, unknown>) => Promise<boolean>;
+    isEnabled: (opts?: Record<string, unknown>) => Promise<boolean>;
+    click: (opts?: Record<string, unknown>) => Promise<void>;
+    fill: (val: string, opts?: Record<string, unknown>) => Promise<void>;
+    innerText: (opts?: Record<string, unknown>) => Promise<string>;
+    boundingBox?: () => Promise<{ x: number; y: number; width: number; height: number } | null>;
+    press?: (key: string) => Promise<void>;
+  };
+}
+
 /**
  * Extracts strictly sanitized interactive DOM nodes (<= 4000 bytes).
  * Never reads cookies, localStorage, hidden tokens, or password/textarea values.
@@ -149,6 +168,7 @@ export function attachResponseInterceptor(
 ): ResponseTapHandle {
   let latestText: string | null = null;
   let resolver: ((text: string | null) => void) | null = null;
+  const waiters = new Set<(text: string) => void>();
 
   const urlMatcher = (url: string): boolean => {
     const u = url.toLowerCase();
@@ -170,17 +190,25 @@ export function attachResponseInterceptor(
     // Handle SSE stream bodies ("data: {...}")
     if (trimmed.includes("data:")) {
       const chunks: string[] = [];
+      let sawFinish = false;
       for (const line of trimmed.split("\n")) {
         const l = line.trim();
         if (!l.startsWith("data:")) continue;
         const payload = l.slice(5).trim();
-        if (!payload || payload === "[DONE]") continue;
+        if (!payload || payload === "[DONE]") {
+          sawFinish = true;
+          continue;
+        }
         try {
           const obj = JSON.parse(payload) as {
-            choices?: Array<{ delta?: { content?: string }; message?: { content?: string } }>;
-            candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+            choices?: Array<{ delta?: { content?: string }; message?: { content?: string }; finish_reason?: string | null }>;
+            candidates?: Array<{ content?: { parts?: Array<{ text?: string }> }; finishReason?: string }>;
+            type?: string;
             v?: string;
           };
+          if (obj.type === "close" || obj.type === "error") sawFinish = true;
+          if (obj.choices?.[0]?.finish_reason) sawFinish = true;
+          if (obj.candidates?.[0]?.finishReason) sawFinish = true;
           const c =
             obj.choices?.[0]?.delta?.content ??
             obj.choices?.[0]?.message?.content ??
@@ -191,7 +219,10 @@ export function attachResponseInterceptor(
           // ignore partial JSON frame
         }
       }
-      if (chunks.length > 0) return chunks.join("");
+      // A streaming body whose last frame never finished is a partial answer;
+      // let the caller wait for the complete response instead of truncating.
+      if (chunks.length > 0 && (sawFinish || chunks.length > 1)) return chunks.join("");
+      return null;
     }
 
     // Handle single JSON response
@@ -228,6 +259,8 @@ export function attachResponseInterceptor(
       const parsed = extractContentFromBody(body);
       if (parsed) {
         latestText = parsed;
+        for (const waiter of waiters) waiter(parsed);
+        waiters.clear();
         if (resolver) {
           const r = resolver;
           resolver = null;
@@ -246,14 +279,19 @@ export function attachResponseInterceptor(
     waitForText: (timeoutMs: number) => {
       if (latestText) return Promise.resolve(latestText);
       return new Promise((resolve) => {
-        const timer = setTimeout(() => {
-          resolver = null;
-          resolve(latestText);
-        }, timeoutMs);
-        resolver = (val) => {
+        let settled = false;
+        const finish = (value: string | null) => {
+          if (settled) return;
+          settled = true;
           clearTimeout(timer);
-          resolve(val);
+          waiters.delete(onReady);
+          resolver = null;
+          resolve(value);
         };
+        const onReady = (value: string) => finish(value);
+        const timer = setTimeout(() => finish(latestText), timeoutMs);
+        waiters.add(onReady);
+        resolver = (value) => finish(value);
       });
     },
     detach: () => {
@@ -275,26 +313,105 @@ export async function resolveFallbackChain(
   challengeSelectors: string[],
   timeoutMs = 2500,
 ): Promise<{ selector: string }> {
+  return resolveVisibleAnchor(page, providerId, slot, selectors, challengeSelectors, timeoutMs);
+}
+
+/** Every selector that currently matches a VISIBLE element (fallback order kept). */
+export async function findVisibleAnchors(page: PlaywrightLikePage, selectors: string[]): Promise<string[]> {
+  const found: string[] = [];
+  for (const sel of selectors) {
+    try {
+      const loc = (page.locator(sel) as unknown as AnchorLocator);
+      if ((await loc.count()) > 0 && (await loc.first().isVisible().catch(() => false))) {
+        found.push(sel);
+      }
+    } catch {
+      // Unsupported selector shape; skip it.
+    }
+  }
+  return found;
+}
+
+export interface FindAnchorOptions {
+  /** Wait for an enabled element (send buttons disable while streaming). */
+  requireEnabled?: boolean;
+  /** Try the fallback chain in reverse so the newest/innermost match wins. */
+  preferLast?: boolean;
+  /** Poll budget for elements that render asynchronously. */
+  timeoutMs?: number;
+}
+
+/**
+ * Like resolveFallbackChain but returns the full anchor including its box so the
+ * caller can drive it with human pointer events instead of `locator.click()`.
+ */
+export async function findVisibleAnchor(
+  page: PlaywrightLikePage,
+  providerId: WebProviderId,
+  slot: SelectorSlotKey,
+  selectors: string[],
+  challengeSelectors: string[],
+  opts: FindAnchorOptions = {},
+): Promise<AnchorInfo> {
+  const timeoutMs = opts.timeoutMs ?? 2500;
+  const order = opts.preferLast ? [...selectors].reverse() : selectors;
   const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    for (const sel of selectors) {
+  do {
+    for (const sel of order) {
       try {
-        const loc = page.locator(sel);
-        const cnt = await loc.count();
-        if (cnt > 0) {
-          const vis = await loc.first().isVisible().catch(() => false);
-          if (vis) {
-            return { selector: sel };
-          }
-        }
+        const loc = page.locator(sel) as unknown as AnchorLocator;
+        if ((await loc.count()) === 0) continue;
+        const first = loc.first();
+        if (!(await first.isVisible().catch(() => false))) continue;
+        if (opts.requireEnabled && !(await first.isEnabled().catch(() => false))) continue;
+        const box = await first.boundingBox?.().catch(() => null);
+        return { selector: sel, box: box ?? null };
       } catch {
         // try next selector in chain
       }
     }
+    if (Date.now() >= deadline) break;
     await new Promise((r) => setTimeout(r, 200));
-  }
+  } while (true);
 
-  // Check if a challenge/Captcha/login indicator is actually blocking the UI
+  await assertNoChallenge(page, providerId, slot, challengeSelectors, order.length);
+  throw new DomDriftError(
+    providerId,
+    slot,
+    order,
+    `UI anchor '${slot}' failed across ${order.length} fallback selectors without any challenge indicator`,
+  );
+}
+
+/** Throws a challenge-typed error when a captcha/login indicator is visible. */
+export async function assertNoVisibleChallenge(
+  page: PlaywrightLikePage,
+  providerId: WebProviderId,
+  slot: SelectorSlotKey,
+  challengeSelectors: string[],
+): Promise<void> {
+  return assertNoChallenge(page, providerId, slot, challengeSelectors, challengeSelectors.length);
+}
+
+export async function resolveVisibleAnchor(
+  page: PlaywrightLikePage,
+  providerId: WebProviderId,
+  slot: SelectorSlotKey,
+  selectors: string[],
+  challengeSelectors: string[],
+  timeoutMs = 2500,
+  opts: FindAnchorOptions = {},
+): Promise<AnchorInfo> {
+  return findVisibleAnchor(page, providerId, slot, selectors, challengeSelectors, { ...opts, timeoutMs });
+}
+
+async function assertNoChallenge(
+  page: PlaywrightLikePage,
+  _providerId: WebProviderId,
+  _slot: SelectorSlotKey,
+  challengeSelectors: string[],
+  _count: number,
+): Promise<void> {
   for (const cSel of challengeSelectors) {
     try {
       const cnt = await page.locator(cSel).count();
@@ -309,13 +426,17 @@ export async function resolveFallbackChain(
       if ((e as { challengeType?: string })?.challengeType) throw e;
     }
   }
+}
 
-  throw new DomDriftError(
-    providerId,
-    slot,
-    selectors,
-    `UI anchor '${slot}' failed across ${selectors.length} fallback selectors without any challenge indicator`,
-  );
+/** True when the provider shows a password field (not signed in). */
+export async function pageLooksLikeLoginWall(page: PlaywrightLikePage, providerId: WebProviderId): Promise<boolean> {
+  try {
+    const loc = page.locator('input[type="password"]');
+    if ((await loc.count()) === 0) return false;
+    return await (loc as unknown as AnchorLocator).first().isVisible().catch(() => false);
+  } catch {
+    return false;
+  }
 }
 
 export function sanitizeSelectorChain(input: unknown): string[] {

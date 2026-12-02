@@ -13,7 +13,6 @@ import {
   PanelLeftOpen,
   PauseOctagon,
   PlayCircle,
-  Radio,
   ScrollText,
   Server,
   ShieldAlert,
@@ -65,11 +64,35 @@ const NAV_ITEMS: Array<{ id: NavTab; label: string; icon: React.FC<{ className?:
   { id: "logs", label: "Logs & Settings", icon: ScrollText },
 ];
 
+function tabPath(tab: NavTab): string {
+  return tab === "overview" ? "/" : `/${tab}`;
+}
+
+function tabFromUrl(): NavTab {
+  const path = window.location.pathname.replace(/^\/+|\/+$/g, "");
+  return NAV_ITEMS.find((item) => item.id === path)?.id ?? "overview";
+}
+
 export const App: React.FC = () => {
   const [authStatus, setAuthStatus] = useState<AuthStatusResponse | null>(null);
   const [authChecked, setAuthChecked] = useState(false);
 
-  const [activeTab, setActiveTab] = useState<NavTab>("overview");
+  const [activeTab, setActiveTabState] = useState<NavTab>(tabFromUrl);
+  const setActiveTab = useCallback((tab: NavTab) => {
+    const path = tabPath(tab);
+    if (location.pathname !== path) history.pushState(null, "", path);
+    setActiveTabState(tab);
+  }, []);
+  useEffect(() => {
+    const onPopState = () => setActiveTabState(tabFromUrl());
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, []);
+  const followTabLink = (event: React.MouseEvent<HTMLAnchorElement>, tab: NavTab) => {
+    if (event.button !== 0 || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
+    setActiveTab(tab);
+    event.preventDefault();
+  };
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
@@ -158,12 +181,19 @@ export const App: React.FC = () => {
   }, [authStatus?.authenticated, fetchAll]);
 
   useEffect(() => {
-    if (!authStatus?.authenticated) return;
+    if (!authStatus?.authenticated || remoteAuthProvider) return;
     const timer = window.setInterval(() => {
       void fetchAll();
     }, 3000);
     return () => window.clearInterval(timer);
-  }, [authStatus?.authenticated, fetchAll]);
+  }, [authStatus?.authenticated, fetchAll, remoteAuthProvider]);
+
+  const closeRemoteAuth = useCallback(() => setRemoteAuthProvider(null), []);
+  const handleRemoteSessionSaved = useCallback(async () => {
+    if (!remoteAuthProvider) return;
+    notify("ok", `Saved browser session for ${remoteAuthProvider.name}`);
+    await fetchAll();
+  }, [fetchAll, notify, remoteAuthProvider]);
 
   const handleProviderAction = async (
     providerId: string,
@@ -283,7 +313,7 @@ export const App: React.FC = () => {
   if (!authChecked) {
     return (
       <div className="min-h-screen bg-[#080B12] text-slate-300 flex items-center justify-center text-xs font-mono">
-        Connecting to WMAdapter v2 Control Plane...
+        Connecting to WMAdapter V2 Control Plane...
       </div>
     );
   }
@@ -291,7 +321,6 @@ export const App: React.FC = () => {
   if (authStatus?.onboardingRequired) {
     return (
       <OnboardingWizard
-        driverMode={authStatus.driverMode}
         onComplete={async () => {
           await checkAuth();
         }}
@@ -331,7 +360,7 @@ export const App: React.FC = () => {
                 <Cpu className="h-4 w-4" />
               </div>
               <div className="truncate">
-                <div className="text-sm font-bold tracking-tight text-slate-100">WMAdapter v2</div>
+                <div className="text-sm font-bold tracking-tight text-slate-100">WMAdapter V2</div>
                 <div className="font-mono text-[10px] text-slate-400">GATEWAY CONTROL</div>
               </div>
             </div>
@@ -361,10 +390,11 @@ export const App: React.FC = () => {
                   ? activeRequests
                   : null;
             return (
-              <button
+              <a
                 key={item.id}
-                type="button"
-                onClick={() => setActiveTab(item.id)}
+                href={tabPath(item.id)}
+                aria-current={active ? "page" : undefined}
+                onClick={(event) => followTabLink(event, item.id)}
                 title={sidebarCollapsed ? item.label : undefined}
                 className={`w-full flex items-center justify-between rounded-md px-3 py-2 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
                   active
@@ -387,7 +417,7 @@ export const App: React.FC = () => {
                     {badge}
                   </span>
                 )}
-              </button>
+              </a>
             );
           })}
         </nav>
@@ -413,7 +443,7 @@ export const App: React.FC = () => {
         <div className="fixed inset-0 z-50 flex md:hidden bg-black/75">
           <div className="w-64 bg-[#0B101B] border-r border-slate-800 flex flex-col">
             <div className="flex h-14 items-center justify-between border-b border-slate-800 px-4">
-              <span className="text-sm font-bold text-slate-100">WMAdapter v2</span>
+              <span className="text-sm font-bold text-slate-100">WMAdapter V2</span>
               <button
                 type="button"
                 onClick={() => setMobileMenuOpen(false)}
@@ -427,11 +457,12 @@ export const App: React.FC = () => {
                 const Icon = item.icon;
                 const active = activeTab === item.id;
                 return (
-                  <button
+                  <a
                     key={item.id}
-                    type="button"
-                    onClick={() => {
-                      setActiveTab(item.id);
+                    href={tabPath(item.id)}
+                    aria-current={active ? "page" : undefined}
+                    onClick={(event) => {
+                      followTabLink(event, item.id);
                       setMobileMenuOpen(false);
                     }}
                     className={`w-full flex items-center gap-2.5 rounded-md px-3 py-2 text-xs font-medium ${
@@ -440,7 +471,7 @@ export const App: React.FC = () => {
                   >
                     <Icon className="h-4 w-4" />
                     {item.label}
-                  </button>
+                  </a>
                 );
               })}
             </nav>
@@ -467,39 +498,22 @@ export const App: React.FC = () => {
               ) : (
                 <ShieldAlert className="h-3.5 w-3.5 text-rose-400" />
               )}
-              <span className="font-mono text-slate-300">/health:</span>
-              <span className="font-mono font-semibold text-emerald-300">
-                {gatewayHealthy ? "ok" : "err"}
-              </span>
-              <span className="text-slate-700">|</span>
-              <span className="font-mono text-slate-300">/ready:</span>
-              <span
-                className={`font-mono font-semibold ${
-                  gatewayReady ? "text-emerald-300" : "text-amber-300"
-                }`}
-              >
-                {gatewayReady ? "ready" : "degraded"}
+              <span className={gatewayHealthy && gatewayReady ? "text-emerald-300" : "text-amber-300"}>
+                {!gatewayHealthy ? "Gateway unavailable" : gatewayReady ? "Gateway ready" : "Gateway degraded"}
               </span>
             </div>
 
             <div className="flex items-center gap-1.5 rounded border border-slate-800 bg-[#111827] px-2.5 py-1 text-xs whitespace-nowrap shrink-0 tabular-nums">
               <Activity className="h-3.5 w-3.5 text-cyan-400" />
-              <span className="text-slate-400">Active Requests:</span>
+              <span className="text-slate-400">Active requests</span>
               <span className="font-mono font-semibold text-slate-100">{activeRequests}</span>
             </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-2.5">
-            <div
-              className={`inline-flex items-center gap-1.5 rounded border px-2.5 py-1 text-xs font-medium whitespace-nowrap shrink-0 ${
-                driverMode === "playwright"
-                  ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-200"
-                  : "border-amber-500/40 bg-amber-500/15 text-amber-200"
-              }`}
-            >
-              <Radio className="h-3.5 w-3.5" />
-              {driverMode === "playwright" ? "Playwright Live Browser" : "Sandbox Simulation Mode"}
-            </div>
+            {driverMode === "simulated" && (
+              <span className="text-xs text-amber-300">Browser simulation enabled</span>
+            )}
 
             <button
               type="button"
@@ -513,12 +527,12 @@ export const App: React.FC = () => {
               {webPaused ? (
                 <>
                   <PlayCircle className="h-3.5 w-3.5" />
-                  Resume Web Providers
+                  Resume web providers
                 </>
               ) : (
                 <>
                   <PauseOctagon className="h-3.5 w-3.5" />
-                  Pause All Web Providers
+                  Pause web providers
                 </>
               )}
             </button>
@@ -572,7 +586,6 @@ export const App: React.FC = () => {
               driverMode={driverMode}
               busyProviderId={busyProviderId}
               onProviderAction={handleProviderAction}
-              onOpenRemoteAuth={(p) => setRemoteAuthProvider(p)}
               onNavigate={setActiveTab}
               onRefresh={fetchAll}
               onNotify={notify}
@@ -641,11 +654,8 @@ export const App: React.FC = () => {
       {remoteAuthProvider && (
         <RemoteBrowserModal
           provider={remoteAuthProvider}
-          onClose={() => setRemoteAuthProvider(null)}
-          onSessionSaved={async () => {
-            notify("ok", `Saved encrypted storageState & resumed ${remoteAuthProvider.name}`);
-            await fetchAll();
-          }}
+          onClose={closeRemoteAuth}
+          onSessionSaved={handleRemoteSessionSaved}
         />
       )}
     </div>

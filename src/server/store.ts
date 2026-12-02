@@ -387,6 +387,18 @@ export interface StoreRepository {
   getGatewayApiKeyPlaintext(): string;
   exportBackup(): Record<string, unknown>;
   restoreBackup(raw: Record<string, unknown>): WMAdapterStoreData;
+  /** Flush and release the underlying handle (tests / graceful shutdown). */
+  close?(): void;
+}
+
+/**
+ * Durable storage behind the store repository. The repository owns the entire
+ * in-memory model; a backend only has to persist a whole snapshot atomically.
+ */
+export interface StorePersistenceBackend {
+  load(): unknown | null;
+  save(data: WMAdapterStoreData): void;
+  close?(): void;
 }
 
 export function inferCapabilitiesFromModelId(modelId: string): ModelCapability[] {
@@ -531,12 +543,14 @@ export function createDefaultSelectorProfile(providerId: WebProviderId): Selecto
       lastSnapshotPreview: null,
       selectors: {
         promptInput: [
+          "textarea#chat-input",
           'textarea[placeholder*="DeepSeek" i]',
           'textarea[placeholder*="Message" i]',
           'div[role="textbox"][contenteditable="true"]',
           "main textarea",
         ],
         sendButton: [
+          'div[role="button"].ds-button--primary:not(.ds-button--disabled)',
           'button[aria-label*="Send" i]',
           'div[role="button"][aria-label*="Send" i]',
           'button[data-testid="send-button"]',
@@ -564,6 +578,10 @@ export function createDefaultSelectorProfile(providerId: WebProviderId): Selecto
         challengeIndicator: [
           'iframe[src*="challenges.cloudflare.com"]',
           '[class*="cf-turnstile"]',
+          'iframe[src*="hcaptcha"]',
+          'iframe[src*="recaptcha"]',
+          ".h-captcha",
+          "#captcha-container",
           'iframe[src*="captcha"]',
         ],
       },
@@ -1129,126 +1147,144 @@ function createInitialStore(): WMAdapterStoreData {
   };
 }
 
+/**
+ * Normalises a raw persisted snapshot into the current schema: fills new
+ * settings/selectors with defaults, drops unknown shapes, keeps arrays.
+ * Shared by the JSON file store and the SQLite backend.
+ */
+export function hydrateStoreData(parsed: Partial<WMAdapterStoreData>): WMAdapterStoreData {
+const base = createInitialStore();
+const discoveredModels =
+  Array.isArray(parsed.discoveredModels) && parsed.discoveredModels.length > 0
+    ? parsed.discoveredModels
+    : base.discoveredModels;
+const defaultCats = createDefaultCategories(discoveredModels);
+const mergedCats = { ...defaultCats };
+if (parsed.categories && typeof parsed.categories === "object") {
+  for (const catKey of Object.keys(defaultCats) as TaskCategory[]) {
+    const incoming = (parsed.categories as Partial<Record<TaskCategory, TaskCategoryBucket>>)[catKey];
+    if (incoming) {
+      mergedCats[catKey] = {
+        ...defaultCats[catKey],
+        ...incoming,
+        modelKeys: Array.isArray(incoming.modelKeys) ? incoming.modelKeys : defaultCats[catKey].modelKeys,
+        excludedKeys: Array.isArray(incoming.excludedKeys) ? incoming.excludedKeys : [],
+      };
+    }
+  }
+}
+const mergedWebProviders = { ...base.webProviders };
+if (parsed.webProviders && typeof parsed.webProviders === "object") {
+  for (const id of WEB_PROVIDER_IDS) {
+    const incoming = (parsed.webProviders as Partial<Record<WebProviderId, StoredWebProviderConfig>>)[id];
+    if (incoming) {
+      const defaultProfile = base.webProviders[id].selectorProfile;
+      mergedWebProviders[id] = {
+        ...base.webProviders[id],
+        ...incoming,
+        proxy: {
+          ...base.webProviders[id].proxy,
+          ...(incoming.proxy ?? {}),
+        },
+        antiBot: {
+          ...base.webProviders[id].antiBot,
+          ...(incoming.antiBot ?? {}),
+        },
+        selectorProfile: {
+          ...defaultProfile,
+          ...(incoming.selectorProfile ?? {}),
+          selectors: {
+            ...defaultProfile.selectors,
+            ...(incoming.selectorProfile?.selectors ?? {}),
+          },
+        },
+        ...(id === "ai_studio_web"
+          ? {
+              playgroundConfig: {
+                ...createDefaultAiStudioPlaygroundConfig(),
+                ...(incoming.playgroundConfig ?? {}),
+              },
+            }
+          : {}),
+      };
+    }
+  }
+}
+return {
+  ...base,
+  ...parsed,
+  auth: { ...base.auth, ...(parsed.auth ?? {}) },
+  geminiPool: { ...base.geminiPool, ...(parsed.geminiPool ?? {}) },
+  zaiPool: { ...base.zaiPool, ...(parsed.zaiPool ?? {}) },
+  webProviders: mergedWebProviders,
+  discoveredModels,
+  categories: mergedCats,
+  settings: {
+    ...base.settings,
+    ...(parsed.settings ?? {}),
+    contextBudgets: {
+      ...base.settings.contextBudgets,
+      ...(parsed.settings?.contextBudgets ?? {}),
+    },
+  },
+  combos: Array.isArray(parsed.combos) ? parsed.combos : base.combos,
+  customApis: Array.isArray(parsed.customApis) ? parsed.customApis : [],
+  logs: Array.isArray(parsed.logs) ? parsed.logs : base.logs,
+  hourlyTraffic:
+    Array.isArray(parsed.hourlyTraffic) && parsed.hourlyTraffic.length > 0
+      ? parsed.hourlyTraffic
+      : base.hourlyTraffic,
+  evolutionConstitution: parsed.evolutionConstitution
+    ? {
+        weights: {
+          ...base.evolutionConstitution.weights,
+          ...(parsed.evolutionConstitution.weights ?? {}),
+        },
+        targets: {
+          ...base.evolutionConstitution.targets,
+          ...(parsed.evolutionConstitution.targets ?? {}),
+        },
+      }
+    : base.evolutionConstitution,
+  telemetryEvents: Array.isArray(parsed.telemetryEvents) ? parsed.telemetryEvents : [],
+  evolutionProposals: Array.isArray(parsed.evolutionProposals)
+    ? parsed.evolutionProposals
+    : [],
+  evolutionSnapshots: Array.isArray(parsed.evolutionSnapshots)
+    ? parsed.evolutionSnapshots
+    : [],
+};
+}
+
 export class FileStoreRepository implements StoreRepository {
   private readonly filePath: string;
+  private readonly backend?: StorePersistenceBackend;
   private data: WMAdapterStoreData;
 
-  constructor(filename = "store.json") {
+  constructor(filename = "store.json", backend?: StorePersistenceBackend) {
     this.filePath = path.join(getDataDir(), filename);
+    this.backend = backend;
     this.data = this.loadFromDisk();
   }
 
+  close(): void {
+    this.backend?.close?.();
+  }
+
   private loadFromDisk(): WMAdapterStoreData {
-    if (fs.existsSync(this.filePath)) {
+    let parsed: Partial<WMAdapterStoreData> | null = null;
+    if (this.backend) {
+      const loaded = this.backend.load();
+      if (loaded && typeof loaded === "object") parsed = loaded as Partial<WMAdapterStoreData>;
+    } else if (fs.existsSync(this.filePath)) {
       try {
-        const raw = fs.readFileSync(this.filePath, "utf8");
-        const parsed = JSON.parse(raw) as Partial<WMAdapterStoreData>;
-        if (parsed && parsed.version === 2) {
-          const base = createInitialStore();
-          const discoveredModels =
-            Array.isArray(parsed.discoveredModels) && parsed.discoveredModels.length > 0
-              ? parsed.discoveredModels
-              : base.discoveredModels;
-          const defaultCats = createDefaultCategories(discoveredModels);
-          const mergedCats = { ...defaultCats };
-          if (parsed.categories && typeof parsed.categories === "object") {
-            for (const catKey of Object.keys(defaultCats) as TaskCategory[]) {
-              const incoming = (parsed.categories as Partial<Record<TaskCategory, TaskCategoryBucket>>)[catKey];
-              if (incoming) {
-                mergedCats[catKey] = {
-                  ...defaultCats[catKey],
-                  ...incoming,
-                  modelKeys: Array.isArray(incoming.modelKeys) ? incoming.modelKeys : defaultCats[catKey].modelKeys,
-                  excludedKeys: Array.isArray(incoming.excludedKeys) ? incoming.excludedKeys : [],
-                };
-              }
-            }
-          }
-          const mergedWebProviders = { ...base.webProviders };
-          if (parsed.webProviders && typeof parsed.webProviders === "object") {
-            for (const id of WEB_PROVIDER_IDS) {
-              const incoming = (parsed.webProviders as Partial<Record<WebProviderId, StoredWebProviderConfig>>)[id];
-              if (incoming) {
-                const defaultProfile = base.webProviders[id].selectorProfile;
-                mergedWebProviders[id] = {
-                  ...base.webProviders[id],
-                  ...incoming,
-                  proxy: {
-                    ...base.webProviders[id].proxy,
-                    ...(incoming.proxy ?? {}),
-                  },
-                  antiBot: {
-                    ...base.webProviders[id].antiBot,
-                    ...(incoming.antiBot ?? {}),
-                  },
-                  selectorProfile: {
-                    ...defaultProfile,
-                    ...(incoming.selectorProfile ?? {}),
-                    selectors: {
-                      ...defaultProfile.selectors,
-                      ...(incoming.selectorProfile?.selectors ?? {}),
-                    },
-                  },
-                  ...(id === "ai_studio_web"
-                    ? {
-                        playgroundConfig: {
-                          ...createDefaultAiStudioPlaygroundConfig(),
-                          ...(incoming.playgroundConfig ?? {}),
-                        },
-                      }
-                    : {}),
-                };
-              }
-            }
-          }
-          return {
-            ...base,
-            ...parsed,
-            auth: { ...base.auth, ...(parsed.auth ?? {}) },
-            geminiPool: { ...base.geminiPool, ...(parsed.geminiPool ?? {}) },
-            zaiPool: { ...base.zaiPool, ...(parsed.zaiPool ?? {}) },
-            webProviders: mergedWebProviders,
-            discoveredModels,
-            categories: mergedCats,
-            settings: {
-              ...base.settings,
-              ...(parsed.settings ?? {}),
-              contextBudgets: {
-                ...base.settings.contextBudgets,
-                ...(parsed.settings?.contextBudgets ?? {}),
-              },
-            },
-            combos: Array.isArray(parsed.combos) ? parsed.combos : base.combos,
-            customApis: Array.isArray(parsed.customApis) ? parsed.customApis : [],
-            logs: Array.isArray(parsed.logs) ? parsed.logs : base.logs,
-            hourlyTraffic:
-              Array.isArray(parsed.hourlyTraffic) && parsed.hourlyTraffic.length > 0
-                ? parsed.hourlyTraffic
-                : base.hourlyTraffic,
-            evolutionConstitution: parsed.evolutionConstitution
-              ? {
-                  weights: {
-                    ...base.evolutionConstitution.weights,
-                    ...(parsed.evolutionConstitution.weights ?? {}),
-                  },
-                  targets: {
-                    ...base.evolutionConstitution.targets,
-                    ...(parsed.evolutionConstitution.targets ?? {}),
-                  },
-                }
-              : base.evolutionConstitution,
-            telemetryEvents: Array.isArray(parsed.telemetryEvents) ? parsed.telemetryEvents : [],
-            evolutionProposals: Array.isArray(parsed.evolutionProposals)
-              ? parsed.evolutionProposals
-              : [],
-            evolutionSnapshots: Array.isArray(parsed.evolutionSnapshots)
-              ? parsed.evolutionSnapshots
-              : [],
-          };
-        }
+        parsed = JSON.parse(fs.readFileSync(this.filePath, "utf8")) as Partial<WMAdapterStoreData>;
       } catch {
-        // Fall through and recreate cleanly if corrupted
+        parsed = null;
       }
+    }
+    if (parsed && parsed.version === 2) {
+      return hydrateStoreData(parsed);
     }
     const fresh = createInitialStore();
     this.atomicWrite(fresh);
@@ -1256,9 +1292,31 @@ export class FileStoreRepository implements StoreRepository {
   }
 
   private atomicWrite(next: WMAdapterStoreData): void {
+    if (this.backend) {
+      this.backend.save(next);
+      return;
+    }
     const tmpPath = `${this.filePath}.${process.pid}.${Date.now()}.tmp`;
-    fs.writeFileSync(tmpPath, JSON.stringify(next, null, 2), { encoding: "utf8", mode: 0o600 });
+    const handle = fs.openSync(tmpPath, "w", 0o600);
+    try {
+      fs.writeSync(handle, JSON.stringify(next, null, 2));
+      // Rename is atomic, but without fsync the target can survive a power loss
+      // with truncated content. Flush the temp file and the directory entry.
+      fs.fsyncSync(handle);
+    } finally {
+      fs.closeSync(handle);
+    }
     fs.renameSync(tmpPath, this.filePath);
+    try {
+      const dirFd = fs.openSync(path.dirname(this.filePath), "r");
+      try {
+        fs.fsyncSync(dirFd);
+      } finally {
+        fs.closeSync(dirFd);
+      }
+    } catch {
+      // Directory fsync is unsupported on some platforms; the file is still flushed.
+    }
   }
 
   get(): WMAdapterStoreData {

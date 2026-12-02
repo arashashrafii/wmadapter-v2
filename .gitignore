@@ -20,3 +20,27 @@ node_modules/
 
 .gemini/
 gha-creds-*.json
+
+# Test environment state (persistent, isolated from product)
+.test-state/
+
+# SQLite store artifacts
+*.db
+*.db-wal
+*.db-shm
+*.db.migrated
+*.pre-sqlite.bak
+
+# Tooling
+.playwright-mcp/
+test-env-*.png
+coverage/
+*.tsbuildinfo
+.DS_Store
+
+# Runtime state (never commit: contains credentials, sessions and databases)
+data/
+profiles/
+
+# Build output
+dist/

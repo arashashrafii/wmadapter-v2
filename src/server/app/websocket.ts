@@ -1,0 +1,232 @@
+import http from "node:http";
+import type { WebSocketServer as WebSocketServerType, WebSocket } from "ws";
+import { WebSocketServer } from "ws";
+
+import type { AppContext } from "./context";
+import { encryptSecret, verifySessionToken } from "../crypto";
+import { parseCookies, SESSION_COOKIE_NAME } from "../http/auth";
+import type { WebProviderId } from "../store";
+
+/**
+ * Attaches realtime WebSocket endpoints to the HTTP server:
+ * - `/v1/realtime` explicitly rejects unsupported clients
+ * - `/ws/browser-auth/:provider` streams the remote login viewport
+ * - `/ws/challenge-auth/:token` streams the verification viewport
+ */
+export function attachWebSockets(server: http.Server, ctx: AppContext): WebSocketServerType[] {
+  const { store, resilience, router: gatewayRouter } = ctx;
+
+  const wsRealtime = new WebSocketServer({ noServer: true });
+  const wsBrowserAuth = new WebSocketServer({ noServer: true });
+  const wsChallengeAuth = new WebSocketServer({ noServer: true });
+
+  server.on("upgrade", (req, socket, head) => {
+    const urlStr = req.url || "/";
+    const parsed = new URL(urlStr, "http://127.0.0.1");
+
+    if (parsed.pathname === "/v1/realtime") {
+      wsRealtime.handleUpgrade(req, socket, head, (ws) => {
+        ws.close(1008, "realtime_not_supported");
+      });
+      return;
+    }
+
+    if (parsed.pathname.startsWith("/ws/browser-auth/")) {
+      const cookies = parseCookies(req.headers.cookie);
+      const token = parsed.searchParams.get("token") || cookies[SESSION_COOKIE_NAME] || null;
+      if (!verifySessionToken(token)) {
+        socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
+        socket.destroy();
+        return;
+      }
+      wsBrowserAuth.handleUpgrade(req, socket, head, (ws) => {
+        wsBrowserAuth.emit("connection", ws, req, parsed);
+      });
+      return;
+    }
+
+    if (parsed.pathname.startsWith("/ws/challenge-auth/")) {
+      const challengeToken = parsed.pathname.replace("/ws/challenge-auth/", "").trim();
+      const valid = gatewayRouter.challengeLinks.validateTokenForProvider(challengeToken);
+      if (!valid) {
+        socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
+        socket.destroy();
+        return;
+      }
+      wsChallengeAuth.handleUpgrade(req, socket, head, (ws) => {
+        wsChallengeAuth.emit("connection", ws, req, challengeToken, valid.providerId);
+      });
+      return;
+    }
+
+    socket.destroy();
+  });
+
+  async function openBrowserAuthSession(
+    ws: WebSocket,
+    provider: NonNullable<ReturnType<typeof store.get>["webProviders"][WebProviderId]>,
+  ) {
+    try {
+      const session = await gatewayRouter.getBrowserDriver().openInteractiveStream(provider, (frame) => {
+        if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(frame));
+      });
+      if (ws.readyState === ws.OPEN) return session;
+      await session.close();
+    } catch (error) {
+      console.error(`Could not open browser for ${provider.id}`, error);
+      if (ws.readyState === ws.OPEN) {
+        ws.send(
+          JSON.stringify({
+            type: "error",
+            message: "Could not open the provider browser. Close this window and try again.",
+          }),
+        );
+        ws.close();
+      }
+    }
+  }
+
+  wsBrowserAuth.on("connection", async (ws: WebSocket, _req: http.IncomingMessage, parsedUrl: URL) => {
+    const providerId = parsedUrl.pathname.replace("/ws/browser-auth/", "") as WebProviderId;
+    const wp = store.get().webProviders[providerId];
+    if (!wp) {
+      ws.send(JSON.stringify({ type: "error", message: `Unknown provider ${providerId}` }));
+      ws.close();
+      return;
+    }
+
+    const session = await openBrowserAuthSession(ws, wp);
+    if (!session) return;
+
+    ws.on("message", async (raw: Buffer | ArrayBuffer | Buffer[]) => {
+      try {
+        const msg = JSON.parse(raw.toString("utf8")) as {
+          type: string;
+          x?: number;
+          y?: number;
+          deltaY?: number;
+          text?: string;
+          key?: string;
+          url?: string;
+        };
+        if (msg.type === "click" && typeof msg.x === "number" && typeof msg.y === "number") {
+          await session.click(msg.x, msg.y);
+        } else if (msg.type === "scroll" && typeof msg.deltaY === "number") {
+          await session.scroll(msg.deltaY);
+        } else if (msg.type === "type" && typeof msg.text === "string") {
+          await session.typeText(msg.text);
+        } else if (msg.type === "key" && typeof msg.key === "string") {
+          await session.pressKey(msg.key);
+        } else if (msg.type === "navigate" && typeof msg.url === "string") {
+          await session.navigate(msg.url);
+        } else if (msg.type === "finish") {
+          const exported = await session.exportStorageState();
+          store.update((draft) => {
+            draft.webProviders[providerId].encryptedStorageState = encryptSecret(exported);
+          });
+          resilience.resumeProvider(providerId);
+          store.appendLog(
+            "info",
+            providerId,
+            "remote_browser_auth_saved",
+            `Interactive remote browser auth saved storageState & resumed ${providerId}`,
+          );
+          const discovery = await gatewayRouter.discovery.discoverForProvider(providerId).catch(() => null);
+          ws.send(
+            JSON.stringify({
+              type: "saved",
+              ok: true,
+              discoveredCount: discovery?.discovered.length ?? 0,
+            }),
+          );
+        }
+      } catch (err) {
+        ws.send(
+          JSON.stringify({
+            type: "error",
+            message: err instanceof Error ? err.message : "Remote browser action error",
+          }),
+        );
+      }
+    });
+
+    ws.on("close", () => {
+      void session.close();
+    });
+    ws.send(
+      JSON.stringify({
+        type: "ready",
+        route: wp.proxy.enabled && wp.proxy.url.trim() ? "proxy" : "direct",
+        message: session.initialNavigationMessage,
+      }),
+    );
+  });
+
+  wsChallengeAuth.on(
+    "connection",
+    async (ws: WebSocket, _req: http.IncomingMessage, challengeToken: string, providerId: string) => {
+      const wp = store.get().webProviders[providerId as WebProviderId];
+      if (!wp) {
+        ws.send(JSON.stringify({ type: "error", message: `Unknown provider ${providerId}` }));
+        ws.close();
+        return;
+      }
+
+      const session = await openBrowserAuthSession(ws, wp);
+      if (!session) return;
+
+      ws.on("message", async (raw: Buffer | ArrayBuffer | Buffer[]) => {
+        try {
+          const msg = JSON.parse(raw.toString("utf8")) as {
+            type: string;
+            x?: number;
+            y?: number;
+            deltaY?: number;
+            text?: string;
+            key?: string;
+            pin?: string;
+          };
+          if (msg.type === "click" && typeof msg.x === "number" && typeof msg.y === "number") {
+            await session.click(msg.x, msg.y);
+          } else if (msg.type === "scroll" && typeof msg.deltaY === "number") {
+            await session.scroll(msg.deltaY);
+          } else if (msg.type === "type" && typeof msg.text === "string") {
+            await session.typeText(msg.text);
+          } else if (msg.type === "key" && typeof msg.key === "string") {
+            await session.pressKey(msg.key);
+          } else if (msg.type === "finish") {
+            if (!gatewayRouter.challengeLinks.verifyPinIfRequired(msg.pin)) {
+              ws.send(JSON.stringify({ type: "error", message: "Invalid verification PIN" }));
+              return;
+            }
+            const exported = await session.exportStorageState();
+            store.update((draft) => {
+              draft.webProviders[providerId as WebProviderId].encryptedStorageState = encryptSecret(exported);
+            });
+            const resolved = gatewayRouter.challengeLinks.resolveToken(challengeToken);
+            if (!resolved) {
+              ws.send(JSON.stringify({ type: "error", message: "Verification link expired or used" }));
+              return;
+            }
+            resilience.resumeProvider(providerId);
+            await gatewayRouter.discovery.discoverForProvider(providerId).catch(() => null);
+            ws.send(JSON.stringify({ type: "saved", ok: true, providerId }));
+          }
+        } catch (err) {
+          ws.send(
+            JSON.stringify({
+              type: "error",
+              message: err instanceof Error ? err.message : "Challenge verification action failed",
+            }),
+          );
+        }
+      });
+
+      ws.on("close", () => {
+        void session.close();
+      });
+    },
+  );
+
+  return [wsRealtime, wsBrowserAuth, wsChallengeAuth];
+}

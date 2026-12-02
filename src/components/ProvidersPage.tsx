@@ -3,7 +3,6 @@ import {
   AlertTriangle,
   CheckCircle2,
   Download,
-  ExternalLink,
   FileJson,
   Globe,
   KeyRound,
@@ -39,6 +38,35 @@ import {
   TosClassTag,
 } from "./StatusBadge";
 
+const SESSION_GUIDES: Record<string, { url: string; steps: string[]; field?: string }> = {
+  deepseek_web: {
+    url: "https://chat.deepseek.com/",
+    field: "DeepSeek userToken",
+    steps: [
+      "Open DeepSeek in Chrome and sign in.",
+      "Open DevTools → Application → Local Storage → https://chat.deepseek.com.",
+      "Copy the complete value of userToken, including the braces if it is JSON.",
+    ],
+  },
+  qwen_web: {
+    url: "https://chat.qwen.ai/",
+    field: "Qwen Cookie request header",
+    steps: [
+      "Open Qwen in Chrome and sign in.",
+      "In DevTools → Network, select an authenticated request to chat.qwen.ai.",
+      "Under Request Headers, copy the Cookie value.",
+    ],
+  },
+  ai_studio_web: {
+    url: "https://aistudio.google.com/",
+    steps: ["Sign in to AI Studio in its dedicated Chrome profile.", "Close the dedicated Chrome window before testing the profile."],
+  },
+  z_ai_web: {
+    url: "https://chat.z.ai/",
+    steps: ["Sign in to Z.ai in its dedicated Chrome profile.", "Close the dedicated Chrome window before testing the profile."],
+  },
+};
+
 const SELECTOR_SLOTS: Array<{ key: SelectorSlotKey; label: string }> = [
   { key: "promptInput", label: "Prompt Input" },
   { key: "sendButton", label: "Send / Submit Button" },
@@ -58,7 +86,6 @@ interface ProvidersPageProps {
     action: ProviderActionRequest["action"],
     payload?: ProviderActionRequest["payload"],
   ) => Promise<ProviderActionResponse | void>;
-  onOpenRemoteAuth: (provider: AdminProvider) => void;
   onNavigate?: (tab: "overview" | "providers" | "routing" | "jobs" | "clients" | "evolution" | "logs") => void;
   onRefresh: () => Promise<void>;
   onNotify: (kind: "ok" | "warn" | "err", text: string) => void;
@@ -69,7 +96,6 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
   driverMode,
   busyProviderId,
   onProviderAction,
-  onOpenRemoteAuth,
   onNavigate,
   onRefresh,
   onNotify,
@@ -108,6 +134,10 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
 
   // StorageState Import/Export Modal
   const [stateProvider, setStateProvider] = useState<AdminProvider | null>(null);
+  const [importCookies, setImportCookies] = useState(true);
+  const [stateImportNote, setStateImportNote] = useState("");
+  const [stateImportPending, setStateImportPending] = useState(false);
+  const [tokenValidated, setTokenValidated] = useState(false);
   const [stateJson, setStateJson] = useState("");
 
   // Selectors & Health Drawer
@@ -124,6 +154,7 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
   const [selectorVerifications, setSelectorVerifications] = useState<SelectorVerificationSummary[]>([]);
   const [healResult, setHealResult] = useState<HealSelectorsResult | null>(null);
   const [savingSelectors, setSavingSelectors] = useState(false);
+  const [healError, setHealError] = useState("");
   const [healingSelectors, setHealingSelectors] = useState(false);
   const [savingAiStudio, setSavingAiStudio] = useState(false);
 
@@ -277,7 +308,7 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
         username: proxyUser.trim(),
         password: proxyPass.trim() || undefined,
       });
-      onNotify("ok", `Saved proxy configuration for ${proxyProvider.name}`);
+      onNotify("ok", `Saved proxy settings for ${proxyProvider.name}. Reopen its sign-in window to apply them.`);
       setProxyProvider(null);
       await onRefresh();
     } catch (err) {
@@ -287,6 +318,8 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
 
   const openStorageStateModal = async (p: AdminProvider) => {
     setStateProvider(p);
+    setImportCookies(false);
+    setStateImportNote("");
     try {
       const res = await wmadapterClient.getStorageState(p.id);
       setStateJson(res.storageStateJson);
@@ -295,16 +328,69 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
     }
   };
 
-  const handleImportState = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!stateProvider) return;
+  const handleImportState = async (checkOnly = false) => {
+    if (!stateProvider || stateImportPending) return;
+    setStateImportPending(true);
+    setStateImportNote("");
+    if (checkOnly) setTokenValidated(false);
     try {
-      await wmadapterClient.importStorageState(stateProvider.id, stateJson);
-      onNotify("ok", `Encrypted storageState.json imported for ${stateProvider.name}`);
+      const pastedToken = stateProvider.id === "deepseek_web" ? stateJson.trim() : "";
+      const result = await wmadapterClient.importStorageState(stateProvider.id, importCookies ? (stateProvider.id === "deepseek_web" ? { sessionToken: pastedToken, checkOnly } : { cookieHeader: stateJson, checkOnly }) : { storageStateJson: stateJson });
+      if (result.verificationNote) {
+        if (stateProvider.id === "deepseek_web") setTokenValidated(true);
+        // A pasted DeepSeek token is validated and then stored in one action:
+        // an accepted credential that is not persisted is the most common
+        // "my token disappeared" report.
+        if (checkOnly && pastedToken) {
+          await wmadapterClient.importStorageState("deepseek_web", { sessionToken: pastedToken });
+          setStateJson("");
+          setStateProvider({ ...stateProvider, hasStorageState: true });
+          setStateImportNote("Token validated and saved. Use Test chat to run a live turn.");
+          void onRefresh();
+          return;
+        }
+        setStateImportNote(result.verificationNote);
+        return;
+      }
+      if (importCookies) {
+        setStateProvider({ ...stateProvider, hasStorageState: true });
+        setStateJson("");
+        setStateImportNote("Session saved. Use Test chat to try it.");
+        void onRefresh();
+        return;
+      }
+      onNotify("ok", `Session data saved for ${stateProvider.name}. Send a test request to verify it.`);
       setStateProvider(null);
+      setStateJson("");
       await onRefresh();
     } catch (err) {
-      onNotify("err", err instanceof Error ? err.message : "Failed to import storageState");
+      setStateImportNote(err instanceof Error ? err.message : "Failed to import session.");
+    } finally {
+      setStateImportPending(false);
+    }
+  };
+
+  const handleTestChat = async () => {
+    if (!stateProvider || stateImportPending) return;
+    setStateImportPending(true);
+    const draft = stateProvider.id === "deepseek_web" ? stateJson.trim() : "";
+    setStateImportNote(draft ? "Saving the validated token and testing chat…" : "Testing chat with the saved session…");
+    try {
+      if (draft) {
+        await wmadapterClient.importStorageState(stateProvider.id, { sessionToken: draft });
+        setStateProvider({ ...stateProvider, hasStorageState: true });
+        setStateJson("");
+        void onRefresh();
+      }
+      const { reply } = await wmadapterClient.testProviderChat(stateProvider.id);
+      setStateImportNote(`Live chat replied: ${reply}`);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Live chat test failed.";
+      setStateImportNote(message === "Provider page returned HTTP 403."
+        ? "Chat test stopped before sending a message. The provider blocked the browser page (HTTP 403). Use Validate token to verify the credential separately."
+        : message);
+    } finally {
+      setStateImportPending(false);
     }
   };
 
@@ -337,6 +423,7 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
     setSelectorDrawerProviderId(p.id);
     setSelectorVerifications([]);
     setHealResult(null);
+    setHealError("");
     if (p.selectorProfile) {
       syncDraftFromProfile(p.selectorProfile.selectors);
     }
@@ -397,6 +484,9 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
   const handleTestAndHealSelectors = async () => {
     if (!selectorDrawerProvider) return;
     setHealingSelectors(true);
+    setHealError("");
+    setHealResult(null);
+    setSelectorVerifications([]);
     try {
       const res = await wmadapterClient.healProviderSelectors(
         selectorDrawerProvider.id,
@@ -418,7 +508,7 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
       }
       await onRefresh();
     } catch (err) {
-      onNotify("err", err instanceof Error ? err.message : "Selector heal test failed");
+      setHealError(err instanceof Error ? err.message : "Selector heal test failed");
     } finally {
       setHealingSelectors(false);
     }
@@ -780,23 +870,24 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
               <>
                 <button
                   type="button"
-                  onClick={() => onOpenRemoteAuth(provider)}
-                  className={`inline-flex items-center gap-1.5 rounded border px-2.5 py-1.5 text-xs font-medium whitespace-nowrap cursor-pointer ${
-                    provider.state === "CHALLENGE_PAUSED" || provider.state === "NEEDS_AUTH"
-                      ? "border-rose-500/40 bg-rose-600/20 text-rose-200 hover:bg-rose-600/30"
-                      : "border-blue-500/35 bg-blue-500/10 text-blue-200 hover:bg-blue-500/20"
-                  }`}
-                >
-                  <ExternalLink className="h-3.5 w-3.5" />
-                  Login / Solve Challenge
-                </button>
-                <button
-                  type="button"
                   onClick={() => openProxyModal(provider)}
                   className="inline-flex items-center gap-1.5 rounded border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800 whitespace-nowrap cursor-pointer"
                 >
                   <Globe className="h-3.5 w-3.5 text-slate-400" />
                   Proxy
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setStateJson("");
+                    setImportCookies(true);
+                    setTokenValidated(false);
+                    setStateImportNote("");
+                    setStateProvider(provider);
+                  }}
+                  className="rounded border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800"
+                >
+                  Login
                 </button>
                 <button
                   type="button"
@@ -893,10 +984,10 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
           <h1 className="text-xl font-semibold tracking-tight text-slate-100">
-            Providers &amp; Remote Auth
+            Providers &amp; Auth
           </h1>
           <p className="mt-1 text-sm text-slate-400">
-            Configure Google Gemini Free API pools, custom OpenAI-compatible endpoints, VPS proxies, and live remote browser logins.
+            Connect API providers and sign in to web providers.
           </p>
         </div>
         <button
@@ -928,7 +1019,7 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
           </h2>
           <span className="text-xs text-amber-300 font-mono">tos: experimental/web</span>
         </div>
-        <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+        <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
           {browserSessions.map(renderProviderCard)}
         </div>
       </section>
@@ -1270,6 +1361,7 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
               </label>
               <input
                 type="text"
+                required={proxyEnabled}
                 value={proxyUrl}
                 onChange={(e) => setProxyUrl(e.target.value)}
                 placeholder="socks5://residential-proxy.example:1080"
@@ -1316,60 +1408,104 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
         </div>
       )}
 
-      {/* storageState.json Import/Export Modal */}
-      {stateProvider && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
-          <form
-            onSubmit={(e) => void handleImportState(e)}
-            className="w-full max-w-lg rounded-lg border border-slate-700 bg-[#111827] p-5 space-y-4 shadow-2xl"
-          >
-            <div className="flex items-center justify-between border-b border-slate-800 pb-3">
-              <h3 className="text-sm font-semibold text-slate-100">
-                Encrypted storageState.json — {stateProvider.name}
-              </h3>
-              <button
-                type="button"
-                onClick={() => setStateProvider(null)}
-                className="text-slate-400 hover:text-slate-100 cursor-pointer"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-            <textarea
-              rows={10}
-              value={stateJson}
-              onChange={(e) => setStateJson(e.target.value)}
-              className="w-full rounded border border-slate-700 bg-[#0B101B] p-3 font-mono text-[11px] text-slate-200 focus:border-blue-500 focus:outline-none"
-            />
-            <div className="flex items-center justify-between gap-2">
-              <button
-                type="button"
-                onClick={handleDownloadState}
-                className="inline-flex items-center gap-1.5 rounded border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-slate-200 hover:bg-slate-800 cursor-pointer"
-              >
-                <Download className="h-3.5 w-3.5" />
-                Export JSON
-              </button>
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => setStateProvider(null)}
-                  className="rounded border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-slate-300 cursor-pointer"
-                >
-                  Close
-                </button>
-                <button
-                  type="submit"
-                  className="inline-flex items-center gap-1.5 rounded bg-blue-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-blue-500 cursor-pointer"
-                >
-                  <Upload className="h-3.5 w-3.5" />
-                  Encrypt &amp; Import
+      {stateProvider && (() => {
+        const guide = importCookies ? SESSION_GUIDES[stateProvider.id] : undefined;
+        const canImport = !importCookies || Boolean(guide?.field);
+        const closeGuide = () => {
+          setStateJson("");
+          setStateProvider(null);
+        };
+        return (
+          <div className="fixed inset-0 z-50 grid place-items-center bg-black/75 p-4">
+            <form
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="provider-session-heading"
+              onSubmit={(e) => { e.preventDefault(); void handleImportState(); }}
+              className="max-h-[calc(100dvh-2rem)] w-full max-w-2xl overflow-y-auto rounded-xl border border-slate-700 bg-[#111827] p-5 shadow-2xl sm:p-6"
+            >
+              <div className="flex items-start justify-between gap-4">
+                <h3 id="provider-session-heading" className="text-xl font-semibold text-slate-100">
+                  {stateProvider.name} <span className="text-slate-400">{importCookies ? "login" : "session JSON"}</span>
+                </h3>
+                <button type="button" onClick={closeGuide} disabled={stateImportPending} aria-label="Close session guide" className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-white">
+                  <X className="h-5 w-5" />
                 </button>
               </div>
-            </div>
-          </form>
-        </div>
-      )}
+
+              {guide && (
+                <div className="mt-5 space-y-4">
+                  <a href={guide.url} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-2 rounded-md border border-blue-500/40 px-3 py-2 text-sm text-blue-200 hover:bg-blue-500/10">
+                    <Globe className="h-4 w-4" /> Open {new URL(guide.url).hostname}
+                  </a>
+                  <section className="rounded-lg border border-slate-700 bg-[#0B101B] p-4">
+                    <h4 className="text-sm font-semibold text-slate-100">{guide.field ? "Find your session credential" : "Use a dedicated Chrome profile"}</h4>
+                    <ol className="mt-2 list-decimal space-y-2 pl-5 text-sm text-slate-300">
+                      {guide.steps.map((step) => <li key={step}>{step}</li>)}
+                    </ol>
+                    {guide.field && <p className="mt-3 text-xs text-amber-200">Treat this value like a password. Paste it only into this form.</p>}
+                  </section>
+                </div>
+              )}
+
+              {canImport && (
+                <label className="mt-5 block space-y-2 text-sm text-slate-200">
+                  <span>{guide?.field ?? "Session JSON"}</span>
+                  {guide?.field && (
+                    <span className="flex flex-wrap gap-2 text-xs">
+                      {stateProvider.hasStorageState && <span className="rounded bg-slate-800 px-2 py-1 text-slate-200">Saved session</span>}
+                      {tokenValidated && (
+                        <span className="inline-flex items-center gap-1 rounded bg-emerald-500/15 px-2 py-1 text-emerald-300">
+                          <CheckCircle2 className="h-3.5 w-3.5" /> Token validated
+                        </span>
+                      )}
+                    </span>
+                  )}
+                  {guide?.field ? (
+                    <input type="password" autoComplete="off" spellCheck={false} disabled={stateImportPending}
+                      placeholder={stateProvider.hasStorageState ? "Enter a new value to replace the saved session" : undefined}
+                      value={stateJson} onChange={(e) => { setStateJson(e.target.value); setTokenValidated(false); }}
+                      className="w-full rounded-md border border-slate-700 bg-[#0B101B] p-3 font-mono text-sm focus:border-blue-500 focus:outline-none"
+                    />
+                  ) : (
+                    <textarea rows={10} spellCheck={false} disabled={stateImportPending}
+                      value={stateJson} onChange={(e) => setStateJson(e.target.value)}
+                      className="w-full rounded-md border border-slate-700 bg-[#0B101B] p-3 font-mono text-sm focus:border-blue-500 focus:outline-none"
+                    />
+                  )}
+                </label>
+              )}
+
+              {stateImportNote && <p role="status" className="mt-4 rounded-md border border-slate-700 bg-[#0B101B] p-3 text-sm text-slate-200">{stateImportNote}</p>}
+
+              <div className="mt-5 flex flex-wrap items-center justify-end gap-2 border-t border-slate-800 pt-4">
+                {!importCookies && (
+                  <button type="button" onClick={handleDownloadState} className="mr-auto inline-flex items-center gap-2 px-2 py-2 text-sm text-slate-300 hover:text-white">
+                    <Download className="h-4 w-4" /> Export JSON
+                  </button>
+                )}
+                <button type="button" onClick={closeGuide} disabled={stateImportPending} className="rounded-md px-3 py-2 text-sm text-slate-300 hover:bg-slate-800">Close</button>
+                {guide && (
+                  <button type="button" disabled={stateImportPending || (stateProvider.id === "deepseek_web" && Boolean(stateJson.trim()) && !tokenValidated)} onClick={() => void handleTestChat()} className="rounded-md border border-blue-500/40 px-3 py-2 text-sm text-blue-200 disabled:opacity-50">
+                    {stateProvider.id === "deepseek_web" && stateJson.trim() ? "Save and test chat" : "Test chat"}
+                  </button>
+                )}
+                {guide?.field && (
+                  <button type="button" disabled={stateImportPending || (!stateJson.trim() && stateProvider.id !== "deepseek_web")} onClick={() => void handleImportState(true)} className="rounded-md border border-blue-500/40 px-3 py-2 text-sm text-blue-200 disabled:opacity-50">
+                    {stateProvider.id === "deepseek_web" && !stateJson.trim() ? "Validate saved token" : stateProvider.id === "deepseek_web" ? "Validate & save token" : "Validate cookies"}
+                  </button>
+                )}
+                {canImport && (
+                  <button type="submit" disabled={stateImportPending || !stateJson.trim()} className="inline-flex items-center gap-2 rounded-md bg-blue-600 px-4 py-2 text-sm font-semibold text-white hover:bg-blue-500 disabled:opacity-50">
+                    <Upload className="h-4 w-4" />
+                    {stateImportPending ? "Working…" : guide?.field ? "Save session" : "Import JSON"}
+                  </button>
+                )}
+              </div>
+            </form>
+          </div>
+        );
+      })()}
 
       {/* Selectors & Self-Healing Health Drawer */}
       {selectorDrawerProvider && (
@@ -1398,6 +1534,10 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
             </div>
 
             <div className="flex-1 overflow-y-auto p-5 space-y-5">
+              {(selectorDrawerProvider.state === "CHALLENGE_PAUSED" || selectorDrawerProvider.state === "NEEDS_AUTH") && (
+                <p className="text-sm text-amber-300">Restore the provider session before testing chat selectors.</p>
+              )}
+              {healError && <p role="alert" className="text-sm text-rose-300">{healError}</p>}
               {/* Top Action Bar */}
               <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800 bg-[#111827] p-3.5">
                 <div className="text-xs text-slate-300">
@@ -1406,7 +1546,7 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
                 <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
-                    disabled={healingSelectors}
+                    disabled={healingSelectors || selectorDrawerProvider.state === "CHALLENGE_PAUSED" || selectorDrawerProvider.state === "NEEDS_AUTH"}
                     onClick={() => void handleTestAndHealSelectors()}
                     className="inline-flex items-center gap-1.5 rounded bg-orange-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-orange-500 disabled:opacity-50 whitespace-nowrap cursor-pointer"
                   >
