@@ -1,0 +1,59 @@
+# Changelog
+
+All notable changes to this project are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+### Added
+
+- SQLite persistence (`data/wmadapter.db`) with WAL, `synchronous=FULL`,
+  a one-time `store.json` migration and a JSON rollback switch.
+- Humanized DeepSeek drives: stable per-profile fingerprint, stealth init
+  script, curved pointer paths, per-key typing with think-pauses and a verified
+  composer write before `Enter`.
+- Challenge/`NEEDS_AUTH` classification for browser turns, surfaced through
+  `/admin/providers/:id/test-chat` and the provider state.
+- hCaptcha detection during a DeepSeek turn: the provider answers HTTP 200 with
+  `{"code":40303,"msg":"CHALLENGE_REQUIRED"}`, so the driver now detects the
+  banner and fails in seconds with a verification link/message instead of
+  waiting out the 180 s answer timeout.
+- Diagnostics: `scripts/diagnostics/mock-deepseek.mjs` and
+  `scripts/diagnostics/e2e-humanized-turn.ts` for browser runs with no provider
+  traffic; `tests/humanized-browser.test.ts` and `tests/store-sqlite.test.ts`.
+- Project governance: MIT license, Contributor Covenant, CI matrix, Prettier,
+  EditorConfig, development and architecture guides.
+
+### Changed
+
+- `server.ts` is now a thin entrypoint. HTTP features live in
+  `src/server/app/routes/*` behind an explicit `AppContext`; WebSocket and
+  process bootstrap are separate modules.
+- DeepSeek `userToken` is normalized to
+  `{"value":"<token>","__version":"0"}` on save and restore. A bare token or a
+  numeric `__version` previously made the browser app log itself out.
+- JSON store writes now fsync the temp file and the directory entry.
+
+### Fixed
+
+- "Validate token" validated but never persisted; the dashboard now validates
+  and saves in one action.
+- DeepSeek health checks could report an AWS WAF / CloudFront interstitial as a
+  healthy page, then fail the turn after a wasted click cycle.
+
+## [2.0.0] - 2026-12-02
+
+### Added
+
+- OpenAI-compatible `/v1` gateway (chat, streaming, responses, images, async
+  jobs) with task classification, routing combos and load distribution.
+- Dashboard control plane: provider pools, browser sessions, routing,
+  evolution center, logs and settings.
+- Playwright browser sessions with persistent profiles, remote login viewport
+  and challenge-link pause/resume.
+- DeepSeek token import, Qwen cookie import and AI Studio capability controls.
+
+[Unreleased]: https://github.com/arashashrafii/wmadapter-v2/compare/v2.0.0...HEAD
+[2.0.0]: https://github.com/arashashrafii/wmadapter-v2/releases/tag/v2.0.0

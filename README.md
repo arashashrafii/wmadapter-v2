@@ -1,4 +1,4 @@
-# WMAdapter v2
+# WMAdapter V2
 
 **An OpenAI-compatible AI Gateway & Web Control Plane unifying official free-tier API pools and resilient Playwright browser sessions.**
 
@@ -52,6 +52,8 @@ Free-tier developer APIs (Google AI Studio, Z.ai, NVIDIA NIM, Groq, OpenRouter) 
   Routes `auto/smart` requests in **< 1 ms** (zero LLM calls) into `coding`, `reasoning`, `research`, `fast`, `vision`, or `image_gen` buckets governed by `sticky-spillover`, `least-loaded`, `round-robin`, or `api-first-then-web` policies — plus explicit combos like `auto/coding-free` and `coding/safe-api`.
 - **3-Layer Resilience & Humanized Web Queues**
   Per-provider circuit breakers (`CLOSED` -> `OPEN` -> `HALF_OPEN`), exponential `429` cooldowns + per-model lockouts, consecutive turn-streak caps, serialized concurrency=1 humanized turn jitter, and an instant **Emergency Pause All Web Providers** switch.
+- **Anti-Detect Humanized Browser Turns**
+  Every web turn is driven the way a person drives a chat console: a coherent per-profile Chrome fingerprint (UA + Client Hints + locale + timezone + viewport, persisted in `profiles/<provider>/.wmadapter-fingerprint.json`), an init script that removes `navigator.webdriver`, headless plugin gaps and permission quirks, curved pointer paths with hover dwell, key-by-key typing with realistic cadence (`Shift` for shifted keys, `Shift+Enter` for newlines, think-pauses between words), a verified composer write, and `Enter` on a focused composer before any button fallback. Long agent prompts are typed for a stretch and pasted for the remainder. See [Humanized browser turns](#humanized-browser-turns).
 - **Human-in-the-Loop Challenge Link Pause & Auto-Resume**
   When a browser session hits a Captcha, Cloudflare Turnstile, or login wall mid-stream, WMAdapter freezes that provider's queue, emits a signed one-time **`/challenge/:token`** URL into the open SSE stream, keeps the HTTP connection alive with keepalive heartbeats, and auto-resumes the exact request once you solve the challenge in the remote WebSocket viewport.
 - **Self-Healing DOM Selector Engine (`DOM_DRIFT` + Network Stream Tap)**
@@ -82,15 +84,93 @@ flowchart LR
   Driver -->|"Captcha / Login Wall"| Challenge
 ```
 
-Deep dive: [docs/architecture.md](docs/architecture.md)
+Deep dive: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+
+### Project layout
+
+```
+server.ts                     thin entrypoint
+src/
+  app/                        React control plane
+  server/
+    app/
+      routes/                 one module per HTTP feature
+      context.ts              composition root (AppContext)
+      index.ts                Express factory + route mounting
+      bootstrap.ts            server start, SPA, shutdown
+      websocket.ts            remote login / challenge viewports
+    http/                     auth guards, error envelope, SSE helpers
+    browser/                  humanized input, selector healing
+    providers/                provider-specific adapters
+    routerV2.ts               model selection + execution
+    resilience.ts             breakers, queue, challenges
+    sqliteStore.ts            SQLite backend + migration
+    store.ts                  store model + JSON backend
+  contract.ts                 OpenAI DTOs and canonical messages
+  components/                 dashboard pages and shared UI
+tests/                        node:test suites (gateway, browser, store)
+scripts/diagnostics/          mock console and browser diagnostics
+docs/                         architecture, development, ADRs, providers
+```
 
 ---
 
 ## Quick Start
 
+### Install locally
+
+Requirements are Bash, npm, and Node.js 20.19+ on the 20.x line or 22.12+.
+From the checkout, run:
+
+```bash
+./install.sh
+wmadapter-v2 serve
+```
+
+The installer builds the project, creates `config.yaml` on first install,
+and links `wmadapter-v2` into `~/.local/bin`. It prints the initial setup commands.
+Use `./install.sh --with-browser` to install Playwright Chromium. To use
+an existing Chrome installation, set `WMADAPTER_BROWSER_EXECUTABLE` to its
+executable path before starting the gateway.
+
+### Manage from the shell
+
+Run first-time setup using the instructions printed by the installer, then
+authenticate with the dashboard password:
+
+```bash
+read -rsp 'Dashboard password: ' password; printf '\n'
+WMADAPTER_ADMIN_TOKEN="$(printf '%s' "$password" | wmadapter-v2 login)"
+export WMADAPTER_ADMIN_TOKEN
+unset password
+
+wmadapter-v2 providers
+wmadapter-v2 validate deepseek_web
+wmadapter-v2 test-chat deepseek_web
+wmadapter-v2 jobs
+wmadapter-v2 logs
+```
+
+To import a new DeepSeek token, use the same hidden input pattern and pipe it
+to `wmadapter-v2 save-session deepseek_web`. For Qwen, use `qwen_web` and paste
+the Cookie header value. Run `wmadapter-v2 help` for the other commands. The
+`request` command covers the HTTP admin and gateway APIs, including provider
+settings, routing, jobs, Evolution, backups, and completions:
+
+```bash
+wmadapter-v2 request GET /admin/distribution-stats
+wmadapter-v2 request PUT /admin/providers/deepseek_web/proxy proxy.json
+wmadapter-v2 request POST /v1/chat/completions request.json
+```
+
+Use `WMADAPTER_API_KEY` for authenticated `/v1` requests. Interactive browser
+sign-in and human verification remain available in the dashboard. For a test
+gateway, run `wmadapter-v2 serve --test` and set
+`WMADAPTER_URL=http://127.0.0.1:11556` in the client terminal.
+
 ### Option A: Local Development
 
-Requirements: **Node.js 20+** and `npm`.
+Requirements: **Node.js 20.19+ or 22.12+** and `npm`.
 
 ```bash
 git clone https://github.com/arashashrafii/wmadapter-v2.git
@@ -190,6 +270,8 @@ Pre-populated snippets with your live Gateway API key are generated automaticall
 
 On startup, `createAutoBrowserDriver()` checks if `playwright` and Chromium binaries are installed in the runtime environment:
 
+The dashboard header shows gateway availability and active requests. Check `GET /health` for the configured browser driver, and check the provider sign-in dialog for the mode of that specific session. See [provider sign-in instructions](docs/providers.md#3-remote-interactive-browser-login).
+
 - **`PlaywrightDriver` (`driverMode: "playwright"`):** Used in Docker Compose and servers with Chromium installed (`npx playwright install chromium`). Launches real isolated persistent Chromium contexts (`profiles/<providerId>`), streams live JPEG CDP frames over WebSocket for login/Captcha solving, attaches the Network Stream Tap, and runs real DOM fallback chains.
 - **`SimulatedBrowserDriver` (`driverMode: "simulated"`):** Automatically selected when Chromium is absent (such as local UI development or cloud preview sandboxes). Provides interactive SVG WebSocket frames, simulated `storageState` capture, simulated Captcha Stream-Hold (`/challenge/:token`), and simulated `DOM_DRIFT` snapshots & selector verification so every Control Plane workflow can be tested end-to-end without Chromium.
 
@@ -201,12 +283,104 @@ On startup, `createAutoBrowserDriver()` checks if `playwright` and Chromium bina
 
 | Guide | Topics Covered |
 | --- | --- |
-| [docs/architecture.md](docs/architecture.md) | Request lifecycle, Task Classifier rules, Load Distributor, Resilience, Stream-Hold, Atomic Store |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Module map, dependency rules, request lifecycle, persistence, browser sessions |
+| [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) | Setup, commands, testing, conventions, debugging, releases |
+| [docs/decisions/](docs/decisions/) | Architecture Decision Records (HTTP module split, SQLite store) |
+| [AGENTS.md](AGENTS.md) | Machine-readable architecture map and boundaries for coding agents |
 | [docs/vps-deployment.md](docs/vps-deployment.md) | VPS sizing (2–4 GB RAM), Docker Compose, Tailscale Serve, Caddy & Nginx SSE/WS configs, Proxies |
 | [docs/providers.md](docs/providers.md) | `tos: safe` API pools, Custom OpenAI presets, DeepSeek/Qwen/Z.ai/AI Studio Web, Remote Login, Combos |
 | [docs/clients.md](docs/clients.md) | Client snippets (OpenCode, OpenClaw, dsh, Hermes, Pi, OMP), SDKs, Async jobs, Timeout settings |
 | [docs/evolution-and-self-healing.md](docs/evolution-and-self-healing.md) | Fitness Constitution, Tier 1 vs Tier 2 proposals, Rollback snapshots, `DOM_DRIFT` & Selector Healer |
 | [docs/security-and-tos.md](docs/security-and-tos.md) | AES-256-GCM encryption, `scrypt` & Cookie auth, SSRF guardrails, ToS isolation policies |
+
+---
+
+## Persistent Store (SQLite)
+
+Panel configuration, provider credentials and engine state live in
+`data/wmadapter.db` (SQLite, WAL, `synchronous=FULL`). Secrets stay encrypted with
+the same AES-256-GCM envelope; only ciphertext reaches the database.
+
+- **One-time migration:** an existing `data/store.json` is imported on first boot,
+  copied to `data/store.json.pre-sqlite.bak`, and moved aside as `store.json.migrated`.
+  The database is then the only source of truth.
+- **Rollback:** `WMADAPTER_STORE=json` keeps using `store.json` (now fsynced with an
+  atomic rename). `WMADAPTER_STORE=sqlite` fails fast instead of falling back.
+- **Runtime:** `node:sqlite` is built into Node 22.5+/24, so there is no native build
+  step. On older runtimes the gateway automatically uses the JSON store.
+- **Backups:** `GET /admin/backup` exports the JSON snapshot; restoring it writes back
+  through the same transactional path.
+
+```bash
+sqlite3 data/wmadapter.db "select revision, updated_at from state;"   # inspect
+sqlite3 data/wmadapter.db "select key, value from meta;"
+```
+
+---
+
+## Test Environment
+
+The test environment is isolated from the product on every axis:
+
+| | Product | Test |
+| --- | --- | --- |
+| Port | `11555` (`config.yaml`) | `11556` (`config.test.yaml`) |
+| State | `data/` | `.test-state/data/` |
+| Browser profiles | configured per provider | `.test-state/profiles/` |
+| Start | `npm run start:product` | `npm run start:test` |
+
+`.test-state` survives restarts on purpose: a DeepSeek `userToken` saved during a
+session is still there after the gateway restarts (it is not a `/tmp` scratch dir).
+
+```bash
+npm run build
+npm run start:test          # http://127.0.0.1:11556, real Playwright when Chrome exists
+```
+
+The test state is created on first run; the dashboard asks for an admin password
+once. To point a test run at another browser, export
+`WMADAPTER_BROWSER_EXECUTABLE=/path/to/chrome` before `npm run start:test`.
+
+---
+
+## Humanized Browser Turns
+
+Live console providers (DeepSeek Web first) inspect how a browser behaves, not only
+which token it carries. WMAdapter drives them through `src/server/browserDriver.ts`
+with the primitives in `src/server/browser/humanize.ts`:
+
+| Signal a provider checks | What WMAdapter sends |
+| --- | --- |
+| `navigator.webdriver`, automation UA, zero plugins | Init script before app boot: `webdriver=false`, standard plugin list, consistent `userAgentData` brands, real `languages`/`hardwareConcurrency` |
+| UA / Client Hints / viewport mismatch | One persisted fingerprint per profile: `Chrome/<major>` UA, matching `sec-ch-ua` brands, screen ≥ viewport, `Asia/Tehran` / `en-US` |
+| Instant `fill()` then `click()` | Curved pointer trail → hover dwell → press/release delay; typed keystrokes (real `keydown` events), pauses between words, `Shift+Enter` for multi-line prompts |
+| Submitting before the app is ready | Waits for the tab to settle (SPA redirects, sign-in page, Cloudflare / AWS WAF interstitials are reported, never misread as healthy) |
+| Burst traffic | Concurrency=1 queue, randomized inter-turn jitter, consecutive-turn caps (all configurable per provider in **Routing & Combos**) |
+
+Operational notes:
+
+- `WMADAPTER_HUMANIZE_SPEED` scales every delay (`0` = instant, used by tests; default `1`).
+- `WMADAPTER_PAGE_SETTLE_MS` overrides the 25 s page-settle budget.
+- A provider edge block (HTTP 403 / AWS WAF `x-amzn-waf-action: challenge` / CloudFront)
+  is a **network/IP-level** decision: no browser flag or typing pattern fixes it. Set a
+  residential or rotating proxy for that provider (**Providers & Auth → Proxy**) and the
+  saved `userToken` keeps working unchanged.
+- A real login wall mid-turn freezes the provider as `NEEDS_AUTH` and surfaces the
+  challenge/verification message instead of retrying a revoked session.
+
+Verification without provider traffic:
+
+```bash
+npm run build
+node scripts/diagnostics/mock-deepseek.mjs &               # local DeepSeek-like console on :18090
+WMADAPTER_DATA_DIR=/tmp/wm-e2e/data \
+WMADAPTER_PROFILES_DIR=/tmp/wm-e2e/profiles \
+WMADAPTER_BROWSER_EXECUTABLE=/usr/bin/google-chrome \
+WMADAPTER_HUMANIZE_SPEED=0.05 MOCK_STATE_DIR=/tmp/wm-e2e \
+npx tsx scripts/diagnostics/e2e-humanized-turn.ts         # prints health, reply and page-observed probe
+node --import tsx --test tests/humanized-browser.test.ts  # unit + real-browser checks
+node --import tsx --test tests/audit-e2e.test.ts          # gateway end-to-end audit
+```
 
 ---
 
@@ -236,7 +410,10 @@ On startup, `createAutoBrowserDriver()` checks if `playwright` and Chromium bina
 
 ## Contributing
 
-Contributions are welcome! See [CONTRIBUTING.md](CONTRIBUTING.md) for instructions on running `npm run lint`, `npm run build`, `npm test`, and adding new API adapters, Web Provider selector profiles, or Task Classifier rules.
+Contributions are welcome! See [CONTRIBUTING.md](CONTRIBUTING.md) for setup,
+`npm run typecheck`, `npm test` and PR expectations. Participation is governed by
+[CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md); significant changes are tracked in
+[CHANGELOG.md](CHANGELOG.md) and explained in [docs/decisions/](docs/decisions/).
 
 ## License
 

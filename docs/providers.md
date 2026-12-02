@@ -64,13 +64,82 @@ Implemented in `src/server/providers/aiStudioWeb.ts`, `ai_studio_web` unlocks AI
 
 ## 3. Remote Interactive Browser Login
 
-You do **not** need VNC, X11 forwarding, or SSH tunnels to authenticate web providers on a headless VPS:
-1. Open **Providers & Auth** and click **Remote Browser Login** on any web provider.
-2. The Control Plane opens `RemoteBrowserModal` streaming live viewport frames over WebSocket (`/ws/browser-auth/:providerId`).
-3. Click, scroll, type, and complete login / 2FA / Captcha directly inside your browser.
-4. Click **Save & Verify Auth** — WMAdapter encrypts and stores Playwright `storageState` in `data/store.json`, resets the provider state to `HEALTHY`, and runs model discovery.
+1. Under **Providers & Auth**, select **Sign in or verify** for a web provider.
+2. When the dialog shows **Live provider page**, click inside the preview to sign in and complete any verification the provider requests. You can send text to a focused field using the controls above the preview.
+3. Once the provider chat opens, select **Save session**. WMAdapter encrypts the browser session state, resumes the provider, and attempts model discovery. Send a chat request to verify the session works.
+
+If you change a provider’s proxy, save it and reopen the sign-in dialog. The browser uses that provider’s saved settings when it starts. In live mode the footer shows **Provider proxy** or **Direct connection** and reports errors from the initial page load.
+
+The preview shows the gateway’s Chromium browser over a WebSocket. **Connected** describes that connection. A **Demo browser** appears in simulation mode and cannot authenticate with the provider. In Playwright mode, the dialog reports a browser startup failure.
+
+
+### DeepSeek token format (important)
+
+DeepSeek keeps `localStorage.userToken` as **JSON with a string version**:
+
+```json
+{"value":"<64-char token>","__version":"0"}
+```
+
+The browser app rewrites the entry to `{"value":null,"__version":"0"}` and redirects
+to `/sign_in` when it finds a bare token or a numeric `__version: 0`. WMAdapter
+normalizes both the bare token and the DevTools JSON form into the envelope above on
+save (and again when restoring the session), so pasting either works.
+
+Saving from the dashboard:
+
+1. **Login** on the DeepSeek Web card.
+2. Paste the `userToken` value and press **Validate & save token** (validates against
+   DeepSeek's account service and persists it in one step).
+3. **Test chat** runs one live, humanized turn.
+
+### Login and test a web provider
+
+Open **Providers & Auth → Login** on the web provider's card.
+
+- **DeepSeek Web** reads the complete `userToken` value from Local Storage at `https://chat.deepseek.com`. WMAdapter restores it on that origin.
+- **Qwen Web** accepts the `Cookie` header from an authenticated request to `chat.qwen.ai`. A successful import needs a live chat test.
+- **Google AI Studio Web** and **Z.ai Web** use a dedicated Chrome profile. Sign in on the provider's site in that profile and close Chrome before testing the profile.
+
+**Validate token** verifies DeepSeek credentials with its account service. With an empty DeepSeek field, **Validate saved token** verifies the previously saved token. For
+Qwen it sends a short live chat from a temporary Chrome profile. Both checks
+leave the saved session unchanged. **Save session** stores the supplied
+credential encrypted. **Save and test chat** saves the validated DeepSeek value in the form before testing it. **Test chat** sends a short prompt using the saved session and verifies a live response from the provider’s default chat mode. When a credential is saved, the test keeps its Chrome tab open between runs. The login form shows that a session is saved without displaying its credential.
+
+### Manual Chrome sign-in in the local test environment
+
+Start Chrome with `bash scripts/test-provider-login.sh deepseek` or
+`bash scripts/test-provider-login.sh qwen`. Sign in on the provider's page,
+then close the entire dedicated Chrome window so the gateway can open its profile.
+Run the test gateway with `config.test.yaml`, port `11556`, and
+`WMADAPTER_PROFILES_DIR=/tmp/opencode/wmadapter-test/profiles`.
+To run the local test gateway with visible Chrome, set
+`WMADAPTER_BROWSER_EXECUTABLE=/usr/bin/google-chrome` and
+`WMADAPTER_BROWSER_HEADLESS=false` in its process environment.
+Verify the session by sending a chat completion to the selected provider.
+
 
 ---
+
+### Humanized drives (`deepseek_web`)
+
+`deepseek_web` is driven with human-grade interaction instead of DOM shortcuts:
+
+1. **Fingerprint**: one persisted Chrome identity per profile (UA, Client Hints,
+   viewport, locale, timezone) in `profiles/deepseek_web/.wmadapter-fingerprint.json`.
+2. **Stealth**: an init script runs before DeepSeek JS (`navigator.webdriver=false`,
+   plugins, `userAgentData` brands, languages) - Playwright's `--enable-automation`
+   flag is not passed.
+3. **Settle**: the tab must reach a real interface (composer, password field, or a
+   WAF/CloudFront interstitial) before a turn starts. DeepSeek answers new IPs with an
+   AWS WAF `202 + x-amzn-waf-action: challenge` shell or a CloudFront `403`; both are
+   reported as `challengeType: cloudflare` and need a residential/rotating proxy.
+4. **Type**: curved pointer path → click composer → key-by-key typing (`Shift+Enter`
+   for newlines, paused between words), then the composer content is verified.
+5. **Submit**: a short human pause, then `Enter`; the send button is only clicked when
+   Enter did not start the turn.
+6. **Read**: a new `.ds-markdown` block, or an in-place rewrite of the last one, is
+   accepted once the text is stable and the stop control disappeared.
 
 ## 4. Web Tool-Calling Bridge
 

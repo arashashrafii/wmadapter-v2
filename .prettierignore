@@ -1,0 +1,10 @@
+node_modules
+dist
+coverage
+data
+profiles
+.test-state
+*.md
+*.lock
+bun.lock
+package-lock.json
