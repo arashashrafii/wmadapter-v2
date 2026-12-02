@@ -899,19 +899,25 @@ export class SmartGatewayRouter {
       const runWebTurn = async (): Promise<ProviderResult> => {
         jobRec.status = "queued";
         const queueStart = Date.now();
-        return buildWebProviderInferenceWrapper(webCfg, this.store, this.resilience, async () => {
-          jobRec.queueWaitMs = Date.now() - queueStart;
-          jobRec.status = params.chat.stream ? "streaming_heartbeat" : "running";
-          return this.driver.infer(
-            webCfg,
-            step.modelId,
-            bridgedChat.messages,
-            params.structuredOutput,
-            false,
-            false,
-            { promptText: webPromptText },
-          );
-        });
+        return buildWebProviderInferenceWrapper(
+          webCfg,
+          this.store,
+          this.resilience,
+          async () => {
+            jobRec.queueWaitMs = Date.now() - queueStart;
+            jobRec.status = params.chat.stream ? "streaming_heartbeat" : "running";
+            return this.driver.infer(
+              webCfg,
+              step.modelId,
+              bridgedChat.messages,
+              params.structuredOutput,
+              false,
+              false,
+              { promptText: webPromptText },
+            );
+          },
+          callableTools as unknown as Array<{ function?: { name?: string } }>,
+        );
       };
 
       let simulatedDriftTriggered = false;

@@ -3,6 +3,12 @@ import type { ChatMessage, ChatRequest, ProviderResult, StructuredOutputSpec, To
 import { decryptSecret, isValidOutboundEndpoint } from "./crypto";
 import { defaultOutboundClient, type OutboundClient } from "./outbound";
 import { DomDriftError, type ResilienceManager } from "./resilience";
+import {
+  extractToolCallStatus,
+  normalizeVisibleText,
+  toOpenAIToolCall,
+  type ToolSchemaEntry,
+} from "./providers/webProtocol";
 import type {
   StoreRepository,
   StoredCustomApiProvider,
@@ -126,26 +132,15 @@ export function injectWebToolBridge(chat: ChatRequest, promptSuffix?: string): C
   return { ...chat, messages: nextMessages };
 }
 
-export function extractToolCallsFromText(text: string): ToolCall[] | null {
-  const match = /<tool_call>\s*([\s\S]*?)\s*<\/tool_call>/i.exec(text);
-  if (!match) return null;
-  try {
-    const parsed = JSON.parse(match[1]) as { name?: string; arguments?: unknown };
-    if (!parsed.name) return null;
-    return [
-      {
-        id: `call_${crypto.randomUUID().replace(/-/g, "").slice(0, 14)}`,
-        type: "function",
-        function: {
-          name: parsed.name,
-          arguments:
-            typeof parsed.arguments === "string" ? parsed.arguments : JSON.stringify(parsed.arguments ?? {}),
-        },
-      },
-    ];
-  } catch {
-    return null;
-  }
+/**
+ * Extracts tool calls from a web answer using the full protocol port
+ * (`webProtocol.ts`): `<tool_call>`, DeepSeek tokens, DSML, Action/Action Input,
+ * fenced JSON and the conservative unescaped-quote recovery.
+ */
+export function extractToolCallsFromText(text: string, tools?: unknown[]): ToolCall[] | null {
+  const { status, call } = extractToolCallStatus(text, tools as ToolSchemaEntry[] | undefined);
+  if (status !== "valid_tool_call" || !call) return null;
+  return [toOpenAIToolCall(call)];
 }
 
 export const GEMINI_FREE_MODELS = [
@@ -689,6 +684,7 @@ export function buildWebProviderInferenceWrapper(
   store: StoreRepository,
   resilience: ResilienceManager,
   driverInfer: () => Promise<ProviderResult>,
+  tools?: ToolSchemaEntry[],
 ): Promise<ProviderResult> {
   return resilience.enqueueWebTurn(cfg.id, cfg.antiBot, async () => {
     const started = Date.now();
@@ -705,7 +701,7 @@ export function buildWebProviderInferenceWrapper(
       });
       resilience.recordSuccess(cfg.id, cfg.antiBot);
       if (result.content && !result.tool_calls) {
-        const parsedCalls = extractToolCallsFromText(result.content);
+        const parsedCalls = extractToolCallsFromText(result.content, tools);
         if (parsedCalls) {
           return {
             content: null,
@@ -713,6 +709,10 @@ export function buildWebProviderInferenceWrapper(
             finish_reason: "tool_calls",
           };
         }
+        // Web renderers inject toolbar labels and emit tab-separated tables;
+        // normalize them so every client receives portable Markdown.
+        const visible = normalizeVisibleText(result.content);
+        if (visible !== result.content) return { ...result, content: visible };
       }
       return result;
     } catch (err) {

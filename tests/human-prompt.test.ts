@@ -85,7 +85,10 @@ test("tool instructions read like a sentence, keep the parseable tool list and r
   assert.ok(text.includes("<wmadapter_tools>"), "the machine list is still present for parsing");
   assert.ok(!text.includes("FINAL TOOL PROTOCOL"), "no verbose playbook");
 
-  const parsed = extractToolCallsFromText('<tool_call>{"name":"write","arguments":{"path":"a"}}</tool_call>');
+  const parsed = extractToolCallsFromText(
+    '<tool_call>{"name":"write","arguments":{"path":"a"}}</tool_call>',
+    tools,
+  );
   assert.equal(parsed?.[0]?.function.name, "write");
 });
 

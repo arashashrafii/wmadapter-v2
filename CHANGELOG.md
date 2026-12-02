@@ -42,6 +42,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Saving an API key now also saves the surrounding egress proxy atomically;
   testing a key uses the proxy currently shown in the form, even before saving.
 
+### Added
+
+- `src/server/providers/webProtocol.ts`: a full port of the Python v1 tool-text
+  protocol — `<tool_call>`, DeepSeek tool tokens, DSML invocations, Qwen
+  `<invoke>` XML, LangChain `Action:/Action Input:`, fenced/bare JSON calls,
+  conservative unescaped-quote recovery for `write`/`exec`, schema-guided
+  argument repair, renderer toolbar cleanup and tab-table to Markdown
+  normalization. Used by every browser turn and covered by
+  `tests/web-protocol.test.ts` (16 cases).
+
 ### Changed
 
 - Browser turns receive a human prompt instead of a labelled transcript:

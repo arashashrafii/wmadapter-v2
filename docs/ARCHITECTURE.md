@@ -118,6 +118,12 @@ migrated once and kept as `store.json.pre-sqlite.bak`.
 
 ## Browser sessions
 
+Human-behavior rules (pacing, warm sessions, prompt shaping, tool-text
+protocol) belong exclusively to the browser path. API-key providers — Gemini,
+Z.ai and custom OpenAI-compatible APIs — are management plus plain HTTP
+egress: they never load Playwright, never pace turns and never receive the
+tool-text bridge, because their clients use native `tool_calls`.
+
 `PlaywrightDriver` keeps one warm persistent Chromium session per provider
 profile and reuses the current chat page across turns; re-navigating to the
 provider root on every request creates a new chat and is a strong automation
