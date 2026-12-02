@@ -49,6 +49,10 @@ export function registerProviderRoutes(app: Express, ctx: AppContext): void {
       providers.reduce((s, p) => s + Number(p.avgLatencyMs || 0), 0) / Math.max(1, providers.length),
     );
     const jobSnap = gatewayRouter.listJobs();
+    const traffic = data.hourlyTraffic;
+    const requestsSent = traffic.reduce((sum, point) => sum + point.requests, 0);
+    const requestsCompleted = traffic.reduce((sum, point) => sum + point.completed, 0);
+    const requestsNoResponse = traffic.reduce((sum, point) => sum + point.noResponse, 0);
 
     res.json({
       gatewayHealth: "ok",
@@ -66,6 +70,11 @@ export function registerProviderRoutes(app: Express, ctx: AppContext): void {
         avgLatencyMs,
         activeQueueDepth: jobSnap.queuedCount,
         activeRequests: jobSnap.activeCount,
+        requestsSent,
+        requestsCompleted,
+        requestsNoResponse,
+        successRatePct: requestsSent > 0 ? Math.round((requestsCompleted / requestsSent) * 100) : 100,
+        windowHours: traffic.length,
       },
       providers,
       hourlyTraffic: data.hourlyTraffic,

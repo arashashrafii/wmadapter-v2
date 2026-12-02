@@ -1,10 +1,7 @@
 import { HttpError } from "../validation";
 import crypto from "node:crypto";
 import type { ChatRequest, ProviderResult, StructuredOutputSpec } from "../contract";
-import {
-  type HealSelectorsResult,
-  SelectorHealerService,
-} from "./browser/selectorHealer";
+import { type HealSelectorsResult, SelectorHealerService } from "./browser/selectorHealer";
 import { type BrowserDriver, PlaywrightDriver } from "./browserDriver";
 import { ModelDiscoveryService } from "./discovery/modelDiscovery";
 import { EvolutionProposalEngine } from "./evolution/proposalEngine";
@@ -28,16 +25,9 @@ import {
   type ProviderResilienceSnapshot,
   ResilienceManager,
 } from "./resilience";
-import {
-  ChallengeHoldExpiredError,
-  ChallengeLinkManager,
-} from "./resilience/challengeLinks";
+import { ChallengeHoldExpiredError, ChallengeLinkManager } from "./resilience/challengeLinks";
 import { LoadDistributor } from "./routing/loadDistributor";
-import {
-  AUTO_CATEGORY_MODELS,
-  type ClassificationResult,
-  classifyTask,
-} from "./routing/taskClassifier";
+import { AUTO_CATEGORY_MODELS, type ClassificationResult, classifyTask } from "./routing/taskClassifier";
 import {
   type DistributionPolicy,
   type StoreRepository,
@@ -171,8 +161,7 @@ export class SmartGatewayRouter {
   getAllProviderViews() {
     const data = this.store.get();
     const views: Array<Record<string, unknown>> = [];
-    const modelsFor = (pid: string) =>
-      data.discoveredModels.filter((m) => m.providerId === pid);
+    const modelsFor = (pid: string) => data.discoveredModels.filter((m) => m.providerId === pid);
 
     // 1. Google Gemini Official Free-Tier API Pool
     const geminiRes: ProviderResilienceSnapshot = this.resilience.getSnapshot(
@@ -190,11 +179,8 @@ export class SmartGatewayRouter {
       driverMode: "http_fetch",
       enabled: data.geminiPool.enabled,
       state:
-        data.geminiPool.keys.length === 0 && geminiRes.state === "HEALTHY"
-          ? "NEEDS_AUTH"
-          : geminiRes.state,
-      reasonCode:
-        data.geminiPool.keys.length === 0 ? "no_api_keys_configured" : geminiRes.reasonCode,
+        data.geminiPool.keys.length === 0 && geminiRes.state === "HEALTHY" ? "NEEDS_AUTH" : geminiRes.state,
+      reasonCode: data.geminiPool.keys.length === 0 ? "no_api_keys_configured" : geminiRes.reasonCode,
       models: geminiDiscovered.length > 0 ? geminiDiscovered.map((m) => m.id) : [...GEMINI_FREE_MODELS],
       discoveredModels: geminiDiscovered,
       activeRequests: geminiRes.activeRequests,
@@ -213,8 +199,7 @@ export class SmartGatewayRouter {
         rpmLimit: k.rpmLimit,
         rpdUsed: k.rpdUsed,
         rpdLimit: k.rpdLimit,
-        cooldownRemainingSeconds:
-          k.cooldownUntilMs > now ? Math.ceil((k.cooldownUntilMs - now) / 1000) : 0,
+        cooldownRemainingSeconds: k.cooldownUntilMs > now ? Math.ceil((k.cooldownUntilMs - now) / 1000) : 0,
         assignedModels: k.assignedModels,
         lastUsedAt: k.lastUsedAt,
       })),
@@ -235,12 +220,8 @@ export class SmartGatewayRouter {
       driverMode: "http_fetch",
       enabled: data.zaiPool.enabled,
       baseUrl: "https://api.z.ai/api/paas/v4",
-      state:
-        data.zaiPool.keys.length === 0 && zaiRes.state === "HEALTHY"
-          ? "NEEDS_AUTH"
-          : zaiRes.state,
-      reasonCode:
-        data.zaiPool.keys.length === 0 ? "no_api_keys_configured" : zaiRes.reasonCode,
+      state: data.zaiPool.keys.length === 0 && zaiRes.state === "HEALTHY" ? "NEEDS_AUTH" : zaiRes.state,
+      reasonCode: data.zaiPool.keys.length === 0 ? "no_api_keys_configured" : zaiRes.reasonCode,
       models: zaiDiscovered.length > 0 ? zaiDiscovered.map((m) => m.id) : [...ZAI_FREE_MODELS],
       discoveredModels: zaiDiscovered,
       activeRequests: zaiRes.activeRequests,
@@ -259,8 +240,7 @@ export class SmartGatewayRouter {
         rpmLimit: k.rpmLimit,
         rpdUsed: k.rpdUsed,
         rpdLimit: k.rpdLimit,
-        cooldownRemainingSeconds:
-          k.cooldownUntilMs > now ? Math.ceil((k.cooldownUntilMs - now) / 1000) : 0,
+        cooldownRemainingSeconds: k.cooldownUntilMs > now ? Math.ceil((k.cooldownUntilMs - now) / 1000) : 0,
         assignedModels: k.assignedModels,
         lastUsedAt: k.lastUsedAt,
       })),
@@ -446,9 +426,7 @@ export class SmartGatewayRouter {
     requestedModel: string,
   ): Array<{ providerId: string; modelId: string; tosClass: "safe" | "experimental/web" }> {
     const data = this.store.get();
-    const cleanModel = requestedModel.includes(":")
-      ? requestedModel.split(":", 2)[1]
-      : requestedModel;
+    const cleanModel = requestedModel.includes(":") ? requestedModel.split(":", 2)[1] : requestedModel;
 
     // Explicit prefix match (e.g. gemini_api/gemini-4-hydrogen)
     if (requestedModel.includes("/")) {
@@ -565,9 +543,7 @@ export class SmartGatewayRouter {
 
     const combo = classification.isAutoRoute
       ? undefined
-      : data.combos.find(
-          (c) => c.enabled && (c.alias === params.chat.model || c.id === params.chat.model),
-        );
+      : data.combos.find((c) => c.enabled && (c.alias === params.chat.model || c.id === params.chat.model));
 
     let distributionPolicy: DistributionPolicy | null = null;
     let candidates: Array<{
@@ -610,10 +586,7 @@ export class SmartGatewayRouter {
           "Simulation requires at least one enabled browser-backed web provider. Select a web provider model or hybrid route (e.g. auto/smart, auto/research, or ai_studio_web).",
         );
       }
-      candidates = [
-        ...allowedWeb,
-        ...candidates.filter((c) => c.tosClass !== "experimental/web"),
-      ];
+      candidates = [...allowedWeb, ...candidates.filter((c) => c.tosClass !== "experimental/web")];
     }
 
     const budgeted = applyClientContextBudget(params.chat.messages, params.client, this.store);
@@ -718,7 +691,8 @@ export class SmartGatewayRouter {
         } catch (err) {
           const latencyMs = Date.now() - hopStart;
           this.loadDistributor.recordModelExecution(step.providerId, step.modelId, latencyMs, false);
-          const is429 = err instanceof Error && (err.message.includes("429") || err.message.includes("cooldown"));
+          const is429 =
+            err instanceof Error && (err.message.includes("429") || err.message.includes("cooldown"));
           this.telemetry.record({
             outcome: is429 ? "rate_limit_429" : "error",
             clientName: params.client,
@@ -794,7 +768,8 @@ export class SmartGatewayRouter {
         } catch (err) {
           const latencyMs = Date.now() - hopStart;
           this.loadDistributor.recordModelExecution(step.providerId, step.modelId, latencyMs, false);
-          const is429 = err instanceof Error && (err.message.includes("429") || err.message.includes("cooldown"));
+          const is429 =
+            err instanceof Error && (err.message.includes("429") || err.message.includes("cooldown"));
           this.telemetry.record({
             outcome: is429 ? "rate_limit_429" : "error",
             clientName: params.client,
@@ -1002,7 +977,8 @@ export class SmartGatewayRouter {
               refreshedCfg,
               this.store,
               this.resilience,
-              async () => this.driver.infer(refreshedCfg, step.modelId, bridgedChat.messages, params.structuredOutput),
+              async () =>
+                this.driver.infer(refreshedCfg, step.modelId, bridgedChat.messages, params.structuredOutput),
             );
             hops.push({
               providerId: webCfg.id,
@@ -1194,7 +1170,8 @@ export class SmartGatewayRouter {
           (err as { challengeType?: string }).challengeType &&
           !(err instanceof DomDriftError)
         ) {
-          const type = (err as { challengeType?: "cloudflare" | "captcha" | "login_wall" }).challengeType ?? "captcha";
+          const type =
+            (err as { challengeType?: "cloudflare" | "captcha" | "login_wall" }).challengeType ?? "captcha";
           this.resilience.freezeOnChallenge(webCfg.id, type, err.message);
           hops.push({
             providerId: webCfg.id,
@@ -1237,9 +1214,40 @@ export class SmartGatewayRouter {
     }
 
     const summary = hops.map((h) => `${h.providerId}:${h.outcome}`).join(", ");
+    const contacted = hops.some((hop) =>
+      [
+        "failed_error",
+        "failed_dom_drift",
+        "failed_429",
+        "needs_auth",
+        "challenge_paused",
+        "dom_drift",
+      ].includes(hop.outcome),
+    );
     jobRec.status = "failed";
     jobRec.elapsedMs = Date.now() - startedAtMs;
     jobRec.errorMessage = `No healthy provider available (${summary})`;
+    this.store.update((draft) => {
+      const hourLabel = new Date().toISOString().slice(11, 13) + ":00";
+      let point = draft.hourlyTraffic.find((p) => p.hourLabel === hourLabel);
+      if (!point) {
+        point = {
+          hourLabel,
+          requests: 0,
+          completed: 0,
+          noResponse: 0,
+          avgLatencyMs: 0,
+          errors: 0,
+        };
+        draft.hourlyTraffic.push(point);
+        if (draft.hourlyTraffic.length > 12) draft.hourlyTraffic.shift();
+      }
+      point.errors += 1;
+      if (contacted) {
+        point.requests += 1;
+        point.noResponse += 1;
+      }
+    });
     throw new Error(jobRec.errorMessage);
   }
 
@@ -1262,8 +1270,7 @@ export class SmartGatewayRouter {
     jobRec.elapsedMs = totalLatency;
     jobRec.resolvedModel = modelId;
     if (jobRec.ttfbMs === null) jobRec.ttfbMs = totalLatency;
-    jobRec.responsePreview =
-      result.content ?? (result.tool_calls ? JSON.stringify(result.tool_calls) : "");
+    jobRec.responsePreview = result.content ?? (result.tool_calls ? JSON.stringify(result.tool_calls) : "");
 
     this.loadDistributor.recordModelExecution(
       providerId,
@@ -1286,9 +1293,17 @@ export class SmartGatewayRouter {
       const existingPt = draft.hourlyTraffic.find((p) => p.hourLabel === hourLabel);
       if (existingPt) {
         existingPt.requests += 1;
+        existingPt.completed += 1;
         existingPt.avgLatencyMs = Math.round(existingPt.avgLatencyMs * 0.8 + totalLatency * 0.2);
       } else {
-        draft.hourlyTraffic.push({ hourLabel, requests: 1, avgLatencyMs: totalLatency, errors: 0 });
+        draft.hourlyTraffic.push({
+          hourLabel,
+          requests: 1,
+          completed: 1,
+          noResponse: 0,
+          avgLatencyMs: totalLatency,
+          errors: 0,
+        });
         if (draft.hourlyTraffic.length > 12) draft.hourlyTraffic.shift();
       }
     });
@@ -1376,7 +1391,10 @@ export class SmartGatewayRouter {
     }
     const snapshot = await this.driver.extractInteractiveSnapshot(wp);
     if (manual && snapshot.nodes.length === 0) {
-      throw new HttpError(409, "No interactive elements were found. Check that the provider chat opens before testing selectors.");
+      throw new HttpError(
+        409,
+        "No interactive elements were found. Check that the provider chat opens before testing selectors.",
+      );
     }
     return this.selectorHealer.healProviderSelectors({
       providerId,
@@ -1420,9 +1438,7 @@ export class SmartGatewayRouter {
     }));
     const activeCount = mapped.filter(
       (j) =>
-        j.status === "running" ||
-        j.status === "streaming_heartbeat" ||
-        j.status === "awaiting_verification",
+        j.status === "running" || j.status === "streaming_heartbeat" || j.status === "awaiting_verification",
     ).length;
     const queuedCount = mapped.filter((j) => j.status === "queued").length;
     return { jobs: mapped, activeCount, queuedCount };
@@ -1439,4 +1455,3 @@ export class SmartGatewayRouter {
     return job;
   }
 }
-

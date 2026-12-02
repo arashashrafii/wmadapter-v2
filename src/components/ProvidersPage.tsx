@@ -34,6 +34,7 @@ import {
   wmadapterClient,
 } from "../api/wmadapterClient";
 import { CircuitBreakerBadge, ProviderStateBadge, TosClassTag } from "./StatusBadge";
+import { HelpTip } from "./ui/HelpTip";
 
 const SESSION_GUIDES: Record<string, { url: string; steps: string[]; field?: string }> = {
   deepseek_web: {
@@ -1138,7 +1139,19 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h1 className="text-xl font-semibold tracking-tight text-slate-100">Providers &amp; Auth</h1>
+          <div className="flex items-center gap-2">
+            <h1 className="text-xl font-semibold tracking-tight text-slate-100">Providers &amp; Auth</h1>
+            <HelpTip title="What lives here">
+              <p>
+                <strong>API pools</strong> use a provider key directly. <strong>Browser sessions</strong>{" "}
+                drive a real chat page with your saved login.
+              </p>
+              <p>
+                Every provider has <strong>Test</strong> and an optional <strong>proxy</strong>; use them
+                before sending real traffic.
+              </p>
+            </HelpTip>
+          </div>
           <p className="mt-1 text-sm text-slate-400">Connect API providers and sign in to web providers.</p>
         </div>
         <button
@@ -1161,9 +1174,15 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
       {/* Section 1: Safe APIs */}
       <section className="space-y-3">
         <div className="flex items-center justify-between">
-          <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-            Official Free-Tier &amp; Custom OpenAI-Compatible APIs
-          </h2>
+          <div className="flex items-center gap-2">
+            <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+              Official Free-Tier &amp; Custom OpenAI-Compatible APIs
+            </h2>
+            <HelpTip title="API providers">
+              These use an API key directly (no browser). Add a key, optionally set an egress proxy, then
+              press <strong>Test</strong> before sending traffic.
+            </HelpTip>
+          </div>
           <span className="text-xs text-emerald-400 font-mono">tos: safe</span>
         </div>
         <div className="grid grid-cols-1 gap-4">{safeApis.map(renderProviderCard)}</div>
@@ -1172,9 +1191,16 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
       {/* Section 2: Browser-Backed Sessions */}
       <section className="space-y-3">
         <div className="flex items-center justify-between">
-          <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-            Browser-Backed Web Sessions (Playwright / CDP Stream)
-          </h2>
+          <div className="flex items-center gap-2">
+            <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+              Browser-Backed Web Sessions (Playwright / CDP Stream)
+            </h2>
+            <HelpTip title="Browser providers">
+              A real chat page driven for you. Press <strong>Login</strong>, sign in (or paste the token),
+              then <strong>Test chat</strong>. These sessions are experimental and can pause for human
+              verification.
+            </HelpTip>
+          </div>
           <span className="text-xs text-amber-300 font-mono">tos: experimental/web</span>
         </div>
         <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">{browserSessions.map(renderProviderCard)}</div>

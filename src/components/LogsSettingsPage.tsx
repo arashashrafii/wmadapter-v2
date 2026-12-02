@@ -19,6 +19,7 @@ import {
   type WMAdapterSettings,
   wmadapterClient,
 } from "../api/wmadapterClient";
+import { HelpTip } from "./ui/HelpTip";
 import { LogCategoryBadge, formatTimestamp } from "./StatusBadge";
 
 interface LogsSettingsPageProps {
@@ -188,11 +189,18 @@ export const LogsSettingsPage: React.FC<LogsSettingsPageProps> = ({
       {/* Header + Sub-nav */}
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h1 className="text-xl font-semibold tracking-tight text-slate-100">
-            Logs, Runtime &amp; Security
-          </h1>
+          <div className="flex items-center gap-2">
+            <h1 className="text-xl font-semibold tracking-tight text-slate-100">
+              Logs, Runtime &amp; Security
+            </h1>
+            <HelpTip title="Logs and settings">
+              Provider and gateway events, the gateway API key, runtime limits and backups. Change settings
+              only when the defaults do not fit your deployment.
+            </HelpTip>
+          </div>
           <p className="mt-1 text-sm text-slate-400">
-            Inspect anti-bot / 429 / circuit-breaker events, tune runtime budgets, rotate keys, and export encrypted config backups.
+            Inspect anti-bot / 429 / circuit-breaker events, tune runtime budgets, rotate keys, and export
+            encrypted config backups.
           </p>
         </div>
         <div className="inline-flex rounded-md border border-slate-800 bg-[#111827] p-1">
@@ -209,9 +217,7 @@ export const LogsSettingsPage: React.FC<LogsSettingsPageProps> = ({
             type="button"
             onClick={() => setSubTab("settings")}
             className={`rounded px-3 py-1.5 text-xs font-medium whitespace-nowrap cursor-pointer ${
-              subTab === "settings"
-                ? "bg-blue-600 text-white"
-                : "text-slate-300 hover:text-slate-100"
+              subTab === "settings" ? "bg-blue-600 text-white" : "text-slate-300 hover:text-slate-100"
             }`}
           >
             Runtime &amp; Context Budgets
@@ -220,9 +226,7 @@ export const LogsSettingsPage: React.FC<LogsSettingsPageProps> = ({
             type="button"
             onClick={() => setSubTab("security")}
             className={`rounded px-3 py-1.5 text-xs font-medium whitespace-nowrap cursor-pointer ${
-              subTab === "security"
-                ? "bg-blue-600 text-white"
-                : "text-slate-300 hover:text-slate-100"
+              subTab === "security" ? "bg-blue-600 text-white" : "text-slate-300 hover:text-slate-100"
             }`}
           >
             Security &amp; Backup
@@ -248,9 +252,7 @@ export const LogsSettingsPage: React.FC<LogsSettingsPageProps> = ({
                   type="button"
                   onClick={() => onChangeLogCategory(cat.id as LogCategory | "all")}
                   className={`rounded px-2.5 py-1 text-xs font-medium whitespace-nowrap cursor-pointer ${
-                    logCategory === cat.id
-                      ? "bg-blue-600 text-white"
-                      : "text-slate-300 hover:bg-slate-800"
+                    logCategory === cat.id ? "bg-blue-600 text-white" : "text-slate-300 hover:bg-slate-800"
                   }`}
                 >
                   {cat.label}
@@ -379,9 +381,7 @@ export const LogsSettingsPage: React.FC<LogsSettingsPageProps> = ({
 
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-xs text-slate-400 mb-1">
-                    Breaker Failure Threshold
-                  </label>
+                  <label className="block text-xs text-slate-400 mb-1">Breaker Failure Threshold</label>
                   <input
                     type="number"
                     min={1}
@@ -397,9 +397,7 @@ export const LogsSettingsPage: React.FC<LogsSettingsPageProps> = ({
                   />
                 </div>
                 <div>
-                  <label className="block text-xs text-slate-400 mb-1">
-                    Breaker Reset Cooldown (sec)
-                  </label>
+                  <label className="block text-xs text-slate-400 mb-1">Breaker Reset Cooldown (sec)</label>
                   <input
                     type="number"
                     min={10}
@@ -452,16 +450,12 @@ export const LogsSettingsPage: React.FC<LogsSettingsPageProps> = ({
                     min={1}
                     max={32}
                     value={draftSettings.maxPages}
-                    onChange={(e) =>
-                      setDraftSettings({ ...draftSettings, maxPages: Number(e.target.value) })
-                    }
+                    onChange={(e) => setDraftSettings({ ...draftSettings, maxPages: Number(e.target.value) })}
                     className="w-full rounded border border-slate-700 bg-[#0B101B] px-3 py-1.5 font-mono text-xs text-slate-100 tabular-nums"
                   />
                 </div>
                 <div>
-                  <label className="block text-xs text-slate-400 mb-1">
-                    Idle Tab Reclamation (ms)
-                  </label>
+                  <label className="block text-xs text-slate-400 mb-1">Idle Tab Reclamation (ms)</label>
                   <input
                     type="number"
                     value={draftSettings.idleTimeoutMs}
@@ -479,9 +473,7 @@ export const LogsSettingsPage: React.FC<LogsSettingsPageProps> = ({
               <div className="grid grid-cols-2 gap-3">
                 <button
                   type="button"
-                  onClick={() =>
-                    setDraftSettings({ ...draftSettings, headless: !draftSettings.headless })
-                  }
+                  onClick={() => setDraftSettings({ ...draftSettings, headless: !draftSettings.headless })}
                   className={`rounded border px-3 py-2 text-left text-xs cursor-pointer ${
                     draftSettings.headless
                       ? "border-blue-500/40 bg-blue-500/10 text-blue-200"
@@ -518,9 +510,7 @@ export const LogsSettingsPage: React.FC<LogsSettingsPageProps> = ({
                 <input
                   type="url"
                   value={draftSettings.publicBaseUrl ?? ""}
-                  onChange={(e) =>
-                    setDraftSettings({ ...draftSettings, publicBaseUrl: e.target.value })
-                  }
+                  onChange={(e) => setDraftSettings({ ...draftSettings, publicBaseUrl: e.target.value })}
                   placeholder="https://gateway.example.com"
                   className="w-full rounded border border-slate-700 bg-[#0B101B] px-3 py-1.5 font-mono text-xs text-slate-100"
                 />
@@ -528,9 +518,7 @@ export const LogsSettingsPage: React.FC<LogsSettingsPageProps> = ({
 
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-xs text-slate-400 mb-1">
-                    Default Challenge Policy
-                  </label>
+                  <label className="block text-xs text-slate-400 mb-1">Default Challenge Policy</label>
                   <select
                     value={draftSettings.challengePolicy ?? "spillover_first"}
                     onChange={(e) =>
@@ -546,9 +534,7 @@ export const LogsSettingsPage: React.FC<LogsSettingsPageProps> = ({
                   </select>
                 </div>
                 <div>
-                  <label className="block text-xs text-slate-400 mb-1">
-                    Stream Hold Timeout (sec)
-                  </label>
+                  <label className="block text-xs text-slate-400 mb-1">Stream Hold Timeout (sec)</label>
                   <input
                     type="number"
                     min={15}
@@ -677,9 +663,7 @@ export const LogsSettingsPage: React.FC<LogsSettingsPageProps> = ({
 
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-xs text-slate-400 mb-1">
-                    Interval (minutes)
-                  </label>
+                  <label className="block text-xs text-slate-400 mb-1">Interval (minutes)</label>
                   <input
                     type="number"
                     min={5}
@@ -695,9 +679,7 @@ export const LogsSettingsPage: React.FC<LogsSettingsPageProps> = ({
                   />
                 </div>
                 <div>
-                  <label className="block text-xs text-slate-400 mb-1">
-                    Reflection Model Alias
-                  </label>
+                  <label className="block text-xs text-slate-400 mb-1">Reflection Model Alias</label>
                   <input
                     type="text"
                     value={draftSettings.evolutionModel ?? "gemini-4-hydrogen"}
@@ -732,17 +714,13 @@ export const LogsSettingsPage: React.FC<LogsSettingsPageProps> = ({
 
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 pt-2 border-t border-slate-800">
                 <div>
-                  <label className="block text-xs text-slate-400 mb-1">
-                    Self-Healing DOM Mode
-                  </label>
+                  <label className="block text-xs text-slate-400 mb-1">Self-Healing DOM Mode</label>
                   <select
                     value={draftSettings.selectorHealMode ?? "require_approval"}
                     onChange={(e) =>
                       setDraftSettings({
                         ...draftSettings,
-                        selectorHealMode: e.target.value as
-                          | "require_approval"
-                          | "auto_apply_verified",
+                        selectorHealMode: e.target.value as "require_approval" | "auto_apply_verified",
                       })
                     }
                     className="w-full rounded border border-slate-700 bg-[#0B101B] px-2.5 py-1.5 text-xs text-slate-100"
@@ -752,9 +730,7 @@ export const LogsSettingsPage: React.FC<LogsSettingsPageProps> = ({
                   </select>
                 </div>
                 <div>
-                  <label className="block text-xs text-slate-400 mb-1">
-                    Selector Healing Model Alias
-                  </label>
+                  <label className="block text-xs text-slate-400 mb-1">Selector Healing Model Alias</label>
                   <input
                     type="text"
                     value={draftSettings.selectorHealModel ?? "gemini-4-hydrogen"}
@@ -861,7 +837,11 @@ export const LogsSettingsPage: React.FC<LogsSettingsPageProps> = ({
                 }}
                 className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-900 px-2.5 text-xs text-slate-200 hover:bg-slate-800 cursor-pointer"
               >
-                {copiedKey ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
+                {copiedKey ? (
+                  <Check className="h-3.5 w-3.5 text-emerald-400" />
+                ) : (
+                  <Copy className="h-3.5 w-3.5" />
+                )}
                 {copiedKey ? "Copied" : "Copy"}
               </button>
             </div>
@@ -909,9 +889,7 @@ export const LogsSettingsPage: React.FC<LogsSettingsPageProps> = ({
               Change Admin Dashboard Password
             </div>
             <div>
-              <label className="block text-xs text-slate-400 mb-1">
-                New Password (min 8 characters)
-              </label>
+              <label className="block text-xs text-slate-400 mb-1">New Password (min 8 characters)</label>
               <input
                 type="password"
                 minLength={8}
@@ -946,7 +924,13 @@ export const LogsSettingsPage: React.FC<LogsSettingsPageProps> = ({
           >
             <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 pb-2.5">
               <span className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-                Full Store Backup &amp; Restore (data/store.json)
+                <span className="inline-flex items-center gap-2">
+                  Full Store Backup &amp; Restore
+                  <HelpTip title="Backup contents">
+                    Includes routing, providers, settings and encrypted secrets. Keep the file private: treat
+                    it like a password vault.
+                  </HelpTip>
+                </span>
               </span>
               <button
                 type="button"
@@ -958,7 +942,8 @@ export const LogsSettingsPage: React.FC<LogsSettingsPageProps> = ({
               </button>
             </div>
             <p className="text-xs text-slate-400">
-              Secrets remain AES-256-GCM encrypted inside the backup payload. Paste a previously exported backup JSON below to restore providers, combos, and settings.
+              Secrets remain AES-256-GCM encrypted inside the backup payload. Paste a previously exported
+              backup JSON below to restore providers, combos, and settings.
             </p>
             <textarea
               rows={5}

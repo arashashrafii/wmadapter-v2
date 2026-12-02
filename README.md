@@ -54,6 +54,12 @@ Free-tier developer APIs (Google AI Studio, Z.ai, NVIDIA NIM, Groq, OpenRouter) 
   Per-provider circuit breakers (`CLOSED` -> `OPEN` -> `HALF_OPEN`), exponential `429` cooldowns + per-model lockouts, consecutive turn-streak caps, serialized concurrency=1 humanized turn jitter, and an instant **Emergency Pause All Web Providers** switch.
 - **Anti-Detect Humanized Browser Turns**
   Every web turn is driven the way a person drives a chat console: a coherent per-profile Chrome fingerprint (UA + Client Hints + locale + timezone + viewport, persisted in `profiles/<provider>/.wmadapter-fingerprint.json`), an init script that removes `navigator.webdriver`, headless plugin gaps and permission quirks, curved pointer paths with hover dwell, key-by-key typing with realistic cadence (`Shift` for shifted keys, `Shift+Enter` for newlines, think-pauses between words), a verified composer write, and `Enter` on a focused composer before any button fallback. Long agent prompts are typed for a stretch and pasted for the remainder. See [Humanized browser turns](#humanized-browser-turns).
+- **Simple by Default, Detailed on Demand**
+  The Overview answers "is it healthy, how many requests came back, what broke?"
+  in one chart. Routing presents a single endpoint with one default model and a
+  policy per task, with combo editing collapsed. Clients switches every client
+  between *all combos* and *one model* with one control. Question-mark help is
+  available on every page and section.
 - **API Key Validation & Per-Provider Egress Proxies**
   Every API-key provider (Gemini pool, Z.ai pool, custom OpenAI-compatible) can route
   through its own HTTP/SOCKS egress proxy, with encrypted proxy passwords. **Test key**

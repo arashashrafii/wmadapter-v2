@@ -31,6 +31,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - API key validation from the dashboard: `POST /admin/api-keys/validate` performs
   an authenticated model-list call through the provider's proxy and reports
   status, latency, egress and actionable failure reasons without echoing keys.
+- Simplified control plane: the Overview is one request-outcome chart (sent,
+  completed, no response) plus provider health; Routing shows one endpoint with
+  one default model and a policy per task; Clients exposes an "all combos or one
+  model" switch that updates every client config at once.
+- Contextual help: a `HelpTip` question-mark control on every page and on the
+  non-obvious sections (outcomes, access mode, proxies, backup, combo steps).
 
 ### Changed
 
@@ -48,6 +54,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and saves in one action.
 - DeepSeek health checks could report an AWS WAF / CloudFront interstitial as a
   healthy page, then fail the turn after a wasted click cycle.
+- Image generation no longer returns a placeholder 1×1 PNG from a live driver;
+  when no verified image flow exists the endpoint returns a clear 503 instead of
+  a fake success.
 
 ## [2.0.0] - 2026-12-02
 

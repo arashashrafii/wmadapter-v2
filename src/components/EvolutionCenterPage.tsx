@@ -22,6 +22,7 @@ import {
   type WMAdapterSettings,
   wmadapterClient,
 } from "../api/wmadapterClient";
+import { HelpTip } from "./ui/HelpTip";
 import { formatTimestamp } from "./StatusBadge";
 
 interface EvolutionCenterPageProps {
@@ -198,9 +199,16 @@ export const EvolutionCenterPage: React.FC<EvolutionCenterPageProps> = ({
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h1 className="text-xl font-semibold tracking-tight text-slate-100">
-            Goal-Driven Evolution Center
-          </h1>
+          <div className="flex items-center gap-2">
+            <h1 className="text-xl font-semibold tracking-tight text-slate-100">
+              Goal-Driven Evolution Center
+            </h1>
+            <HelpTip title="Advanced tuning">
+              Optional self-tuning: scores the gateway, proposes selector or pacing changes and
+              stores a rollback snapshot. Nothing is applied without your approval — you can ignore
+              this page entirely.
+            </HelpTip>
+          </div>
           <p className="mt-1 text-sm text-slate-400">
             Telemetry-driven optimization &amp; self-healing DOM selector proposals with rollback snapshots and read-only Tier 2 diff exports.
           </p>

@@ -133,11 +133,7 @@ function msgText(content: unknown): string {
 }
 
 function escapeXml(str: string): string {
-  return str
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
+  return str.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 }
 
 function synthesizeSchema(schema: Record<string, unknown> | undefined): unknown {
@@ -186,24 +182,48 @@ export class SimulatedBrowserDriver implements BrowserDriver {
     await new Promise((r) => setTimeout(r, 90));
     if (cfg.id === "deepseek_web") {
       return [
-        { id: "deepseek-chat", displayName: "DeepSeek V3 Chat (Web)", capabilities: ["coding", "research", "fast"] },
-        { id: "deepseek-reasoner", displayName: "DeepSeek R1 Reasoner (Web)", capabilities: ["reasoning", "coding"] },
+        {
+          id: "deepseek-chat",
+          displayName: "DeepSeek V3 Chat (Web)",
+          capabilities: ["coding", "research", "fast"],
+        },
+        {
+          id: "deepseek-reasoner",
+          displayName: "DeepSeek R1 Reasoner (Web)",
+          capabilities: ["reasoning", "coding"],
+        },
         { id: "deepseek-v3.2-coder", displayName: "DeepSeek V3.2 Coder (Web)", capabilities: ["coding"] },
       ];
     }
     if (cfg.id === "qwen_web") {
       return [
         { id: "qwen-chat", displayName: "Qwen Chat (Web)", capabilities: ["coding", "research", "fast"] },
-        { id: "qwen3.8-max", displayName: "Qwen 3.8 Max (Web)", capabilities: ["coding", "reasoning", "research"] },
-        { id: "qwen3.7-plus", displayName: "Qwen 3.7 Plus (Web)", capabilities: ["coding", "research", "fast"] },
+        {
+          id: "qwen3.8-max",
+          displayName: "Qwen 3.8 Max (Web)",
+          capabilities: ["coding", "reasoning", "research"],
+        },
+        {
+          id: "qwen3.7-plus",
+          displayName: "Qwen 3.7 Plus (Web)",
+          capabilities: ["coding", "research", "fast"],
+        },
         { id: "qwen3.8-coder", displayName: "Qwen 3.8 Coder (Web)", capabilities: ["coding"] },
-        { id: "qwen3.8-omni-flash", displayName: "Qwen 3.8 Omni Flash (Web)", capabilities: ["vision", "fast", "research"] },
+        {
+          id: "qwen3.8-omni-flash",
+          displayName: "Qwen 3.8 Omni Flash (Web)",
+          capabilities: ["vision", "fast", "research"],
+        },
         { id: "qwen-image-3.0", displayName: "Qwen Image 3.0 (Web)", capabilities: ["image_gen"] },
       ];
     }
     if (cfg.id === "z_ai_web") {
       return [
-        { id: "glm-5.3", displayName: "GLM-5.3 (Z.ai Web)", capabilities: ["coding", "reasoning", "research"] },
+        {
+          id: "glm-5.3",
+          displayName: "GLM-5.3 (Z.ai Web)",
+          capabilities: ["coding", "reasoning", "research"],
+        },
         { id: "glm-5.3-flash", displayName: "GLM-5.3 Flash (Z.ai Web)", capabilities: ["fast", "coding"] },
         { id: "glm-5.2", displayName: "GLM-5.2 (Z.ai Web)", capabilities: ["coding", "research"] },
       ];
@@ -233,7 +253,10 @@ export class SimulatedBrowserDriver implements BrowserDriver {
   ): Promise<ProviderResult> {
     await new Promise((r) => setTimeout(r, 180));
 
-    if (cfg.id === "ai_studio_web" && (!messages.some((m) => m.role === "system" && msgText(m.content).includes("<wmadapter_tools>")))) {
+    if (
+      cfg.id === "ai_studio_web" &&
+      !messages.some((m) => m.role === "system" && msgText(m.content).includes("<wmadapter_tools>"))
+    ) {
       return this.aiStudioAdapter.simulatePlaygroundResponse(cfg, model, messages, structuredOutput);
     }
 
@@ -471,11 +494,14 @@ export class PlaywrightDriver implements BrowserDriver {
   private readonly fallback = new SimulatedBrowserDriver();
   private readonly aiStudioAdapter = new AiStudioWebAdapter();
   private readonly fingerprints = new Map<string, BrowserFingerprint>();
-  private readonly chatTestContexts = new Map<string, {
-    context: Record<string, unknown> & { close(): Promise<void> };
-    fingerprint: string;
-    ready: boolean;
-  }>();
+  private readonly chatTestContexts = new Map<
+    string,
+    {
+      context: Record<string, unknown> & { close(): Promise<void> };
+      fingerprint: string;
+      ready: boolean;
+    }
+  >();
 
   private async loadPlaywright(): Promise<{
     chromium: {
@@ -581,7 +607,10 @@ export class PlaywrightDriver implements BrowserDriver {
     return { speed: Number.isFinite(speed) && speed >= 0 ? speed : 1 };
   }
 
-  private async installStealth(context: { addInitScript: (script: string) => Promise<void> }, cfg: StoredWebProviderConfig): Promise<void> {
+  private async installStealth(
+    context: { addInitScript: (script: string) => Promise<void> },
+    cfg: StoredWebProviderConfig,
+  ): Promise<void> {
     const fp = this.fingerprintFor(cfg);
     await context.addInitScript(buildStealthInitScript(fp)).catch(() => {});
     const major = majorVersion(fp.userAgent);
@@ -617,7 +646,10 @@ export class PlaywrightDriver implements BrowserDriver {
     cfg: StoredWebProviderConfig,
     context: {
       addCookies?: (cookies: unknown[]) => Promise<void>;
-      addInitScript: (script: (entry: { origin: string; value: string; revision: string }) => void, entry: { origin: string; value: string; revision: string }) => Promise<void>;
+      addInitScript: (
+        script: (entry: { origin: string; value: string; revision: string }) => void,
+        entry: { origin: string; value: string; revision: string },
+      ) => Promise<void>;
     },
   ): Promise<void> {
     if (!cfg.encryptedStorageState) return;
@@ -643,16 +675,19 @@ export class PlaywrightDriver implements BrowserDriver {
       return;
     }
     const revision = crypto.createHash("sha256").update(token).digest("hex");
-    await context.addInitScript(({ origin, value, revision }) => {
-      if (location.origin !== origin || window !== window.top) return;
-      const marker = "wmadapter:imported-token-revision";
-      const applied = localStorage.getItem(marker);
-      if (applied === revision) return;
-      // Apply each explicitly imported credential once per profile. Keep the
-      // provider's subsequent token updates on ordinary navigation.
-      localStorage.setItem("userToken", value);
-      localStorage.setItem(marker, revision);
-    }, { origin, value: token, revision });
+    await context.addInitScript(
+      ({ origin, value, revision }) => {
+        if (location.origin !== origin || window !== window.top) return;
+        const marker = "wmadapter:imported-token-revision";
+        const applied = localStorage.getItem(marker);
+        if (applied === revision) return;
+        // Apply each explicitly imported credential once per profile. Keep the
+        // provider's subsequent token updates on ordinary navigation.
+        localStorage.setItem("userToken", value);
+        localStorage.setItem(marker, revision);
+      },
+      { origin, value: token, revision },
+    );
   }
 
   /**
@@ -687,19 +722,32 @@ export class PlaywrightDriver implements BrowserDriver {
               countOf('[role="textbox"]').length > 0,
             blocked: body.includes("request blocked") || body.includes("could not be satisfied"),
             captcha:
-              Boolean(document.querySelector('[class*="cf-turnstile"], iframe[src*="challenges.cloudflare.com"], [class*="captcha"]')) ||
-              body.includes("verify you are human"),
+              Boolean(
+                document.querySelector(
+                  '[class*="cf-turnstile"], iframe[src*="challenges.cloudflare.com"], [class*="captcha"]',
+                ),
+              ) || body.includes("verify you are human"),
             password: countOf('input[type="password"]').length > 0,
             composer: countOf("textarea").length > 0 || countOf('[contenteditable="true"]').length > 0,
             textbox: countOf('[role="textbox"]').length > 0,
             // AWS WAF / CloudFront interstitial (x-amzn-waf-action: challenge).
             waf:
-              Boolean(document.querySelector("#captcha-container, #challenge-container, [id*='waf-challenge']")) ||
+              Boolean(
+                document.querySelector("#captcha-container, #challenge-container, [id*='waf-challenge']"),
+              ) ||
               body.includes("verifying your connection") ||
               body.includes("checking your browser"),
           };
         })
-                .catch(() => ({ ready: false, blocked: false, captcha: false, password: false, composer: false, textbox: false, waf: false }));
+        .catch(() => ({
+          ready: false,
+          blocked: false,
+          captcha: false,
+          password: false,
+          composer: false,
+          textbox: false,
+          waf: false,
+        }));
       const url = page.url();
       const signature = `${url}|${snap.ready}|${snap.blocked}|${snap.captcha}`;
       if (signature !== lastSignature || url !== lastUrl) {
@@ -731,7 +779,10 @@ export class PlaywrightDriver implements BrowserDriver {
 
   /* -------------------------- Humanized interaction ------------------------- */
 
-  private challengeError(detail: string, type: "login_wall" | "captcha" | "cloudflare" = "login_wall"): Error {
+  private challengeError(
+    detail: string,
+    type: "login_wall" | "captcha" | "cloudflare" = "login_wall",
+  ): Error {
     return Object.assign(new Error(detail), { challengeType: type });
   }
 
@@ -756,7 +807,9 @@ export class PlaywrightDriver implements BrowserDriver {
             blocked:
               body.includes("request blocked") ||
               body.includes("could not be satisfied") ||
-              Boolean(document.querySelector('[class*="cf-turnstile"], iframe[src*="challenges.cloudflare.com"]')),
+              Boolean(
+                document.querySelector('[class*="cf-turnstile"], iframe[src*="challenges.cloudflare.com"]'),
+              ),
             composer:
               document.querySelectorAll('textarea, [contenteditable="true"], [role="textbox"]').length > 0,
             password: Boolean(document.querySelector('input[type="password"]')),
@@ -794,7 +847,10 @@ export class PlaywrightDriver implements BrowserDriver {
     const composer = await this.composerLocator(page, anchor.selector);
     if (!composer) throw this.challengeError("Provider login required");
     if (anchor.box) {
-      const start = { x: Math.round(anchor.box.x + anchor.box.width * 0.15), y: Math.round(anchor.box.y + anchor.box.height * 0.5) };
+      const start = {
+        x: Math.round(anchor.box.x + anchor.box.width * 0.15),
+        y: Math.round(anchor.box.y + anchor.box.height * 0.5),
+      };
       await humanClick(humanPage, anchor.box, pacing);
       // Read what was typed, then re-enter the composer to keep the caret live.
       await humanPause(pacing, 180, 520);
@@ -834,8 +890,10 @@ export class PlaywrightDriver implements BrowserDriver {
         await this.typeTextSegments(page, planTyping(promptText, pacing));
       }
       const after = await readLength();
-      if (after >= 0 && after >= expectedLength - 2) return { keystrokes: promptText.length, usedFallback: false };
-      if (after >= 0 && before >= 0 && after > before) return { keystrokes: promptText.length, usedFallback: false };
+      if (after >= 0 && after >= expectedLength - 2)
+        return { keystrokes: promptText.length, usedFallback: false };
+      if (after >= 0 && before >= 0 && after > before)
+        return { keystrokes: promptText.length, usedFallback: false };
       throw new Error(`composer length ${after} < ${expectedLength}`);
     } catch {
       await composer.first().fill(promptText, { timeout: 15_000 });
@@ -849,7 +907,10 @@ export class PlaywrightDriver implements BrowserDriver {
    * are batched into one `keyboard.type()` call; think-pauses flush the batch so
    * the DOM sees the same idle gaps a human produces.
    */
-  private async typeTextSegments(humanPage: HumanKeyboardPage, segments: ReturnType<typeof planTyping>): Promise<void> {
+  private async typeTextSegments(
+    humanPage: HumanKeyboardPage,
+    segments: ReturnType<typeof planTyping>,
+  ): Promise<void> {
     let batch = "";
     const flush = async () => {
       if (!batch) return;
@@ -880,7 +941,12 @@ export class PlaywrightDriver implements BrowserDriver {
    */
   private async focusAndInsert(
     page: PlaywrightLikePage,
-    composer: { first: () => { click: (o?: Record<string, unknown>) => Promise<void>; press?: (k: string) => Promise<void> } },
+    composer: {
+      first: () => {
+        click: (o?: Record<string, unknown>) => Promise<void>;
+        press?: (k: string) => Promise<void>;
+      };
+    },
     tail: string,
   ): Promise<boolean> {
     if (!tail) return true;
@@ -934,13 +1000,14 @@ export class PlaywrightDriver implements BrowserDriver {
     pacing: HumanizePacing,
   ): Promise<AnchorInfo | null> {
     const visible = await findVisibleAnchors(page, sendSelectors);
-    const sendAnchor = visible.length > 0
-      ? await findVisibleAnchor(page, providerId, "sendButton", visible, challengeSelectors, {
-          requireEnabled: false,
-          preferLast: true,
-          timeoutMs: 3_000,
-        }).catch(() => null)
-      : null;
+    const sendAnchor =
+      visible.length > 0
+        ? await findVisibleAnchor(page, providerId, "sendButton", visible, challengeSelectors, {
+            requireEnabled: false,
+            preferLast: true,
+            timeoutMs: 3_000,
+          }).catch(() => null)
+        : null;
     await humanPause(pacing, 120, 380);
     await humanPage.keyboard.press("Enter");
     await humanPause(pacing, 700, 1_400);
@@ -964,10 +1031,7 @@ export class PlaywrightDriver implements BrowserDriver {
   }
 
   /** Heuristic: the send control flips to a stop control, or the DOM starts streaming. */
-  private async turnStarted(
-    page: PlaywrightLikePage,
-    sendAnchor: AnchorInfo | null,
-  ): Promise<boolean> {
+  private async turnStarted(page: PlaywrightLikePage, sendAnchor: AnchorInfo | null): Promise<boolean> {
     try {
       // Turn "started" when a stop/generating control is visible or the send
       // control flipped to its disabled state; the composer is busy either way.
@@ -975,7 +1039,10 @@ export class PlaywrightDriver implements BrowserDriver {
         const nodes = Array.from(document.querySelectorAll('[role="button"], button'));
         const isBusy = nodes.some((b) => {
           const label = ((b.getAttribute("aria-label") ?? "") + " " + (b.textContent ?? "")).toLowerCase();
-          return (label.includes("stop") || label.includes("generating")) && (b as HTMLElement).offsetParent !== null;
+          return (
+            (label.includes("stop") || label.includes("generating")) &&
+            (b as HTMLElement).offsetParent !== null
+          );
         });
         const sendDisabled = nodes.some((b) => {
           const role = b.getAttribute("role");
@@ -1033,7 +1100,10 @@ export class PlaywrightDriver implements BrowserDriver {
           const buttons = Array.from(document.querySelectorAll('[role="button"], button'));
           const stopShown = buttons.some((b) => {
             const label = ((b.getAttribute("aria-label") ?? "") + " " + (b.textContent ?? "")).toLowerCase();
-            return (label.includes("stop") || label.includes("generating")) && (b as HTMLElement).offsetParent !== null;
+            return (
+              (label.includes("stop") || label.includes("generating")) &&
+              (b as HTMLElement).offsetParent !== null
+            );
           });
           const bodyText = (document.body?.innerText || "").toLowerCase();
           return {
@@ -1144,7 +1214,9 @@ export class PlaywrightDriver implements BrowserDriver {
         // DeepSeek's edge answers the bare navigation with a 202 loading shell and
         // only decides where to send the tab once React runs. Waiting only for
         // "commit" misreads that shell as a success, so settle on the real page.
-        const response = await page.goto(cfg.loginUrl, { waitUntil: "domcontentloaded", timeout: 30_000 }).catch(() => null);
+        const response = await page
+          .goto(cfg.loginUrl, { waitUntil: "domcontentloaded", timeout: 30_000 })
+          .catch(() => null);
         const status = response?.status();
         const settle = await this.settleProviderPage(page, cfg);
         const edgeBlocked = Boolean(
@@ -1154,7 +1226,9 @@ export class PlaywrightDriver implements BrowserDriver {
               return (
                 bodyText.includes("request blocked") ||
                 bodyText.includes("could not be satisfied") ||
-                Boolean(document.querySelector("#captcha-container, #challenge-container, [id*='waf-challenge']"))
+                Boolean(
+                  document.querySelector("#captcha-container, #challenge-container, [id*='waf-challenge']"),
+                )
               );
             })
             .catch(() => false),
@@ -1205,8 +1279,9 @@ export class PlaywrightDriver implements BrowserDriver {
           );
           return {
             hasTurnstile:
-              Boolean(document.querySelector('[class*="cf-turnstile"], iframe[src*="challenges.cloudflare.com"]')) ||
-              bodyText.includes("verify you are human"),
+              Boolean(
+                document.querySelector('[class*="cf-turnstile"], iframe[src*="challenges.cloudflare.com"]'),
+              ) || bodyText.includes("verify you are human"),
             hasCaptcha:
               Boolean(document.querySelector('[class*="captcha"], iframe[src*="captcha"]')) ||
               bodyText.includes("captcha"),
@@ -1233,7 +1308,9 @@ export class PlaywrightDriver implements BrowserDriver {
             ok: false,
             driverMode: "playwright",
             challengeType: probe.hasCaptcha ? "captcha" : "login_wall",
-            detail: probe.hasCaptcha ? "CAPTCHA verification detected in Playwright DOM" : "Provider login required",
+            detail: probe.hasCaptcha
+              ? "CAPTCHA verification detected in Playwright DOM"
+              : "Provider login required",
             latencyMs: Date.now() - start,
           };
         }
@@ -1291,16 +1368,16 @@ export class PlaywrightDriver implements BrowserDriver {
           const collected = new Set<string>();
           const selectors =
             pid === "deepseek_web"
-              ? ['[data-model-id]', '[class*="model"]', 'button']
+              ? ["[data-model-id]", '[class*="model"]', "button"]
               : pid === "qwen_web"
-                ? ['[data-model]', '[class*="model-selector"] *', 'button']
+                ? ["[data-model]", '[class*="model-selector"] *', "button"]
                 : pid === "z_ai_web"
-                  ? ['[data-model-id]', '[class*="model-select"] *', 'button']
+                  ? ["[data-model-id]", '[class*="model-select"] *', "button"]
                   : [
-                      'ms-model-selector button',
+                      "ms-model-selector button",
                       '[data-test-id*="model"]',
-                      'mat-option',
-                      '[data-model-id]',
+                      "mat-option",
+                      "[data-model-id]",
                       '[aria-label*="Gemini"]',
                     ];
           for (const sel of selectors) {
@@ -1308,11 +1385,7 @@ export class PlaywrightDriver implements BrowserDriver {
               const attr = el.getAttribute("data-model-id") || el.getAttribute("data-model") || "";
               const txt = (el.textContent || "").trim();
               const candidate = attr || txt;
-              if (
-                candidate &&
-                candidate.length < 48 &&
-                /deepseek|qwen|gemini|glm/i.test(candidate)
-              ) {
+              if (candidate && candidate.length < 48 && /deepseek|qwen|gemini|glm/i.test(candidate)) {
                 collected.add(candidate.toLowerCase().replace(/\s+/g, "-"));
               }
             }
@@ -1330,10 +1403,20 @@ export class PlaywrightDriver implements BrowserDriver {
               const caps: ModelCapability[] = [];
               if (lower.includes("image")) caps.push("image_gen");
               else {
-                if (lower.includes("reason") || lower.includes("r1") || lower.includes("pro") || lower.includes("hydrogen")) {
+                if (
+                  lower.includes("reason") ||
+                  lower.includes("r1") ||
+                  lower.includes("pro") ||
+                  lower.includes("hydrogen")
+                ) {
                   caps.push("reasoning");
                 }
-                if (lower.includes("vl") || lower.includes("omni") || lower.includes("vision") || cfg.id === "ai_studio_web") {
+                if (
+                  lower.includes("vl") ||
+                  lower.includes("omni") ||
+                  lower.includes("vision") ||
+                  cfg.id === "ai_studio_web"
+                ) {
                   caps.push("vision");
                 }
                 if (lower.includes("flash") || lower.includes("lite")) caps.push("fast");
@@ -1428,8 +1511,14 @@ export class PlaywrightDriver implements BrowserDriver {
               const loc = page.locator(sel);
               const count = await loc.count();
               if (count === 1) {
-                const visible = await loc.first().isVisible().catch(() => false);
-                const enabled = await loc.first().isEnabled().catch(() => false);
+                const visible = await loc
+                  .first()
+                  .isVisible()
+                  .catch(() => false);
+                const enabled = await loc
+                  .first()
+                  .isEnabled()
+                  .catch(() => false);
                 if (visible && enabled) {
                   verified = { slot, selector: sel, matchedCount: 1, visible, enabled, passed: true };
                   break;
@@ -1472,10 +1561,18 @@ export class PlaywrightDriver implements BrowserDriver {
     this.lastDomDrift = null;
     this.failedChallenge = null;
     const previous = this.chatTurns.get(cfg.profileDir) ?? Promise.resolve();
-    const turn = previous.catch(() => {}).then(() => this.runChatTurn(
-      cfg, model, messages, structuredOutput, requireLive,
-      keepTab || this.chatTestContexts.has(cfg.profileDir),
-    ));
+    const turn = previous
+      .catch(() => {})
+      .then(() =>
+        this.runChatTurn(
+          cfg,
+          model,
+          messages,
+          structuredOutput,
+          requireLive,
+          keepTab || this.chatTestContexts.has(cfg.profileDir),
+        ),
+      );
     this.chatTurns.set(cfg.profileDir, turn);
     try {
       return await turn;
@@ -1516,9 +1613,11 @@ export class PlaywrightDriver implements BrowserDriver {
         cached = undefined;
       }
       fs.mkdirSync(profileDir, { recursive: true, mode: 0o700 });
-      const context = (cached?.context ?? await pw.chromium.launchPersistentContext(
-        profileDir, this.buildContextOptions(cfg, true),
-      )) as Record<string, unknown> & {
+      const context = (cached?.context ??
+        (await pw.chromium.launchPersistentContext(
+          profileDir,
+          this.buildContextOptions(cfg, true),
+        ))) as Record<string, unknown> & {
         on: (event: "close", listener: () => void) => void;
         newPage: () => Promise<Record<string, unknown>>;
         pages: () => Array<Record<string, unknown>>;
@@ -1531,7 +1630,8 @@ export class PlaywrightDriver implements BrowserDriver {
         cached = { context, fingerprint, ready: false };
         this.chatTestContexts.set(profileDir, cached);
         context.on("close", () => {
-          if (this.chatTestContexts.get(profileDir)?.context === context) this.chatTestContexts.delete(profileDir);
+          if (this.chatTestContexts.get(profileDir)?.context === context)
+            this.chatTestContexts.delete(profileDir);
         });
       }
       try {
@@ -1565,40 +1665,68 @@ export class PlaywrightDriver implements BrowserDriver {
         const pacing = this.pacingFor(cfg);
         const humanPage = page as unknown as PlaywrightLikePage & HumanPointerPage & HumanKeyboardPage;
 
-        const promptSelectors = cfg.id === "deepseek_web"
-          ? ["textarea#chat-input", ...selectors.promptInput]
-          : selectors.promptInput;
-        const sendSelectors = cfg.id === "deepseek_web"
-          ? [...selectors.sendButton, '[role="button"].ds-button--primary:not(.ds-button--disabled)']
-          : selectors.sendButton;
+        const promptSelectors =
+          cfg.id === "deepseek_web"
+            ? ["textarea#chat-input", ...selectors.promptInput]
+            : selectors.promptInput;
+        const sendSelectors =
+          cfg.id === "deepseek_web"
+            ? [...selectors.sendButton, '[role="button"].ds-button--primary:not(.ds-button--disabled)']
+            : selectors.sendButton;
         const anchorTimeout = keepTab ? 12_000 : 4_500;
 
         // DeepSeek streams state updates as well as text. Use its rendered answer.
         const deepseekAnswerSelector = ".ds-markdown";
-        const previousAnswers = cfg.id === "deepseek_web"
-          ? await page.locator(deepseekAnswerSelector).count().catch(() => 0)
-          : 0;
-        const previousText = cfg.id === "deepseek_web" && previousAnswers > 0
-          ? await this.lastAnswerText(page, deepseekAnswerSelector)
-          : "";
+        const previousAnswers =
+          cfg.id === "deepseek_web"
+            ? await page
+                .locator(deepseekAnswerSelector)
+                .count()
+                .catch(() => 0)
+            : 0;
+        const previousText =
+          cfg.id === "deepseek_web" && previousAnswers > 0
+            ? await this.lastAnswerText(page, deepseekAnswerSelector)
+            : "";
         const tap = attachResponseInterceptor(page, cfg.id);
         try {
           const promptAnchor = await findVisibleAnchor(
-            page, cfg.id, "promptInput", promptSelectors, selectors.challengeIndicator,
+            page,
+            cfg.id,
+            "promptInput",
+            promptSelectors,
+            selectors.challengeIndicator,
             { timeoutMs: anchorTimeout },
           );
-          const typed = await this.typePromptLikeHuman(humanPage, humanPage, promptAnchor, promptText, pacing);
+          const typed = await this.typePromptLikeHuman(
+            humanPage,
+            humanPage,
+            promptAnchor,
+            promptText,
+            pacing,
+          );
 
           // A person takes a breath before sending; DeepSeek disables the send
           // control until the composer's change handler has run.
           await humanPause(pacing, 320, 1250);
           const sendAnchor = await this.pressSendLikeHuman(
-            humanPage, cfg.id, humanPage, sendSelectors, selectors.challengeIndicator, typed.keystrokes, pacing,
+            humanPage,
+            cfg.id,
+            humanPage,
+            sendSelectors,
+            selectors.challengeIndicator,
+            typed.keystrokes,
+            pacing,
           );
 
           if (cfg.id === "deepseek_web") {
             const answer = await this.waitForDeepSeekAnswer(
-              page, deepseekAnswerSelector, previousAnswers, previousText, sendAnchor, pacing,
+              page,
+              deepseekAnswerSelector,
+              previousAnswers,
+              previousText,
+              sendAnchor,
+              pacing,
             );
             const tapped = tap.getLatestText();
             // The DOM renders the complete Markdown; the tap covers the case
@@ -1615,7 +1743,10 @@ export class PlaywrightDriver implements BrowserDriver {
           for (const respSel of selectors.responseContainer) {
             const loc = page.locator(respSel);
             if ((await loc.count().catch(() => 0)) > 0) {
-              const txt = await loc.first().innerText().catch(() => "");
+              const txt = await loc
+                .first()
+                .innerText()
+                .catch(() => "");
               if (txt.trim()) return { content: txt.trim(), finish_reason: "stop" };
             }
           }
@@ -1630,9 +1761,13 @@ export class PlaywrightDriver implements BrowserDriver {
         const slot = (err as unknown as { failedSlot?: SelectorSlotKey }).failedSlot;
         this.lastDomDrift = { slot: slot ?? "promptInput", reason: err.message };
       }
-      const challengeType = (err as { challengeType?: "cloudflare" | "captcha" | "login_wall" })?.challengeType;
+      const challengeType = (err as { challengeType?: "cloudflare" | "captcha" | "login_wall" })
+        ?.challengeType;
       if (challengeType) {
-        this.failedChallenge = { type: challengeType, detail: err instanceof Error ? err.message : "Challenge detected" };
+        this.failedChallenge = {
+          type: challengeType,
+          detail: err instanceof Error ? err.message : "Challenge detected",
+        };
       }
       if (requireLive) throw err;
       if (
@@ -1647,8 +1782,15 @@ export class PlaywrightDriver implements BrowserDriver {
     return this.fallback.infer(cfg, model, messages, structuredOutput);
   }
 
-  async generateImage(cfg: StoredWebProviderConfig, prompt: string): Promise<{ buffer: Buffer; mimeType: string }> {
-    return this.fallback.generateImage(cfg, prompt);
+  async generateImage(
+    cfg: StoredWebProviderConfig,
+    _prompt: string,
+  ): Promise<{ buffer: Buffer; mimeType: string }> {
+    // Never return a placeholder image from a live driver: a fake 1x1 PNG looks
+    // like a successful generation and hides the fact that no image flow ran.
+    throw new Error(
+      `${cfg.name} image generation is not available in this build. Enable a provider with a verified image flow or use the simulated driver for UI work.`,
+    );
   }
 
   async openInteractiveStream(
@@ -1683,7 +1825,10 @@ export class PlaywrightDriver implements BrowserDriver {
         goto: (url: string, opts?: Record<string, unknown>) => Promise<{ status(): number } | null>;
         url: () => string;
         title: () => Promise<string>;
-        mouse: { click: (x: number, y: number) => Promise<void>; wheel: (dx: number, dy: number) => Promise<void> };
+        mouse: {
+          click: (x: number, y: number) => Promise<void>;
+          wheel: (dx: number, dy: number) => Promise<void>;
+        };
         keyboard: { type: (t: string) => Promise<void>; press: (k: string) => Promise<void> };
       };
 
@@ -1718,7 +1863,8 @@ export class PlaywrightDriver implements BrowserDriver {
         const status = response?.status();
         if (status && status >= 400) initialNavigationMessage = `Provider page returned HTTP ${status}.`;
       } catch {
-        initialNavigationMessage = "The provider page could not finish loading. Check the connection and try Go again.";
+        initialNavigationMessage =
+          "The provider page could not finish loading. Check the connection and try Go again.";
       }
 
       return {

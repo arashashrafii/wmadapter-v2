@@ -244,6 +244,8 @@ export interface AdminProvider {
 export interface HourlyTrafficPoint {
   hourLabel: string;
   requests: number;
+  completed: number;
+  noResponse: number;
   avgLatencyMs: number;
   errors: number;
 }
@@ -271,6 +273,11 @@ export interface AdminOverviewResponse {
     avgLatencyMs: number;
     activeQueueDepth: number;
     activeRequests: number;
+    requestsSent: number;
+    requestsCompleted: number;
+    requestsNoResponse: number;
+    successRatePct: number;
+    windowHours: number;
   };
   providers: AdminProvider[];
   hourlyTraffic: HourlyTrafficPoint[];

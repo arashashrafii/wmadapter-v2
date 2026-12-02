@@ -349,7 +349,12 @@ export interface WMAdapterStoreData {
   logs: StoredLogEntry[];
   hourlyTraffic: Array<{
     hourLabel: string;
+    /** Requests that reached a provider (sent). */
     requests: number;
+    /** Requests that returned a complete answer. */
+    completed: number;
+    /** Requests that reached a provider but never produced an answer. */
+    noResponse: number;
     avgLatencyMs: number;
     errors: number;
   }>;
@@ -1166,7 +1171,9 @@ function createInitialStore(): WMAdapterStoreData {
           "WMAdapter v2 atomic JSON store initialized with Auto-Discovery, Challenge Links & Evolution Engine",
       },
     ],
-    hourlyTraffic: [{ hourLabel: "00:00", requests: 0, avgLatencyMs: 0, errors: 0 }],
+    hourlyTraffic: [
+      { hourLabel: "00:00", requests: 0, completed: 0, noResponse: 0, avgLatencyMs: 0, errors: 0 },
+    ],
     evolutionConstitution: {
       weights: {
         antiBotSafety: 35,
@@ -1284,7 +1291,14 @@ export function hydrateStoreData(parsed: Partial<WMAdapterStoreData>): WMAdapter
     logs: Array.isArray(parsed.logs) ? parsed.logs : base.logs,
     hourlyTraffic:
       Array.isArray(parsed.hourlyTraffic) && parsed.hourlyTraffic.length > 0
-        ? parsed.hourlyTraffic
+        ? parsed.hourlyTraffic.map((point) => ({
+            ...point,
+            completed:
+              typeof point.completed === "number"
+                ? point.completed
+                : Math.max(0, point.requests - (point.errors ?? 0)),
+            noResponse: typeof point.noResponse === "number" ? point.noResponse : (point.errors ?? 0),
+          }))
         : base.hourlyTraffic,
     evolutionConstitution: parsed.evolutionConstitution
       ? {

@@ -114,6 +114,9 @@ to `tests/audit-e2e.test.ts`.
 - `WMADAPTER_HUMANIZE_SPEED=0.05` speeds up browser turns for tests.
 - `scripts/diagnostics/mock-deepseek.mjs` + `e2e-humanized-turn.ts` reproduce a
   browser turn with zero provider traffic.
+- `scripts/diagnostics/mock-openai.mjs` is a tiny OpenAI-compatible provider
+  (models + chat + streaming + tool calls) for exercising `/v1` and clients such
+  as OpenCode without a real provider.
 
 ## Commit and PR conventions
 
