@@ -39,6 +39,7 @@ import {
   AiStudioWebAdapter,
   buildGoogleHardenedLaunchArgs,
 } from "./providers/aiStudioWeb";
+import { buildHumanPrompt } from "./prompt/humanPrompt";
 import type {
   ModelCapability,
   SelectorSlotKey,
@@ -106,6 +107,7 @@ export interface BrowserDriver {
     structuredOutput: StructuredOutputSpec | null,
     requireLive?: boolean,
     keepTab?: boolean,
+    options?: { promptText?: string },
   ): Promise<ProviderResult>;
   generateImage(cfg: StoredWebProviderConfig, prompt: string): Promise<{ buffer: Buffer; mimeType: string }>;
   openInteractiveStream(
@@ -525,7 +527,10 @@ export class PlaywrightDriver implements BrowserDriver {
     return Number.isFinite(raw) && raw > 0 ? raw : 5 * 60_000;
   }
 
-  private touchSession(profileDir: string, session: { lastUsedMs: number; idleTimer?: NodeJS.Timeout }): void {
+  private touchSession(
+    profileDir: string,
+    session: { lastUsedMs: number; idleTimer?: NodeJS.Timeout },
+  ): void {
     session.lastUsedMs = Date.now();
     if (session.idleTimer) clearTimeout(session.idleTimer);
     session.idleTimer = setTimeout(() => {
@@ -1616,22 +1621,14 @@ export class PlaywrightDriver implements BrowserDriver {
     structuredOutput: StructuredOutputSpec | null,
     requireLive = false,
     keepTab = false,
+    options: { promptText?: string } = {},
   ): Promise<ProviderResult> {
     this.lastDomDrift = null;
     this.failedChallenge = null;
     const previous = this.chatTurns.get(cfg.profileDir) ?? Promise.resolve();
     const turn = previous
       .catch(() => {})
-      .then(() =>
-        this.runChatTurn(
-          cfg,
-          model,
-          messages,
-          structuredOutput,
-          requireLive,
-          keepTab,
-        ),
-      );
+      .then(() => this.runChatTurn(cfg, model, messages, structuredOutput, requireLive, keepTab, options));
     this.chatTurns.set(cfg.profileDir, turn);
     try {
       return await turn;
@@ -1647,6 +1644,7 @@ export class PlaywrightDriver implements BrowserDriver {
     structuredOutput: StructuredOutputSpec | null,
     requireLive = false,
     keepTab = false,
+    options: { promptText?: string } = {},
   ): Promise<ProviderResult> {
     const pw = await this.loadPlaywright();
     if (!pw) {
@@ -1742,10 +1740,9 @@ export class PlaywrightDriver implements BrowserDriver {
         // The prompt carries agent context (system/tool history). Long prompts are
         // typed humanly for a stretch and pasted for the remainder, like a person
         // working with a large clipboard payload.
-        const promptText = messages
-          .map((m) => `[${m.role.toUpperCase()}]\n${msgText(m.content)}`)
-          .join("\n\n")
-          .trim();
+        // Talk like a person: labels and tool protocol only appear when the turn
+        // actually needs them (see prompt/humanPrompt.ts).
+        const promptText = options.promptText?.trim() || buildHumanPrompt(messages).text;
         const pacing = this.pacingFor(cfg);
         const humanPage = page as unknown as PlaywrightLikePage & HumanPointerPage & HumanKeyboardPage;
 

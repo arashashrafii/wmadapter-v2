@@ -15,9 +15,11 @@ import {
   GEMINI_FREE_MODELS,
   GeminiApiPoolService,
   injectWebToolBridge,
+  stripNativeOnlyTools,
   ZAI_FREE_MODELS,
   ZAiApiPoolService,
 } from "./providersV2";
+import { buildHumanPrompt, WEB_TOOL_HINT } from "./prompt/humanPrompt";
 import {
   BreakerOpenError,
   ChallengeFrozenError,
@@ -590,6 +592,12 @@ export class SmartGatewayRouter {
     }
 
     const budgeted = applyClientContextBudget(params.chat.messages, params.client, this.store);
+    // A browser chat box usually rejects very long prompts, so web turns are
+    // trimmed much earlier than an API client's own context window allows.
+    const webBudgeted = applyClientContextBudget(params.chat.messages, params.client, this.store, {
+      budgetChars: this.store.get().settings.contextBudgets.web,
+    });
+    const webBudget = this.store.get().settings.contextBudgets.web;
     const lastUser = [...budgeted.messages].reverse().find((m) => m.role === "user");
     const preview =
       typeof lastUser?.content === "string"
@@ -863,14 +871,30 @@ export class SmartGatewayRouter {
       const webCfg = data.webProviders[step.providerId as WebProviderId];
       if (!webCfg) continue;
 
+      // Web consoles get a human prompt. The machine-readable tool protocol is
+      // added only when the client actually declared usable tools; a plain chat
+      // turn is then indistinguishable from a person typing.
+      const webMessages = webBudgeted.messages;
+      budgeted.promptChars = webBudgeted.promptChars;
+      budgeted.truncatedChars = webBudgeted.truncatedChars;
+      budgeted.budgetChars = webBudgeted.budgetChars;
+      const callableTools =
+        Array.isArray(params.chat.tools) && params.chat.tool_choice !== "none"
+          ? stripNativeOnlyTools(params.chat.tools)
+          : [];
       const bridgedChat = injectWebToolBridge(
-        {
-          ...params.chat,
-          model: step.modelId,
-          messages: budgeted.messages,
-        },
+        { ...params.chat, model: step.modelId, messages: webMessages, tools: callableTools },
         data.settings.webToolBridgePromptSuffix,
       );
+      const humanPrompt = buildHumanPrompt(bridgedChat.messages, {
+        hasTools: callableTools.length > 0,
+      });
+      // Keep the trailing instruction short and only for tool turns.
+      const composed =
+        callableTools.length > 0 ? `${humanPrompt.text}\n\n${WEB_TOOL_HINT}` : humanPrompt.text;
+      // Final guard: never paste more than the browser budget into a chat box.
+      const webPromptText =
+        composed.length > webBudget ? `${composed.slice(0, Math.max(0, webBudget - 40))}\n…` : composed;
 
       const runWebTurn = async (): Promise<ProviderResult> => {
         jobRec.status = "queued";
@@ -878,7 +902,15 @@ export class SmartGatewayRouter {
         return buildWebProviderInferenceWrapper(webCfg, this.store, this.resilience, async () => {
           jobRec.queueWaitMs = Date.now() - queueStart;
           jobRec.status = params.chat.stream ? "streaming_heartbeat" : "running";
-          return this.driver.infer(webCfg, step.modelId, bridgedChat.messages, params.structuredOutput);
+          return this.driver.infer(
+            webCfg,
+            step.modelId,
+            bridgedChat.messages,
+            params.structuredOutput,
+            false,
+            false,
+            { promptText: webPromptText },
+          );
         });
       };
 

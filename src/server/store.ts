@@ -238,6 +238,8 @@ export interface StoreSettings {
   selectorHealMode: "require_approval" | "auto_apply_verified";
   selectorHealModel: string;
   contextBudgets: {
+    /** Character budget for prompts typed into a browser chat console. */
+    web: number;
     opencode: number;
     openclaw: number;
     dsh: number;
@@ -1152,6 +1154,7 @@ function createInitialStore(): WMAdapterStoreData {
       selectorHealMode: "require_approval",
       selectorHealModel: "gemini-4-hydrogen",
       contextBudgets: {
+        web: Number(process.env.WMADAPTER_WEB_CONTEXT_BUDGET_CHARS) || 12_000,
         opencode: Number(process.env.WMADAPTER_OPENCODE_CONTEXT_BUDGET_CHARS) || 48_000,
         openclaw: Number(process.env.WMADAPTER_OPENCLAW_CONTEXT_BUDGET_CHARS) || 24_000,
         dsh: 32_000,

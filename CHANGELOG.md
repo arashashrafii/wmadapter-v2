@@ -44,6 +44,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Browser turns receive a human prompt instead of a labelled transcript:
+  a single plain message is sent verbatim, plain history becomes a short quoted
+  conversation ("You said/You replied"), and role labels plus the tool protocol
+  appear only when tools or tool results are actually present. The tool
+  instruction is one sentence with a compact command list, and native-only tools
+  (image/video generators) are stripped from web turns.
+- Web prompts are capped at `settings.contextBudgets.web` (12 000 chars,
+  `WMADAPTER_WEB_CONTEXT_BUDGET_CHARS`), a hard limit before typing as well as a
+  context trim, so long agent instructions cannot be pasted into a chat box.
+
 - Browser providers keep one warm Playwright session per profile and reuse the
   current chat page across turns (idle timeout 5 min, `WMADAPTER_SESSION_IDLE_MS`),
   matching the Python v1 runtime. Previously every request launched a new

@@ -123,7 +123,9 @@ profile and reuses the current chat page across turns; re-navigating to the
 provider root on every request creates a new chat and is a strong automation
 signal. Sessions expire after an idle period and are closed before one-off tasks
 (health check, discovery, remote login) so those can own the profile. Each turn
-is humanized (`browser/humanize.ts`):
+is humanized (`browser/humanize.ts`) and the prompt is built by
+`prompt/humanPrompt.ts`, which sends a single plain message verbatim and only
+falls back to labelled text when tools or tool results are involved:
 
 - stable per-profile fingerprint (UA, Client Hints, locale, timezone, viewport)
 - stealth init script (`navigator.webdriver`, plugins, permissions)

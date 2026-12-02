@@ -38,6 +38,7 @@ export function applyClientContextBudget(
   messages: ChatMessage[],
   client: ClientId,
   store: StoreRepository,
+  overrides: { budgetChars?: number } = {},
 ): { messages: ChatMessage[]; promptChars: number; budgetChars: number | null; truncatedChars: number } {
   const budgets = store.get().settings.contextBudgets;
   const budgetMap: Partial<Record<ClientId, number>> = {
@@ -48,7 +49,7 @@ export function applyClientContextBudget(
     Pi: budgets.pi,
     OMP: budgets.omp,
   };
-  const budgetChars = budgetMap[client] ?? null;
+  const budgetChars = overrides.budgetChars ?? budgetMap[client] ?? null;
   const totalChars = messages.reduce((sum, m) => sum + messageChars(m), 0);
 
   if (!budgetChars || totalChars <= budgetChars || messages.length <= 2) {
@@ -81,18 +82,36 @@ export function applyClientContextBudget(
   };
 }
 
+const NATIVE_ONLY_TOOL = /^(generate_image|generate_video|image_generation|video_generation)$/i;
+
+/**
+ * Drops tools a web console cannot call (image/video generators). Their schemas
+ * only bloat the prompt and make the request look like an automation harness.
+ */
+export function stripNativeOnlyTools<T extends { function?: { name?: string } }>(tools: T[]): T[] {
+  return tools.filter((tool) => !NATIVE_ONLY_TOOL.test(tool.function?.name ?? ""));
+}
+
 /**
  * Injects structured JSON tool-calling instructions for browser-backed providers
  * that lack native OpenAI tool_calls protocol support.
  */
 export function injectWebToolBridge(chat: ChatRequest, promptSuffix?: string): ChatRequest {
-  const tools = chat.tools;
+  const tools = chat.tools ? stripNativeOnlyTools(chat.tools) : chat.tools;
   if (!tools || tools.length === 0 || chat.tool_choice === "none") {
     return chat;
   }
   const suffix = promptSuffix?.trim() ? `\n${promptSuffix.trim()}` : "";
+  // Written as instructions a person would reasonably give, not as a machine
+  // scaffold: the command form plus one compact tool list.
+  const names = tools
+    .map((tool) => (tool as { function?: { name?: string } })?.function?.name)
+    .filter((name): name is string => Boolean(name))
+    .join(", ");
   const instruction =
-    `You may invoke one of the declared tools by responding ONLY with <tool_call>{"name":"...","arguments":{...}}</tool_call>.${suffix}\n` +
+    `You can use these commands: ${names}. ` +
+    `If you need one, reply only with <tool_call>{"name":"...","arguments":{...}}</tool_call> and nothing else. ` +
+    `Otherwise answer normally.${suffix}\n` +
     `<wmadapter_tools>${JSON.stringify(tools)}</wmadapter_tools>`;
 
   const hasSystem = chat.messages.some((m) => m.role === "system");
