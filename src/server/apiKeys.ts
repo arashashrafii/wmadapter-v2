@@ -164,7 +164,7 @@ export async function validateApiKey(input: ValidateKeyInput): Promise<KeyValida
       {
         method: "GET",
         headers: {
-          Authorization: `Bearer ${input.apiKey}`,
+          ...(input.apiKey ? { Authorization: `Bearer ${input.apiKey}` } : {}),
           Accept: "application/json",
         },
       },

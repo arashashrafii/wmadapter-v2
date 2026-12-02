@@ -808,12 +808,15 @@ export function registerProviderRoutes(app: Express, ctx: AppContext): void {
       throw new HttpError(400, "Provide providerId gemini_api, z_ai_api or custom_openai_api.");
     }
 
-    if (!apiKey) throw new HttpError(400, "Provide an API key to validate.");
+    // Custom OpenAI-compatible endpoints (e.g. a local Ollama) may not need a key.
+    if (!apiKey && providerId !== "custom_openai_api") {
+      throw new HttpError(400, "Provide an API key to validate.");
+    }
 
     const result = await validateApiKey({
       providerId,
       apiKey,
-      maskedKey: maskedKey || maskSecret(apiKey),
+      maskedKey: maskedKey || (apiKey ? maskSecret(apiKey) : "(none)"),
       keyId: body.keyId,
       baseUrl,
       proxy,
