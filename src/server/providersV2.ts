@@ -99,40 +99,6 @@ export function stripNativeOnlyTools<T extends { function?: { name?: string } }>
 }
 
 /**
- * Injects structured JSON tool-calling instructions for browser-backed providers
- * that lack native OpenAI tool_calls protocol support.
- */
-export function injectWebToolBridge(chat: ChatRequest, promptSuffix?: string): ChatRequest {
-  const tools = chat.tools ? stripNativeOnlyTools(chat.tools) : chat.tools;
-  if (!tools || tools.length === 0 || chat.tool_choice === "none") {
-    return chat;
-  }
-  const suffix = promptSuffix?.trim() ? `\n${promptSuffix.trim()}` : "";
-  // Written as instructions a person would reasonably give, not as a machine
-  // scaffold: the command form plus one compact tool list.
-  const names = tools
-    .map((tool) => (tool as { function?: { name?: string } })?.function?.name)
-    .filter((name): name is string => Boolean(name))
-    .join(", ");
-  const instruction =
-    `You can use these commands: ${names}. ` +
-    `If you need one, reply only with <tool_call>{"name":"...","arguments":{...}}</tool_call> and nothing else. ` +
-    `Otherwise answer normally.${suffix}\n` +
-    `<wmadapter_tools>${JSON.stringify(tools)}</wmadapter_tools>`;
-
-  const hasSystem = chat.messages.some((m) => m.role === "system");
-  const nextMessages: ChatMessage[] = hasSystem
-    ? chat.messages.map((m, idx) =>
-        idx === chat.messages.findIndex((x) => x.role === "system")
-          ? { ...m, content: `${typeof m.content === "string" ? m.content : ""}\n\n${instruction}` }
-          : m,
-      )
-    : [{ role: "system", content: instruction }, ...chat.messages];
-
-  return { ...chat, messages: nextMessages };
-}
-
-/**
  * Extracts tool calls from a web answer using the full protocol port
  * (`webProtocol.ts`): `<tool_call>`, DeepSeek tokens, DSML, Action/Action Input,
  * fenced JSON and the conservative unescaped-quote recovery.
@@ -737,3 +703,15 @@ export function buildWebProviderInferenceWrapper(
     }
   });
 }
+
+export {
+  injectWebToolBridge,
+  applyWebPromptBudget,
+  budgetWebPrompt,
+  buildWebPrompt,
+  buildWebPromptBudget,
+  prepareWebPrompt,
+  trimWebPrompt,
+  applyWholeBlockBudget,
+  keepWebPromptBudget,
+} from "./prompt/humanPrompt";

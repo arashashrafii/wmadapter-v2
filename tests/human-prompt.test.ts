@@ -1,8 +1,8 @@
 import { strict as assert } from "node:assert";
 import test from "node:test";
 import type { ChatMessage } from "../src/contract";
-import { buildHumanPrompt, stripNativeOnlyTools, WEB_TOOL_HINT } from "../src/server/prompt/humanPrompt";
-import { extractToolCallsFromText, injectWebToolBridge } from "../src/server/providersV2";
+import { applyWebPromptBudget, buildHumanPrompt, injectWebToolBridge, stripNativeOnlyTools, WEB_TOOL_HINT } from "../src/server/prompt/humanPrompt";
+import { extractToolCallsFromText } from "../src/server/providersV2";
 
 const user = (content: string): ChatMessage => ({ role: "user", content });
 
@@ -95,4 +95,130 @@ test("tool instructions read like a sentence, keep the parseable tool list and r
 test("the tool hint is one sentence and appended only by the router for tool turns", () => {
   assert.ok(WEB_TOOL_HINT.length < 200);
   assert.equal(WEB_TOOL_HINT.split("\n").length, 1);
+});
+
+
+test("web prompt budgeting drops oversized history whole messages", () => {
+  const messages = [
+    { role: "system", content: "directive" },
+    { role: "user", content: "old ".repeat(200) },
+    { role: "user", content: "final request" },
+  ];
+  const result = applyWebPromptBudget(messages, 60);
+  assert.ok(!result.text.includes("old old old"), "oversized history is dropped");
+  assert.ok(result.text.includes("final request"), "final request is kept");
+  assert.ok(result.text.length <= 60, "rendered prompt fits budget");
+});
+
+test("web prompt budgeting rejects oversized required blocks", () => {
+  const messages = [
+    { role: "system", content: "x".repeat(100) },
+    { role: "user", content: "y".repeat(100) },
+  ];
+  assert.throws(() => applyWebPromptBudget(messages, 50));
+});
+
+test("web prompt budgeting ignores tools when tool_choice is none", () => {
+  const tools = [{ type: "function", function: { name: "write", parameters: { a: "b" } } }];
+  const messages = [{ role: "user", content: "hello" }];
+  const result = applyWebPromptBudget(messages, tools, "none", 1000);
+  assert.ok(!result.text.includes("wmadapter_tools"));
+});
+
+
+test("tool instructions preserve full system directive and complete tool schema", () => {
+  const tools = [{ type: "function", function: { name: "write", parameters: { path: "string", content: "string" } } }];
+  const messages = [
+    { role: "system", content: [{ type: "text", text: "SYSTEM DIRECTIVE FULL TEXT" }] },
+    { role: "user", content: "do it" },
+  ];
+  const bridged = injectWebToolBridge({ model: "m", messages, tools }, undefined);
+  const result = buildHumanPrompt(bridged.messages, { hasTools: true, truncate: false });
+  assert.ok(result.text.includes("SYSTEM DIRECTIVE FULL TEXT"));
+  assert.ok(result.text.includes('"path":"string"') || result.text.includes('"path": "string"'));
+  assert.ok(result.text.includes("<wmadapter_tools>"));
+});
+
+test("a 2000-char history message is kept whole or dropped whole", () => {
+  const big = "a".repeat(2000);
+  const fits = applyWebPromptBudget(
+    [{ role: "system", content: "d" }, { role: "user", content: big }, { role: "user", content: "final" }],
+    2500,
+  );
+  if (fits.text.includes(big)) {
+    assert.ok(fits.text.includes(big));
+  } else {
+    assert.ok(!fits.text.includes("aaa"));
+  }
+  assert.throws(() =>
+    applyWebPromptBudget(
+      [{ role: "system", content: "d" }, { role: "user", content: big }, { role: "user", content: "final" }],
+      10,
+    ),
+  );
+});
+
+test("history assistant tool call and matching results are removed as one unit", () => {
+  const messages = [
+    user("original request"),
+    { role: "assistant", tool_calls: [{ id: "old-call", function: { name: "write", arguments: "{}" } }] },
+    { role: "tool", tool_call_id: "old-call", content: "old result" },
+    user("current request"),
+  ];
+  const complete = applyWebPromptBudget(messages, 10_000);
+  assert.ok(complete.text.includes("Tool call: write"));
+  assert.ok(complete.text.includes("Tool result: old result"));
+
+  const compact = applyWebPromptBudget(messages, 40);
+  assert.ok(!compact.text.includes("Tool call: write"));
+  assert.ok(!compact.text.includes("Tool result: old result"));
+  assert.ok(compact.text.includes("current request"));
+});
+
+test("reused tool-call IDs across turns do not group current results with old history", () => {
+  const messages = [
+    user("old request"),
+    { role: "assistant", tool_calls: [{ id: "reused", function: { name: "old_tool", arguments: "{}" } }] },
+    { role: "tool", tool_call_id: "reused", content: "old result" },
+    user("current request"),
+    { role: "assistant", tool_calls: [{ id: "reused", function: { name: "current_tool", arguments: "{}" } }] },
+    { role: "tool", tool_call_id: "reused", content: "current result" },
+  ];
+
+  const full = applyWebPromptBudget(messages, 10_000);
+  assert.ok(full.text.includes("Tool call: old_tool"));
+  assert.ok(full.text.includes("Tool result: old result"));
+  assert.ok(full.text.includes("current request"));
+  assert.ok(full.text.includes("Tool call: current_tool"));
+  assert.ok(full.text.includes("Tool result: current result"));
+
+  const compact = applyWebPromptBudget(messages, 120);
+  assert.ok(!compact.text.includes("Tool call: old_tool"));
+  assert.ok(!compact.text.includes("Tool result: old result"));
+  assert.ok(compact.text.includes("current request"));
+  assert.ok(compact.text.includes("Tool call: current_tool"));
+  assert.ok(compact.text.includes("Tool result: current result"));
+});
+
+test("tool turn continuation survives budget pressure after dropping old history", () => {
+  const messages = [
+    { role: "system", content: "directive" },
+    user("old history ".repeat(50)),
+    user("current request"),
+    { role: "assistant", tool_calls: [{ id: "c1", function: { name: "write", arguments: "{}" } }] },
+    { role: "tool", tool_call_id: "c1", content: "ok" },
+  ];
+  const result = applyWebPromptBudget(messages, 250);
+  assert.ok(!result.text.includes("old history"), "old history must be dropped under actual budget pressure");
+  assert.ok(result.text.includes("current request"));
+  assert.ok(result.text.includes("Tool call: write"));
+  assert.ok(result.text.includes("Tool result: ok"));
+});
+
+test("orphan tool result is rejected with 400", () => {
+  const messages = [
+    { role: "system", content: "directive" },
+    { role: "tool", tool_call_id: "c1", content: "ok" },
+  ];
+  assert.throws(() => applyWebPromptBudget(messages, 10000), /400|Web prompt budget/);
 });

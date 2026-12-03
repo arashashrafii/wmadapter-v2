@@ -1,0 +1,153 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import type { ChatMessage, ProviderResult } from "../src/contract";
+import { encryptSecret } from "../src/server/crypto";
+import { DomDriftError, ResilienceManager } from "../src/server/resilience";
+import { FileStoreRepository } from "../src/server/store";
+import type { BrowserDriver } from "../src/server/browserDriver";
+import { SmartGatewayRouter } from "../src/server/routerV2";
+
+function setupRouter(webBudget: number) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "wmadapter-web-budget-"));
+  const oldData = process.env.WMADAPTER_DATA_DIR;
+  const oldProfiles = process.env.WMADAPTER_PROFILES_DIR;
+  process.env.WMADAPTER_DATA_DIR = path.join(root, "data");
+  process.env.WMADAPTER_PROFILES_DIR = path.join(root, "profiles");
+  fs.mkdirSync(process.env.WMADAPTER_DATA_DIR, { recursive: true });
+  fs.mkdirSync(process.env.WMADAPTER_PROFILES_DIR, { recursive: true });
+  const store = new FileStoreRepository();
+  store.update((draft) => {
+    draft.settings.contextBudgets.web = webBudget;
+    draft.settings.selectorHealMode = "auto_apply_verified";
+    draft.settings.streamHeartbeatSeconds = 60;
+    draft.webProviders.deepseek_web.enabled = true;
+    draft.webProviders.deepseek_web.encryptedStorageState = encryptSecret("{}");
+  });
+  const resilience = new ResilienceManager(store);
+  const router = new SmartGatewayRouter(store, resilience, {} as BrowserDriver);
+  const cleanup = () => {
+    store.close();
+    fs.rmSync(root, { recursive: true, force: true });
+    if (oldData === undefined) delete process.env.WMADAPTER_DATA_DIR;
+    else process.env.WMADAPTER_DATA_DIR = oldData;
+    if (oldProfiles === undefined) delete process.env.WMADAPTER_PROFILES_DIR;
+    else process.env.WMADAPTER_PROFILES_DIR = oldProfiles;
+  };
+  return { store, router, cleanup };
+}
+
+function execute(router: SmartGatewayRouter, messages: ChatMessage[], tools?: unknown[]) {
+  return router.executeChat({
+    jobId: `job-${Math.random()}`,
+    idempotencyKey: null,
+    client: "API",
+    chat: {
+      model: "deepseek_web/deepseek-chat",
+      messages,
+      ...(tools ? { tools } : {}),
+    } as never,
+    structuredOutput: null,
+    conversationId: `conversation-${Math.random()}`,
+  });
+}
+
+function mockDriver(infer: (...args: unknown[]) => Promise<ProviderResult>): BrowserDriver {
+  return {
+    mode: "simulated",
+    checkHealth: async () => ({ ok: true, driverMode: "simulated", challengeType: null, detail: "ok", latencyMs: 0 }),
+    discoverModels: async () => [],
+    extractInteractiveSnapshot: async () => ({ nodes: [], byteLength: 0 }) as never,
+    verifySelectors: async () => [],
+    infer: infer as BrowserDriver["infer"],
+    generateImage: async () => ({ buffer: Buffer.alloc(0), mimeType: "image/png" }),
+    openInteractiveStream: async () => { throw new Error("not used"); },
+  };
+}
+
+const success = (content: string): ProviderResult => ({ content, finish_reason: "stop" });
+
+test("router passes exact whole-block-budgeted prompt text to mock driver", async () => {
+  const run = async (webBudget: number) => {
+    const ctx = setupRouter(webBudget);
+    const observed: string[] = [];
+    ctx.router.setBrowserDriver(mockDriver(async (...args) => {
+      observed.push((args[6] as { promptText?: string } | undefined)?.promptText ?? "");
+      return success("done");
+    }));
+    try {
+      const longHistory = "H".repeat(2_000);
+      await execute(ctx.router, [{ role: "user", content: longHistory }, { role: "user", content: "final question" }]);
+      return { observed, longHistory };
+    } finally {
+      ctx.cleanup();
+    }
+  };
+
+  const enough = await run(5_000);
+  assert.equal(enough.observed.length, 1);
+  assert.ok(enough.observed[0].includes(enough.longHistory), "2000-character history must be sent in full");
+  assert.ok(!enough.observed[0].includes("truncated"));
+
+  const small = await run(100);
+  assert.equal(small.observed.length, 1);
+  assert.ok(!small.observed[0].includes("H".repeat(100)), "history should be dropped whole");
+  assert.ok(small.observed[0].includes("final question"));
+});
+
+test("healed DOM retry reuses exact prompt and declared tool allowlist", async () => {
+  const ctx = setupRouter(5_000);
+  const prompts: string[] = [];
+  const tool = {
+    type: "function",
+    function: { name: "lookup", parameters: { type: "object", properties: { query: { type: "string" } } } },
+  };
+  let attempts = 0;
+  ctx.router.setBrowserDriver(mockDriver(async (...args) => {
+    attempts += 1;
+    prompts.push((args[6] as { promptText?: string } | undefined)?.promptText ?? "");
+    if (attempts === 1) throw new DomDriftError("deepseek_web", "promptInput", ["textarea"], "mock drift");
+    return success('<tool_call>{"name":"lookup","arguments":{"query":"weather"}}</tool_call>');
+  }));
+  const verify = ctx.router.getBrowserDriver().verifySelectors;
+  (ctx.router as unknown as { selectorHealer: { healProviderSelectors: (...args: unknown[]) => Promise<unknown> } }).selectorHealer.healProviderSelectors = async () => ({
+    applied: true,
+    usedModel: "test",
+    proposal: { id: "p1" },
+  });
+  void verify;
+
+  try {
+    const result = await execute(ctx.router, [{ role: "user", content: "look up the weather" }], [tool]);
+    assert.equal(attempts, 2);
+    assert.equal(prompts[1], prompts[0], "retry must receive byte-for-byte identical promptText");
+    assert.equal(result.result.finish_reason, "tool_calls");
+    assert.equal(result.result.tool_calls?.length, 1);
+    assert.equal(result.result.tool_calls?.[0].function.name, "lookup");
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+test("required web prompt budget failure returns 400 before mock driver invocation", async () => {
+  const ctx = setupRouter(10);
+  let calls = 0;
+  ctx.router.setBrowserDriver(mockDriver(async () => {
+    calls += 1;
+    return success("unexpected");
+  }));
+  try {
+    await assert.rejects(
+      execute(ctx.router, [{ role: "system", content: "required directive" }, { role: "user", content: "required question" }]),
+      (error: unknown) => {
+        assert.equal((error as { statusCode?: number }).statusCode, 400);
+        return true;
+      },
+    );
+    assert.equal(calls, 0);
+  } finally {
+    ctx.cleanup();
+  }
+});

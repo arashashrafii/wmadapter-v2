@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Web prompt budgeting now drops whole history blocks instead of slicing
+  characters; required directives, the final request and complete tool schemas
+  are preserved, and requests are rejected before browser submission when those
+  required blocks alone exceed the browser budget.
+
 - SQLite persistence (`data/wmadapter.db`) with WAL, `synchronous=FULL`,
   a one-time `store.json` migration and a JSON rollback switch.
 - Humanized DeepSeek drives: stable per-profile fingerprint, stealth init
