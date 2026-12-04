@@ -1,3 +1,5 @@
+import { once } from "node:events";
+import { createServer } from "node:http";
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -150,4 +152,41 @@ test("required web prompt budget failure returns 400 before mock driver invocati
   } finally {
     ctx.cleanup();
   }
+});
+
+test("web budget does not change the native API payload", async (t) => {
+  const ctx = setupRouter(1);
+  t.after(ctx.cleanup);
+  const messages = [
+    { role: "system", content: "Keep this directive." },
+    { role: "user", content: "History ".repeat(100) },
+    { role: "user", content: "Look up a fixture." },
+  ];
+  const tools = [{ type: "function" as const, function: { name: "lookup", parameters: { type: "object" } } }];
+  let outbound: unknown;
+  const server = createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(chunk);
+    outbound = JSON.parse(Buffer.concat(chunks).toString());
+    res.setHeader("Content-Type", "application/json");
+    res.end(JSON.stringify({ choices: [{ message: { content: "ok" }, finish_reason: "stop" }] }));
+  }).listen(0, "127.0.0.1");
+  t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+  await once(server, "listening");
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  ctx.store.update((draft) => {
+    draft.customApis.push({
+      id: "native-fixture", name: "Native fixture", enabled: true, models: ["fixture-model"],
+      baseUrl: `http://127.0.0.1:${address.port}/v1`, encryptedApiKey: "", maskedKey: "",
+      requestsToday: 0, avgLatencyMs: 0,
+    });
+  });
+  const result = await ctx.router.executeChat({
+    jobId: "native-fixture", idempotencyKey: null, client: "API", structuredOutput: null,
+    conversationId: "native-fixture",
+    chat: { model: "native-fixture/fixture-model", messages, tools, tool_choice: "none" },
+  });
+  assert.equal(result.result.content, "ok");
+  assert.deepEqual(outbound, { model: "fixture-model", messages, tools, tool_choice: "none", stream: false });
 });
