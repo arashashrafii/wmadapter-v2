@@ -211,7 +211,9 @@ export function injectWebToolBridge(chat: ChatRequest, promptSuffix?: string): C
     .join(", ");
   const instruction =
     `You can use these commands: ${names}. ` +
-    `If you need one, reply only with <tool_call>{"name":"...","arguments":{...}}</tool_call> and nothing else. ` +
+    `For each tool you need, write a separate <tool_call>{"name":"...","arguments":{...}}</tool_call> block. ` +
+    `If you need multiple independent calls, include all blocks in the same reply in the requested order. ` +
+    `You may include ordinary text outside the blocks. ` +
     `Otherwise answer normally.${suffix}\n` +
     `<wmadapter_tools>${JSON.stringify(tools)}</wmadapter_tools>`;
 

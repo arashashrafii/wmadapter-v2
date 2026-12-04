@@ -82,6 +82,10 @@ test("tool instructions read like a sentence, keep the parseable tool list and r
   assert.ok(system, "a system message carries the tool contract");
   const text = String(system.content);
   assert.ok(text.includes("You can use these commands: write."));
+  assert.ok(text.includes("a separate <tool_call>"));
+  assert.ok(text.includes("include all blocks in the same reply in the requested order"));
+  assert.ok(text.includes("ordinary text outside the blocks"));
+  assert.ok(!text.includes("and nothing else"));
   assert.ok(text.includes("<wmadapter_tools>"), "the machine list is still present for parsing");
   assert.ok(!text.includes("FINAL TOOL PROTOCOL"), "no verbose playbook");
 
