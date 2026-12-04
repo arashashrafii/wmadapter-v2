@@ -5,6 +5,7 @@ import { defaultOutboundClient, type OutboundClient } from "./outbound";
 import { DomDriftError, type ResilienceManager } from "./resilience";
 import {
   extractToolCallStatus,
+  extractToolCalls,
   normalizeVisibleText,
   toOpenAIToolCall,
   type ToolSchemaEntry,
@@ -101,12 +102,12 @@ export function stripNativeOnlyTools<T extends { function?: { name?: string } }>
 /**
  * Extracts tool calls from a web answer using the full protocol port
  * (`webProtocol.ts`): `<tool_call>`, DeepSeek tokens, DSML, Action/Action Input,
- * fenced JSON and the conservative unescaped-quote recovery.
+ * standalone fenced JSON.
  */
 export function extractToolCallsFromText(text: string, tools?: unknown[]): ToolCall[] | null {
-  const { status, call } = extractToolCallStatus(text, tools as ToolSchemaEntry[] | undefined);
-  if (status !== "valid_tool_call" || !call) return null;
-  return [toOpenAIToolCall(call)];
+  const { calls } = extractToolCalls(text, tools as ToolSchemaEntry[] | undefined);
+  if (!calls.length) return null;
+  return calls.map((call) => toOpenAIToolCall(call));
 }
 
 export const GEMINI_FREE_MODELS = [
@@ -667,11 +668,12 @@ export function buildWebProviderInferenceWrapper(
       });
       resilience.recordSuccess(cfg.id, cfg.antiBot);
       if (result.content && !result.tool_calls) {
-        const parsedCalls = extractToolCallsFromText(result.content, tools);
-        if (parsedCalls) {
+        const parsed = extractToolCalls(result.content, tools as ToolSchemaEntry[] | undefined);
+        if (parsed.calls.length) {
+          const visible = normalizeVisibleText(parsed.visible).trim();
           return {
-            content: null,
-            tool_calls: parsedCalls,
+            content: visible ? visible : null,
+            tool_calls: parsed.calls.map((call) => toOpenAIToolCall(call)),
             finish_reason: "tool_calls",
           };
         }

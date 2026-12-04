@@ -106,11 +106,10 @@ test("unknown tool names are never executed and stay visible", () => {
   assert.ok(visible.includes("rm_rf"));
 });
 
-test("malformed JSON with unescaped quotes is recovered for write only", () => {
+test("malformed JSON with unescaped quotes is rejected for declared tools", () => {
   const payload = '{"name":"write","arguments":"{"path":"a.js","content":"console.log(1)"}"}';
   const { call } = extractToolCallStatus(`<tool_call>${payload}</tool_call>`, tools);
-  assert.equal(call?.name, "write");
-  assert.deepEqual(call?.arguments, { path: "a.js", content: "console.log(1)" });
+  assert.equal(call, null);
 });
 
 test("multiple calls of the same turn are all returned in order", () => {
@@ -166,4 +165,101 @@ test("OpenAI shape is produced with a stable id prefix", () => {
   assert.match(call.id, /^call_[0-9a-f]{14}$/);
   assert.equal(call.type, "function");
   assert.equal(call.function.arguments, '{"command":"ls"}');
+});
+
+test("DeepSeek marker with missing CALL_END does not consume a following complete call", () => {
+  const answer =
+    `${DS_BEGIN}write${DS_ARG_BEGIN}{"path":"a"}${DS_ARG_END}` +
+    `\n${DS_BEGIN}exec${DS_ARG_BEGIN}{"command":"ls"}${DS_ARG_END}${DS_END}`;
+  const { calls } = extractToolCalls(answer, tools);
+  assert.deepEqual(
+    calls.map((call) => call.name),
+    ["exec"],
+  );
+});
+
+test("two complete DeepSeek calls are preserved in order", () => {
+  const answer =
+    `${DS_BEGIN}write${DS_ARG_BEGIN}{"path":"a"}${DS_ARG_END}${DS_END}` +
+    `\n${DS_BEGIN}exec${DS_ARG_BEGIN}{"command":"ls"}${DS_ARG_END}${DS_END}`;
+  const { calls } = extractToolCalls(answer, tools);
+  assert.deepEqual(
+    calls.map((call) => call.name),
+    ["write", "exec"],
+  );
+});
+
+test("surrounding text is preserved around multiple calls", () => {
+  const answer =
+    "Before.\n" +
+    '<tool_call>{"name":"write","arguments":{"path":"a","content":"1"}}</tool_call>' +
+    "\nBetween.\n" +
+    '<tool_call>{"name":"exec","arguments":{"command":"ls"}}</tool_call>' +
+    "\nAfter.";
+  const { calls, visible } = extractToolCalls(answer, tools);
+  assert.equal(calls.length, 2);
+  assert.ok(visible.includes("Before."));
+  assert.ok(visible.includes("Between."));
+  assert.ok(visible.includes("After."));
+});
+
+const lookupTools = [
+  {
+    type: "function",
+    function: {
+      name: "lookup",
+      parameters: { type: "object", properties: { query: { type: "string" } } },
+    },
+  },
+];
+
+test("missing or null arguments produce no tool call", () => {
+  assert.equal(extractToolCalls('<tool_call>{"name":"lookup"}</tool_call>', lookupTools).calls.length, 0);
+  assert.equal(extractToolCalls('<tool_call>{"name":"lookup","arguments":null}</tool_call>', lookupTools).calls.length, 0);
+});
+
+test("empty arguments object is accepted", () => {
+  const { calls } = extractToolCalls('<tool_call>{"name":"lookup","arguments":{}}</tool_call>', lookupTools);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0].arguments, {});
+});
+
+test("unknown tool names are rejected for lookup", () => {
+  const { calls } = extractToolCalls('<tool_call>{"name":"unknown","arguments":{}}</tool_call>', lookupTools);
+  assert.equal(calls.length, 0);
+});
+
+test("malformed JSON recovery rejects undeclared tool names", () => {
+  const broken = '{"name":"exec","arguments":"{"command":"run"}"}';
+  const { calls } = extractToolCalls(`<tool_call>${broken}</tool_call>`, lookupTools);
+  assert.deepEqual(calls, []);
+});
+
+test("bare JSON call removal uses its original source span", () => {
+  const answer = '{ "name": "lookup", "arguments": {} }';
+  const { calls, visible } = extractToolCalls(answer, lookupTools);
+  assert.equal(calls.length, 1);
+  assert.equal(visible, "");
+});
+
+test("function_calls XML preserves both declared invokes in source order", () => {
+  const invoke = (name: string, query: string) =>
+    `<invoke name="${name}"><parameter name="query">${query}</parameter></invoke>`;
+  const answer = `<function_calls>${invoke("lookup", "first")}${invoke("other", "ignored")}${invoke("lookup", "second")}</function_calls>`;
+  const calls = [
+    { name: "lookup", arguments: { query: "first" } },
+    { name: "lookup", arguments: { query: "second" } },
+  ];
+  assert.deepEqual(extractToolCalls(answer, lookupTools), { calls, visible: "" });
+  assert.deepEqual(extractToolCalls(`Before.\n${answer}\nAfter.`, lookupTools), {
+    calls, visible: "Before.\n\nAfter.",
+  });
+});
+
+
+test("JSON call examples in prose stay visible", () => {
+  const example = '{"name":"lookup","arguments":{}}';
+  for (const answer of [`Example: ${example}`, `Example:\n\`\`\`json\n${example}\n\`\`\``]) {
+    assert.deepEqual(extractToolCalls(answer, lookupTools), { calls: [], visible: answer });
+  }
 });

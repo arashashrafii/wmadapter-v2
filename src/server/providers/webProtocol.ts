@@ -7,9 +7,8 @@ import crypto from "node:crypto";
  * cannot return native `tool_calls`, so the model is asked to reply with a
  * marker such as `<tool_call>{...}</tool_call>`. Real answers also contain
  * DeepSeek's token format, DSML invocations, Qwen's `<invoke>` XML, LangChain's
- * `Action:/Action Input:` shape, Markdown JSON code blocks and the occasional
- * unescaped-quote JSON. Everything below keeps the Python behavior so the same
- * conversations parse the same way.
+ * `Action:/Action Input:` shape, and standalone JSON. Calls with malformed
+ * JSON are rejected.
  */
 
 export type ToolProtocolStatus = "valid_tool_call" | "unresolved_marker" | "ordinary_text";
@@ -26,7 +25,7 @@ export interface ToolSchemaEntry {
 interface Marker {
   start: number;
   end: number;
-  call: ParsedToolCall;
+  calls: ParsedToolCall[];
 }
 
 const CALL_ID = () => `call_${crypto.randomUUID().replace(/-/g, "").slice(0, 14)}`;
@@ -97,72 +96,6 @@ function makeCall(name: string, args: Record<string, unknown>, tools?: ToolSchem
   return { name, arguments: normalizeToolArguments(name, args, tools) };
 }
 
-/** Recovers `{"name":"write","arguments":"{...unescaped quotes...}"}`. */
-function recoverUnescapedArguments(payload: string, tools?: ToolSchemaEntry[]): ParsedToolCall | null {
-  const nameMatch = /"name"\s*:\s*"([^"\\]+)"/.exec(payload);
-  const argsPos = /"arguments"\s*:\s*/.exec(payload);
-  if (!nameMatch || !argsPos) return null;
-  const name = nameMatch[1];
-  const objectStart = payload.indexOf("{", argsPos.index + argsPos[0].length);
-  if (objectStart < 0) return null;
-  const argsText = payload.slice(objectStart);
-  try {
-    const parsed: unknown = JSON.parse(argsText);
-    if (!isPlainObject(parsed)) return null;
-    return makeCall(name, parsed, tools);
-  } catch {
-    // Fall through to the conservative string-field recovery below.
-  }
-
-  const stringArgument = (field: string, endFields: string[] = []): string | null => {
-    const fieldMatch = new RegExp(`"${field}"\\s*:\\s*"`).exec(argsText);
-    if (!fieldMatch) return null;
-    const start = fieldMatch.index + fieldMatch[0].length;
-    let end = argsText.length;
-    for (const endField of endFields) {
-      const next = new RegExp(`"${endField}"\\s*:`).exec(argsText.slice(start));
-      if (next) end = Math.min(end, start + next.index - 1);
-    }
-    if (end === argsText.length) {
-      const closing = argsText.lastIndexOf('"}}');
-      end = closing >= start ? closing : argsText.lastIndexOf('"}');
-    }
-    if (end < start) return null;
-    return argsText
-      .slice(start, end)
-      .replace(/\\n/g, "\n")
-      .replace(/\\r/g, "\r")
-      .replace(/\\t/g, "\t")
-      .replace(/\\\\/g, "\\");
-  };
-
-  // Only the two well-known OpenClaw tools are recovered; arbitrary prose is
-  // never turned into a command.
-  if (name === "write") {
-    const path = stringArgument("path", ["content"]);
-    const content = stringArgument("content");
-    if (path === null || content === null) return null;
-    return makeCall(
-      name,
-      { path: path.replace(/["\s,}\]]+$/, ""), content: content.replace(/["\s,}\]]+$/, "") },
-      tools,
-    );
-  }
-  if (name === "exec") {
-    const command = stringArgument("command", ["yieldMs", "timeout"]);
-    if (command === null) return null;
-    const args: Record<string, unknown> = { command };
-    for (const numericField of ["yieldMs", "timeout"]) {
-      const numericMatch = new RegExp(`"${numericField}"\\s*:\\s*(\\d+)`).exec(argsText);
-      if (numericMatch) args[numericField] = Number(numericMatch[1]);
-    }
-    return makeCall(name, args, tools);
-  }
-  return null;
-}
-
-// DeepSeek renders tool tokens with wide custom characters. Building the
-// constants from code points keeps them stable regardless of editor glyphs.
 const BAR = String.fromCharCode(0xff5c);
 const SEP = String.fromCharCode(0x2581);
 const DEEPSEEK_CALL_BEGIN = `${BAR}tool${SEP}call${SEP}begin${BAR}>`;
@@ -188,13 +121,15 @@ function collectStructuredMarkers(
   ) {
     beginAt.push({ start: at, after: at + DEEPSEEK_CALL_BEGIN.length });
   }
-  for (const { start, after: afterBegin } of beginAt) {
+  for (let i = 0; i < beginAt.length; i++) {
+    const { start, after: afterBegin } = beginAt[i];
+    const nextBegin = i + 1 < beginAt.length ? beginAt[i + 1].start : answer.length;
     const argBegin = answer.indexOf(DEEPSEEK_ARG_BEGIN, afterBegin);
-    if (argBegin < 0) break;
+    if (argBegin < 0 || argBegin >= nextBegin) continue;
     const argEnd = answer.indexOf(DEEPSEEK_ARG_END, argBegin + DEEPSEEK_ARG_BEGIN.length);
-    if (argEnd < 0) break;
-    const endIndex = answer.indexOf(DEEPSEEK_CALL_END, argEnd);
-    if (endIndex < 0) break;
+    if (argEnd < 0 || argEnd >= nextBegin) continue;
+    const endIndex = answer.indexOf(DEEPSEEK_CALL_END, argEnd + DEEPSEEK_ARG_END.length);
+    if (endIndex < 0 || endIndex >= nextBegin) continue;
     const end = endIndex;
     const name = answer.slice(afterBegin, argBegin).trim();
     if (!allowed.has(name)) continue;
@@ -204,7 +139,7 @@ function collectStructuredMarkers(
       markers.push({
         start,
         end: end + DEEPSEEK_CALL_END.length,
-        call: makeCall(name, parsed, tools),
+        calls: [makeCall(name, parsed, tools)],
       });
     } catch {
       // Malformed JSON is never executed.
@@ -228,7 +163,7 @@ function collectStructuredMarkers(
       markers.push({
         start: match.index ?? 0,
         end: (match.index ?? 0) + match[0].length,
-        call: makeCall(data.name, args, tools),
+        calls: [makeCall(data.name, args, tools)],
       });
     } catch {
       // Malformed JSON is never executed.
@@ -260,26 +195,42 @@ function collectStructuredMarkers(
     markers.push({
       start: match.index ?? 0,
       end: (match.index ?? 0) + match[0].length,
-      call: makeCall(name, args, tools),
+      calls: [makeCall(name, args, tools)],
     });
   }
 
+  for (const wrapper of answer.matchAll(/<function_calls>([\s\S]*?)<\/function_calls>/g)) {
+    const calls = [...wrapper[1].matchAll(xmlInvokes())]
+      .filter((invoke) => allowed.has(invoke[1]))
+      .map((invoke) => parseXmlInvoke(invoke, tools));
+    if (!calls.length) continue;
+    const start = wrapper.index;
+    const end = start + wrapper[0].length;
+    markers.push({ start, end, calls });
+  }
   return markers;
 }
 
+function xmlInvokes(): RegExp {
+  return /<invoke\s+name=["']([^"']+)["']>([\s\S]*?)<\/invoke>/g;
+}
+
+function parseXmlInvoke(invoke: RegExpMatchArray, tools?: ToolSchemaEntry[]): ParsedToolCall {
+  const args: Record<string, unknown> = Object.create(null);
+  for (const param of invoke[2].matchAll(/<parameter\s+name=["']([^"']+)["']>([\s\S]*?)<\/parameter>/g)) {
+    args[param[1]] = param[2].trim();
+  }
+  return makeCall(invoke[1], args, tools);
+}
+
 /** Legacy single-call shapes, lossless around the matched span. */
+
 function extractLegacy(
   answer: string,
   tools: ToolSchemaEntry[] | undefined,
   allowed: Set<string>,
 ): { call: ParsedToolCall; start: number; end: number } | null {
   if (!allowed.size) return null;
-
-  const simple = /<tool_call>\s*(\{[\s\S]*\})\s*<\/tool_call>/.exec(answer);
-  if (simple) {
-    const parsed = parseCallShape(simple[1], tools, allowed);
-    if (parsed) return { call: parsed, start: simple.index, end: simple.index + simple[0].length };
-  }
 
   const actionProtocol = /(?:^|\n)\s*Action:\s*([A-Za-z_][\w.-]*)\s*\n\s*Action Input:\s*/.exec(answer);
   if (actionProtocol) {
@@ -323,59 +274,44 @@ function extractLegacy(
     return null;
   }
 
-  const invoke = /<invoke\s+name=["']([^"']+)["']>([\s\S]*?)<\/invoke>/.exec(answer);
+  const invoke = xmlInvokes().exec(answer);
   if (invoke && allowed.has(invoke[1])) {
-    const args: Record<string, unknown> = {};
-    for (const param of invoke[2].matchAll(/<parameter\s+name=["']([^"']+)["']>([\s\S]*?)<\/parameter>/g)) {
-      args[param[1]] = param[2].trim();
-    }
-    const wrapper = answer.lastIndexOf("<function_calls>", invoke.index);
-    return {
-      call: makeCall(invoke[1], args, tools),
-      start: wrapper >= 0 ? wrapper : invoke.index,
-      end: invoke.index + invoke[0].length,
-    };
+    return { call: parseXmlInvoke(invoke, tools), start: invoke.index, end: invoke.index + invoke[0].length };
   }
 
   // A fenced JSON block, or a bare object, that has the exact call shape.
-  const fenced = /```(?:json)?\s*(\{[\s\S]*?\})\s*```/i.exec(answer);
+  const fenced = /^\s*```(?:json)?\s*(\{[\s\S]*?\})\s*```\s*$/i.exec(answer);
   if (fenced) {
     const parsed = parseCallShape(fenced[1], tools, allowed);
     if (parsed) return { call: parsed, start: fenced.index, end: fenced.index + fenced[0].length };
     return null;
   }
-  for (const brace of answer.matchAll(/\{/g)) {
-    const offset = brace.index ?? 0;
-    const parsed = parseCallShape(answer.slice(offset), tools, allowed, true);
-    if (parsed) {
-      return { call: parsed, start: offset, end: offset + JSON.stringify(parsed).length };
-    }
-  }
-  return null;
+  const parsed = parseCallShape(answer.trim(), tools, allowed);
+  return parsed ? { call: parsed, start: 0, end: answer.length } : null;
 }
 
-/** Parses `{"name","arguments"}` with the Python recovery ladder. */
+/** Parses `{"name","arguments"}`. */
 function parseCallShape(
   text: string,
   tools: ToolSchemaEntry[] | undefined,
   allowed: Set<string>,
-  bare = false,
 ): ParsedToolCall | null {
-  const candidateText = bare ? text : text;
   let parsed: unknown;
   try {
-    parsed = JSON.parse(candidateText);
+    parsed = JSON.parse(text);
   } catch {
-    return recoverUnescapedArguments(candidateText, tools);
+    return null;
   }
   if (!isPlainObject(parsed) || typeof parsed.name !== "string") return null;
   if (!allowed.has(parsed.name)) return null;
-  let args: unknown = parsed.arguments ?? {};
+  if (!Object.prototype.hasOwnProperty.call(parsed, "arguments")) return null;
+  let args: unknown = parsed.arguments;
+  if (args === null || args === undefined) return null;
   if (typeof args === "string") {
     try {
       args = JSON.parse(args);
     } catch {
-      return recoverUnescapedArguments(candidateText, tools);
+      return null;
     }
   }
   if (!isPlainObject(args)) return null;
@@ -418,8 +354,9 @@ export function extractToolCalls(
   const calls: ParsedToolCall[] = [];
   let cursor = 0;
   for (const marker of markers) {
+    if (marker.start < cursor) continue;
     if (marker.start > cursor) parts.push(answer.slice(cursor, marker.start));
-    calls.push(marker.call);
+    calls.push(...marker.calls);
     cursor = marker.end;
   }
   if (cursor < answer.length) parts.push(answer.slice(cursor));
