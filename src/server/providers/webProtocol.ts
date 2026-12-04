@@ -119,7 +119,7 @@ function collectStructuredMarkers(
     at >= 0;
     at = answer.indexOf(DEEPSEEK_CALL_BEGIN, at + 1)
   ) {
-    beginAt.push({ start: at, after: at + DEEPSEEK_CALL_BEGIN.length });
+    beginAt.push({ start: answer[at - 1] === "<" ? at - 1 : at, after: at + DEEPSEEK_CALL_BEGIN.length });
   }
   for (let i = 0; i < beginAt.length; i++) {
     const { start, after: afterBegin } = beginAt[i];
@@ -360,7 +360,10 @@ export function extractToolCalls(
     cursor = marker.end;
   }
   if (cursor < answer.length) parts.push(answer.slice(cursor));
-  const visible = parts.join("").replaceAll(DEEPSEEK_CALL_BEGIN, "").replaceAll(DEEPSEEK_CALL_END, "").trim();
+  const visible = parts.join("")
+    .replaceAll(`<${BAR}tool${SEP}calls${SEP}begin${BAR}>`, "")
+    .replaceAll(`<${BAR}tool${SEP}calls${SEP}end${BAR}>`, "")
+    .trim();
   return { calls, visible };
 }
 

@@ -60,7 +60,7 @@ test("a plain <tool_call> marker becomes one OpenAI tool call", () => {
 });
 
 test("DeepSeek token format is parsed and its wrapper tokens removed from text", () => {
-  const answer = `${DS_BEGIN}write${DS_ARG_BEGIN}{"path":"x.py","content":"print(1)"}${DS_ARG_END}${DS_END}`;
+  const answer = `<${BAR_}tool${SEP_}calls${SEP_}begin${BAR_}><${DS_BEGIN}write${DS_ARG_BEGIN}{"path":"x.py","content":"print(1)"}${DS_ARG_END}<${DS_END}<${BAR_}tool${SEP_}calls${SEP_}end${BAR_}>`;
   const { status, call, visible } = extractToolCallStatus(answer, tools);
   assert.equal(status, "valid_tool_call");
   assert.equal(call?.name, "write");
