@@ -166,7 +166,7 @@ SOCKS5 through Playwright.
 
 ## 4. Web Tool-Calling Bridge
 
-Browser chat UIs do not natively accept OpenAI's `tools` JSON array. When a coding agent (like OpenCode or OpenClaw) sends tool definitions to a web provider, `injectWebToolBridge()` (`src/server/providersV2.ts`):
+Browser chat UIs do not natively accept OpenAI's `tools` JSON array. When a coding agent (such as OpenCode) sends tool definitions to a web provider, `injectWebToolBridge()` (`src/server/providersV2.ts`):
 1. Serializes the tool schemas into a compact instruction block (plus any `settings.webToolBridgePromptSuffix` tuned by Evolution Center).
 2. Instructs the web model to emit deterministic `<tool_call>{"name": "...", "arguments": {...}}</tool_call>` blocks.
 3. Parses the response with `extractToolCallsFromText()` and returns standard OpenAI `choices[0].delta.tool_calls` or `message.tool_calls`.

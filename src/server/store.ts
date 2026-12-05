@@ -105,11 +105,6 @@ export interface StoredAntiBotConfig {
   maxJitterMs: number;
   maxConsecutiveTurns: number;
   turnCooldownSeconds: number;
-  contextBudgetTrimming: {
-    opencode: boolean;
-    openclaw: boolean;
-    dsh: boolean;
-  };
 }
 
 export type SelectorSlotKey =
@@ -241,7 +236,6 @@ export interface StoreSettings {
     /** Character budget for prompts typed into a browser chat console. */
     web: number;
     opencode: number;
-    openclaw: number;
     dsh: number;
     hermes: number;
     pi: number;
@@ -905,7 +899,6 @@ function createInitialStore(): WMAdapterStoreData {
           maxJitterMs: 7000,
           maxConsecutiveTurns: 12,
           turnCooldownSeconds: 45,
-          contextBudgetTrimming: { opencode: true, openclaw: true, dsh: true },
         },
         selectorProfile: createDefaultSelectorProfile("deepseek_web"),
         requestsToday: 0,
@@ -931,7 +924,6 @@ function createInitialStore(): WMAdapterStoreData {
           maxJitterMs: 8500,
           maxConsecutiveTurns: 10,
           turnCooldownSeconds: 60,
-          contextBudgetTrimming: { opencode: true, openclaw: true, dsh: false },
         },
         selectorProfile: createDefaultSelectorProfile("qwen_web"),
         requestsToday: 0,
@@ -962,7 +954,6 @@ function createInitialStore(): WMAdapterStoreData {
           maxJitterMs: 9000,
           maxConsecutiveTurns: 8,
           turnCooldownSeconds: 60,
-          contextBudgetTrimming: { opencode: true, openclaw: true, dsh: true },
         },
         selectorProfile: createDefaultSelectorProfile("ai_studio_web"),
         playgroundConfig: createDefaultAiStudioPlaygroundConfig(),
@@ -989,7 +980,6 @@ function createInitialStore(): WMAdapterStoreData {
           maxJitterMs: 6500,
           maxConsecutiveTurns: 12,
           turnCooldownSeconds: 45,
-          contextBudgetTrimming: { opencode: true, openclaw: true, dsh: true },
         },
         selectorProfile: createDefaultSelectorProfile("z_ai_web"),
         requestsToday: 0,
@@ -1156,7 +1146,6 @@ function createInitialStore(): WMAdapterStoreData {
       contextBudgets: {
         web: Number(process.env.WMADAPTER_WEB_CONTEXT_BUDGET_CHARS) || 12_000,
         opencode: Number(process.env.WMADAPTER_OPENCODE_CONTEXT_BUDGET_CHARS) || 48_000,
-        openclaw: Number(process.env.WMADAPTER_OPENCLAW_CONTEXT_BUDGET_CHARS) || 24_000,
         dsh: 32_000,
         hermes: 36_000,
         pi: 32_000,

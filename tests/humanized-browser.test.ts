@@ -253,7 +253,6 @@ test(
           maxJitterMs: 0,
           maxConsecutiveTurns: 12,
           turnCooldownSeconds: 0,
-          contextBudgetTrimming: {},
         },
         selectorProfile: createDefaultSelectorProfile("deepseek_web"),
         requestsToday: 0,

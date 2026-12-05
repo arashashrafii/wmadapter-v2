@@ -123,28 +123,6 @@ export const ClientsHubPage: React.FC<ClientsHubPageProps> = ({
         ),
     },
     {
-      id: "openclaw",
-      name: "OpenClaw",
-      configPath: "~/.openclaw/openclaw.json",
-      render: (base, key, modelMap) =>
-        JSON.stringify(
-          {
-            models: {
-              providers: {
-                wmadapter: {
-                  baseUrl: base,
-                  apiKey: key,
-                  api: "openai-completions",
-                  models: Object.entries(modelMap).map(([id, name]) => ({ id, name })),
-                },
-              },
-            },
-          },
-          null,
-          2,
-        ),
-    },
-    {
       id: "hermes",
       name: "Hermes",
       configPath: "~/.hermes/providers.yaml",

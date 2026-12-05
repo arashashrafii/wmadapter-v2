@@ -30,7 +30,7 @@
 
 Free-tier developer APIs (Google AI Studio, Z.ai, NVIDIA NIM, Groq, OpenRouter) give generous quotas with strict RPM/RPD limits, while browser-only AI playgrounds (DeepSeek Web, Qwen Web, Z.ai Web, Google AI Studio Playground) offer powerful capabilities without standard OpenAI endpoints.
 
-**WMAdapter v2** bridges both worlds behind a single, self-hosted **OpenAI-compatible gateway (`/v1/*`)** and a **100% browser-driven Control Plane UI** on port `3000`. Coding agents such as **OpenCode**, **OpenClaw**, **dsh**, **Hermes**, **Pi**, and **OMP** connect once using standard OpenAI base URLs and Bearer keys, while WMAdapter handles task classification, API key rotation, fallback routing, anti-bot resilience, remote Captcha resolution, and DOM self-healing automatically.
+**WMAdapter v2** bridges both worlds behind a single, self-hosted **OpenAI-compatible gateway (`/v1/*`)** and a **100% browser-driven Control Plane UI** on port `3000`. Coding agents such as **OpenCode**, **dsh**, **Hermes**, **Pi**, and **OMP** connect once using standard OpenAI base URLs and Bearer keys, while WMAdapter handles task classification, API key rotation, fallback routing, anti-bot resilience, remote Captcha resolution, and DOM self-healing automatically.
 
 ---
 
@@ -79,7 +79,7 @@ Free-tier developer APIs (Google AI Studio, Z.ai, NVIDIA NIM, Groq, OpenRouter) 
 
 ```mermaid
 flowchart LR
-  Clients["Coding Clients & SDKs\n(OpenCode · OpenClaw · dsh · Hermes · Pi · OMP)"] -->|"/v1/chat/completions · /v1/responses · /v1/images"| Gateway
+  Clients["Coding Clients & SDKs\n(OpenCode · dsh · Hermes · Pi · OMP)"] -->|"/v1/chat/completions · /v1/responses · /v1/images"| Gateway
 
   subgraph Gateway["WMAdapter v2 Server (Express + WS :3000)"]
     Classifier["Task Classifier (<1ms)\n& Context Budget Trimmer"]
@@ -261,7 +261,7 @@ Full reverse proxy (Tailscale Serve / Caddy / Nginx SSE & WebSocket) and proxy s
 - **`X-WMAdapter-Async: true`** — Returns `202 Accepted` immediately with `poll_url` (`/v1/jobs/:request_id`).
 - **`Idempotency-Key` / `X-WMAdapter-Request-Key`** — Safe retry deduplication across unstable networks.
 - **`X-WMAdapter-Task`** — Explicit category override (`coding`, `reasoning`, `research`, `fast`, `vision`, `image_gen`).
-- **`X-WMAdapter-Client`** — Client identifier override (`opencode`, `openclaw`, `dsh`, `hermes`, `pi`, `omp`) for context budget compaction.
+- **`X-WMAdapter-Client`** — Client identifier override (`opencode`, `dsh`, `hermes`, `pi`, `omp`) for context budget compaction.
 - **`X-WMAdapter-Simulate-Challenge: true`** — Triggers a simulated Captcha hold to test `/challenge/:token` auto-resume.
 
 ### Supported Coding Clients
@@ -269,7 +269,6 @@ Full reverse proxy (Tailscale Serve / Caddy / Nginx SSE & WebSocket) and proxy s
 Pre-populated snippets with your live Gateway API key are generated automatically inside the **Clients & Snippets** tab. See **[docs/clients.md](docs/clients.md)** for full configs and SDK examples for:
 
 - **OpenCode** (`~/.config/opencode/opencode.json`)
-- **OpenClaw** (`~/.openclaw/openclaw.json`)
 - **DeepSeek Harness (`dsh`)** (`~/.config/dsh/config.yaml`)
 - **Hermes** (`~/.hermes/providers.yaml`)
 - **Pi** (`~/.pi/agent/models.json`)
@@ -301,7 +300,7 @@ The dashboard header shows gateway availability and active requests. Check `GET 
 | [AGENTS.md](AGENTS.md) | Machine-readable architecture map and boundaries for coding agents |
 | [docs/vps-deployment.md](docs/vps-deployment.md) | VPS sizing (2–4 GB RAM), Docker Compose, Tailscale Serve, Caddy & Nginx SSE/WS configs, Proxies |
 | [docs/providers.md](docs/providers.md) | `tos: safe` API pools, Custom OpenAI presets, DeepSeek/Qwen/Z.ai/AI Studio Web, Remote Login, Combos |
-| [docs/clients.md](docs/clients.md) | Client snippets (OpenCode, OpenClaw, dsh, Hermes, Pi, OMP), SDKs, Async jobs, Timeout settings |
+| [docs/clients.md](docs/clients.md) | Client snippets (OpenCode, dsh, Hermes, Pi, OMP), SDKs, Async jobs, Timeout settings |
 | [docs/evolution-and-self-healing.md](docs/evolution-and-self-healing.md) | Fitness Constitution, Tier 1 vs Tier 2 proposals, Rollback snapshots, `DOM_DRIFT` & Selector Healer |
 | [docs/security-and-tos.md](docs/security-and-tos.md) | AES-256-GCM encryption, `scrypt` & Cookie auth, SSRF guardrails, ToS isolation policies |
 

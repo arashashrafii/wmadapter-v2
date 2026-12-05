@@ -2,9 +2,16 @@ import { strict as assert } from "node:assert";
 import test from "node:test";
 import type { ChatMessage } from "../src/contract";
 import { applyWebPromptBudget, buildHumanPrompt, injectWebToolBridge, stripNativeOnlyTools, WEB_TOOL_HINT } from "../src/server/prompt/humanPrompt";
-import { extractToolCallsFromText } from "../src/server/providersV2";
+import { detectClientFromHeaders, extractToolCallsFromText } from "../src/server/providersV2";
 
 const user = (content: string): ChatMessage => ({ role: "user", content });
+
+test("unconfigured client names use the generic API context", () => {
+  assert.equal(
+    detectClientFromHeaders({ "x-wmadapter-client": "openclaw", "user-agent": "openclaw/1.0" }),
+    "API",
+  );
+});
 
 test("a single plain turn is sent verbatim, exactly like a person typing", () => {
   const prompt = "چطور یک تابع در تایپ‌اسکریپت بنویسم؟";

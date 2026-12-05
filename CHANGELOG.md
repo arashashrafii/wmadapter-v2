@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Removed
+
+- OpenClaw-specific plugin, setup snippets, context-budget configuration, and evolution rules.
+- Unused local benchmark exports, trajectory captures, Bun lockfile, and metadata file.
+
 ### Added
 
 - Web tool calls are preserved through JSON and SSE: multiple calls keep their

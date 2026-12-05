@@ -31,35 +31,10 @@ fields remain accepted for old YAML files, but are not required for discovery
 or explicit model routing. A default is only a fallback for clients that omit
 a model; OpenAI-compatible clients should send a model ID explicitly.
 
-## OpenClaw workflow
-
-1. Start WMAdapter with the intended config.
-2. Set the provider session with `wmadapter ... token <provider>`, then restart
-   the matching server. For modern Qwen use `--key qwen_access_token_state`.
-   Saving a token alone does not prove authentication.
-3. Confirm readiness:
-
-   ```bash
-   wmadapter --config config.yaml check ready qwen
-   ```
-
-4. Confirm the live model catalog:
-
-   ```bash
-   curl http://127.0.0.1:11555/v1/models
-   ```
-
-5. Generate OpenClaw configuration using that same config.
-6. Restart the OpenClaw gateway and select a model from the live catalog.
-
-If a model appears in `openclaw.json` but not in `/v1/models`, the provider is
-not ready or the two clients are using different environments.
-
 ## Product and test isolation
 
 Product uses port `11555` and its configured profiles. Test uses port `11556`
-and the profiles declared by `config.test.yaml`. Always pair the configuration
-used to start WMAdapter with the configuration used to generate OpenClaw.
+and the profiles declared by `config.test.yaml`.
 
 ## Diagnostics versus discovery
 

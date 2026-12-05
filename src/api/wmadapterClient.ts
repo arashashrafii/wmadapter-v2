@@ -36,11 +36,6 @@ export interface AntiBotPolicy {
   maxJitterMs: number;
   maxConsecutiveTurns: number;
   turnCooldownSeconds: number;
-  contextBudgetTrimming: {
-    opencode: boolean;
-    openclaw: boolean;
-    dsh: boolean;
-  };
 }
 
 export interface ProxySummary {
@@ -457,7 +452,6 @@ export interface WMAdapterSettings {
   selectorHealModel: string;
   contextBudgets: {
     opencode: number;
-    openclaw: number;
     dsh: number;
     hermes: number;
     pi: number;

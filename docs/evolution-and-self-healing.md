@@ -56,7 +56,7 @@ Editable in **Evolution Center -> Constitution**:
 Run **Run Self-Reflection** manually or enable periodic analysis (`evolutionScheduleEnabled`, `evolutionIntervalMinutes`) using `settings.evolutionModel` (default `gemini-4-hydrogen`, falling back to `deterministic-heuristic-analyzer`):
 
 - **Tier 1 — Executable Configuration Proposals (Require Creator Approval, Max 50 stored):**
-  - `config_tuning` (`antibot` jitter & consecutive-turn caps, `category_policy` switching e.g. `api-first-then-web`, `context_budget` expansion for OpenCode/OpenClaw, `challenge_policy`)
+  - `config_tuning` (`antibot` jitter & consecutive-turn caps, `category_policy` switching e.g. `api-first-then-web`, `context_budget` expansion for supported clients, `challenge_policy`)
   - `prompt_tuning` (`webToolBridgePromptSuffix` hardening for RFC-8259 `<tool_call>` JSON reliability)
   - `selector_patch` (verified `SelectorProfile` updates from Self-Healing)
 - **Tier 2 — Read-Only Code Patch Suggestions (`code_patch`):**

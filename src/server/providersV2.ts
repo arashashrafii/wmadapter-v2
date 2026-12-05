@@ -17,14 +17,13 @@ import type {
   StoredWebProviderConfig,
 } from "./store";
 
-export type ClientId = "OpenCode" | "OpenClaw" | "DSH" | "Hermes" | "Pi" | "OMP" | "TestConsole" | "API";
+export type ClientId = "OpenCode" | "DSH" | "Hermes" | "Pi" | "OMP" | "TestConsole" | "API";
 
 export function detectClientFromHeaders(headers: Record<string, string | string[] | undefined>): ClientId {
   const explicit = String(headers["x-wmadapter-client"] ?? "").toLowerCase();
   const ua = String(headers["user-agent"] ?? "").toLowerCase();
   const combined = `${explicit} ${ua}`;
   if (combined.includes("opencode")) return "OpenCode";
-  if (combined.includes("openclaw")) return "OpenClaw";
   if (combined.includes("dsh")) return "DSH";
   if (combined.includes("hermes")) return "Hermes";
   if (combined.includes("omp")) return "OMP";
@@ -50,7 +49,6 @@ export function applyClientContextBudget(
   const budgets = store.get().settings.contextBudgets;
   const budgetMap: Partial<Record<ClientId, number>> = {
     OpenCode: budgets.opencode,
-    OpenClaw: budgets.openclaw,
     DSH: budgets.dsh,
     Hermes: budgets.hermes,
     Pi: budgets.pi,

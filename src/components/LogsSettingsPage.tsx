@@ -755,7 +755,6 @@ export const LogsSettingsPage: React.FC<LogsSettingsPageProps> = ({
                 {(
                   [
                     ["opencode", "OpenCode"],
-                    ["openclaw", "OpenClaw"],
                     ["dsh", "DSH"],
                     ["hermes", "Hermes"],
                     ["pi", "Pi"],
