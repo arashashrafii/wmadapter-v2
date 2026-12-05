@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Web tool calls are preserved through JSON and SSE: multiple calls keep their
+  declared order with unique generated IDs, correlated tool results are
+  validated against pending call IDs, and surrounding text is preserved in
+  `message.content` and SSE deltas. Qwen XML wrappers preserve all declared
+  invocations in source order without exposing the wrapper as content.
+  Only declared tools with valid JSON object
+  arguments are accepted; missing/null arguments and prose-inferred calls are
+  rejected. The web prompt includes tool call IDs on calls and results.
+
 - Web prompt budgeting now drops whole history blocks instead of slicing
   characters; required directives, the final request and complete tool schemas
   are preserved, and requests are rejected before browser submission when those

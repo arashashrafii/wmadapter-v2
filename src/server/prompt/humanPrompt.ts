@@ -89,10 +89,10 @@ function toolCallsText(message: ChatMessage): string {
   if (!Array.isArray(calls) || calls.length === 0) return "";
   return calls
     .map((call) => {
-      const fn = (call as { function?: { name?: string; arguments?: unknown } })?.function;
+      const { id, function: fn } = (call ?? {}) as { id?: string; function?: { name?: string; arguments?: unknown } };
       if (!fn?.name) return "";
       const args = typeof fn.arguments === "string" ? fn.arguments : JSON.stringify(fn.arguments ?? {});
-      return `Tool call: ${fn.name}(${args})`;
+      return `Tool call: ${fn.name}(${args})${id ? ` [tool_call_id=${JSON.stringify(id)}]` : ""}`;
     })
     .filter(Boolean)
     .join("\n");
@@ -178,7 +178,8 @@ export function buildHumanPrompt(
     const label = LABELLED_ROLE[message.role] ?? "User";
     const calls = toolCallsText(message);
     if (calls) lines.push(calls);
-    if (text) lines.push(`${label}: ${text}`);
+    const resultId = message.role === "tool" ? message.tool_call_id : undefined;
+    if (text || resultId) lines.push(`${label}: ${resultId ? `[tool_call_id=${JSON.stringify(resultId)}] ` : ""}${text}`);
   }
   return { text: lines.join("\n\n").trim(), mode: "structured" };
 }
@@ -210,7 +211,9 @@ export function injectWebToolBridge(chat: ChatRequest, promptSuffix?: string): C
     .join(", ");
   const instruction =
     `You can use these commands: ${names}. ` +
-    `If you need one, reply only with <tool_call>{"name":"...","arguments":{...}}</tool_call> and nothing else. ` +
+    `For each tool you need, write a separate <tool_call>{"name":"...","arguments":{...}}</tool_call> block. ` +
+    `If you need multiple independent calls, include all blocks in the same reply in the requested order. ` +
+    `You may include ordinary text outside the blocks. ` +
     `Otherwise answer normally.${suffix}\n` +
     `<wmadapter_tools>${JSON.stringify(tools)}</wmadapter_tools>`;
 

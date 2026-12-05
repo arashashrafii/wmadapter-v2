@@ -44,7 +44,7 @@ test("tool turns keep structure so the bridge can parse them", () => {
   const result = buildHumanPrompt(messages, { hasTools: true });
   assert.equal(result.mode, "structured");
   assert.ok(result.text.includes("Tool call: write"));
-  assert.ok(result.text.includes("Tool result: ok"));
+  assert.ok(result.text.includes("Tool result: [tool_call_id=\"c1\"] ok"));
 });
 
 test("non-prose single turns (large dumps) still fall back to structured text", () => {
@@ -82,6 +82,10 @@ test("tool instructions read like a sentence, keep the parseable tool list and r
   assert.ok(system, "a system message carries the tool contract");
   const text = String(system.content);
   assert.ok(text.includes("You can use these commands: write."));
+  assert.ok(text.includes("a separate <tool_call>"));
+  assert.ok(text.includes("include all blocks in the same reply in the requested order"));
+  assert.ok(text.includes("ordinary text outside the blocks"));
+  assert.ok(!text.includes("and nothing else"));
   assert.ok(text.includes("<wmadapter_tools>"), "the machine list is still present for parsing");
   assert.ok(!text.includes("FINAL TOOL PROTOCOL"), "no verbose playbook");
 
@@ -167,11 +171,11 @@ test("history assistant tool call and matching results are removed as one unit",
   ];
   const complete = applyWebPromptBudget(messages, 10_000);
   assert.ok(complete.text.includes("Tool call: write"));
-  assert.ok(complete.text.includes("Tool result: old result"));
+  assert.ok(complete.text.includes("Tool result: [tool_call_id=\"old-call\"] old result"));
 
   const compact = applyWebPromptBudget(messages, 40);
   assert.ok(!compact.text.includes("Tool call: write"));
-  assert.ok(!compact.text.includes("Tool result: old result"));
+  assert.ok(!compact.text.includes("Tool result: [tool_call_id=\"old-call\"] old result"));
   assert.ok(compact.text.includes("current request"));
 });
 
@@ -187,17 +191,17 @@ test("reused tool-call IDs across turns do not group current results with old hi
 
   const full = applyWebPromptBudget(messages, 10_000);
   assert.ok(full.text.includes("Tool call: old_tool"));
-  assert.ok(full.text.includes("Tool result: old result"));
+  assert.ok(full.text.includes("Tool result: [tool_call_id=\"reused\"] old result"));
   assert.ok(full.text.includes("current request"));
   assert.ok(full.text.includes("Tool call: current_tool"));
-  assert.ok(full.text.includes("Tool result: current result"));
+  assert.ok(full.text.includes("Tool result: [tool_call_id=\"reused\"] current result"));
 
-  const compact = applyWebPromptBudget(messages, 120);
+  const compact = applyWebPromptBudget(messages, 155);
   assert.ok(!compact.text.includes("Tool call: old_tool"));
-  assert.ok(!compact.text.includes("Tool result: old result"));
+  assert.ok(!compact.text.includes("Tool result: [tool_call_id=\"reused\"] old result"));
   assert.ok(compact.text.includes("current request"));
   assert.ok(compact.text.includes("Tool call: current_tool"));
-  assert.ok(compact.text.includes("Tool result: current result"));
+  assert.ok(compact.text.includes("Tool result: [tool_call_id=\"reused\"] current result"));
 });
 
 test("tool turn continuation survives budget pressure after dropping old history", () => {
@@ -212,7 +216,7 @@ test("tool turn continuation survives budget pressure after dropping old history
   assert.ok(!result.text.includes("old history"), "old history must be dropped under actual budget pressure");
   assert.ok(result.text.includes("current request"));
   assert.ok(result.text.includes("Tool call: write"));
-  assert.ok(result.text.includes("Tool result: ok"));
+  assert.ok(result.text.includes("Tool result: [tool_call_id=\"c1\"] ok"));
 });
 
 test("orphan tool result is rejected with 400", () => {

@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import type { Express, Request, Response } from "express";
 
 import type { AppContext } from "../context";
@@ -242,10 +243,13 @@ export function registerOpenAIRoutes(app: Express, ctx: AppContext): void {
         clearInterval(heartbeat);
         clearInterval(sseCommentKeepalive);
         if (watchdogTimer) clearTimeout(watchdogTimer);
-        const delta =
-          exec.result.tool_calls && exec.result.tool_calls.length > 0
-            ? { tool_calls: exec.result.tool_calls.map((call, index) => ({ index, ...call })) }
-            : { content: exec.result.content ?? "" };
+        const hasToolCalls = Boolean(exec.result.tool_calls && exec.result.tool_calls.length > 0);
+        const delta = hasToolCalls
+          ? {
+              ...(exec.result.content ? { content: exec.result.content } : {}),
+              tool_calls: exec.result.tool_calls!.map((call, index) => ({ index, ...call })),
+            }
+          : { content: exec.result.content ?? "" };
         res.write(sse(makeChunk(delta)));
         res.write(sse(makeChunk({}, exec.result.finish_reason)));
         if (payload.stream_options && payload.stream_options.include_usage) {
