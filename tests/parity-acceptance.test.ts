@@ -3,15 +3,20 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { createServer } from "node:http";
+import { once } from "node:events";
 
 import { normalizeStructuredOutput, validateStructuredOutput } from "../src/contract";
-import { errorEnvelope } from "../src/server/http/errors";
 import { loadConfig } from "../src/config";
 import { encryptSecret } from "../src/server/crypto";
 import type { BrowserDriver } from "../src/server/browserDriver";
 import { ResilienceManager } from "../src/server/resilience";
 import { FileStoreRepository } from "../src/server/store";
 import { SmartGatewayRouter } from "../src/server/routerV2";
+import { createApp, registerErrorHandler } from "../src/server/app";
+import { InferenceJobStore } from "../src/jobs";
+import { GatewayState } from "../src/state";
+import { HttpError } from "../src/validation";
 
 function setupRouterForParity() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "wmadapter-parity-"));
@@ -31,6 +36,7 @@ function setupRouterForParity() {
   });
   const router = new SmartGatewayRouter(store, new ResilienceManager(store), {} as BrowserDriver);
   return {
+    store,
     router,
     cleanup() {
       store.close();
@@ -89,11 +95,54 @@ test("Python shared-fixture parity: structured schema metadata and validation", 
   assert.throws(() => validateStructuredOutput(fixture.structured_output.invalid, spec!), /missing/i);
 });
 
-test("Python shared-fixture parity: streaming terminal sentinel and provider error shape", () => {
-  const mockSse = `data: ${JSON.stringify({ choices: [{ delta: { content: fixture.stream.content }, finish_reason: null }] })}\n\ndata: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: "stop" }] })}\n\ndata: ${fixture.stream.terminal}\n\n`;
-  const events = mockSse.split(/\r?\n/).filter((line) => line.startsWith("data: ")).map((line) => line.slice(6));
+test("Python shared-fixture streaming and provider errors use the actual HTTP gateway", async (t) => {
+  const ctx = setupRouterForParity();
+  t.after(ctx.cleanup);
+  let failWithProviderError = false;
+  ctx.router.setBrowserDriver({
+    mode: "simulated",
+    checkHealth: async () => ({ ok: true, driverMode: "simulated", challengeType: null, detail: "fixture", latencyMs: 0 }),
+    discoverModels: async () => [],
+    extractInteractiveSnapshot: async () => ({ nodes: [], byteLength: 0 }) as never,
+    verifySelectors: async () => [],
+    infer: async () => {
+      if (failWithProviderError) throw new HttpError(fixture.provider_error.status, fixture.provider_error.message);
+      return { content: fixture.stream.content, finish_reason: "stop" };
+    },
+    generateImage: async () => ({ buffer: Buffer.alloc(0), mimeType: "image/png" }),
+    openInteractiveStream: async () => { throw new Error("not used"); },
+  });
+  const app = createApp({
+    config: loadConfig(), store: ctx.store, router: ctx.router, resilience: ctx.router.resilience,
+    jobs: new InferenceJobStore(), state: new GatewayState(), startedAtMs: Date.now(),
+  });
+  registerErrorHandler(app);
+  const server = createServer(app).listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve())));
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const post = (stream: boolean) => fetch(`http://127.0.0.1:${address.port}/v1/chat/completions`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${ctx.store.getGatewayApiKeyPlaintext()}` },
+    body: JSON.stringify({ model: "deepseek_web/deepseek-chat", messages: [{ role: "user", content: "fixture" }], stream }),
+  });
+
+  const streamResponse = await post(true);
+  assert.equal(streamResponse.status, 200);
+  const sse = await streamResponse.text();
+  const events = sse.split(/\r?\n/).filter((line) => line.startsWith("data: ")).map((line) => line.slice(6));
   assert.equal(events.at(-1), fixture.stream.terminal);
   assert.equal(events.filter((event) => event === fixture.stream.terminal).length, 1);
-  const error = errorEnvelope(fixture.provider_error.message, "rate_limit_error", "rate_limit_error");
-  assert.deepEqual(error.error, { message: fixture.provider_error.message, type: fixture.provider_error.type, param: null, code: "rate_limit_error" });
+  assert.ok(events.some((event) => event !== fixture.stream.terminal && JSON.parse(event).choices?.[0]?.delta?.content === fixture.stream.content));
+
+  failWithProviderError = true;
+  const errorResponse = await post(false);
+  assert.equal(errorResponse.status, fixture.provider_error.status);
+  assert.deepEqual((await errorResponse.json()).error, {
+    message: fixture.provider_error.message,
+    type: fixture.provider_error.type,
+    param: null,
+    code: fixture.provider_error.type,
+  });
 });
