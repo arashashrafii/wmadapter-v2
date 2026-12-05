@@ -108,7 +108,7 @@ export interface BrowserDriver {
     structuredOutput: StructuredOutputSpec | null,
     requireLive?: boolean,
     keepTab?: boolean,
-    options?: { promptText?: string },
+    options?: { promptText?: string; beforeDispatch?: () => void },
   ): Promise<ProviderResult>;
   generateImage(cfg: StoredWebProviderConfig, prompt: string): Promise<{ buffer: Buffer; mimeType: string }>;
   openInteractiveStream(
@@ -255,7 +255,11 @@ export class SimulatedBrowserDriver implements BrowserDriver {
     model: string,
     messages: ChatMessage[],
     structuredOutput: StructuredOutputSpec | null,
+    _requireLive = false,
+    _keepTab = false,
+    options: { promptText?: string; beforeDispatch?: () => void } = {},
   ): Promise<ProviderResult> {
+    options.beforeDispatch?.();
     await new Promise((r) => setTimeout(r, 180));
 
     if (
@@ -1054,6 +1058,7 @@ export class PlaywrightDriver implements BrowserDriver {
     tap: ReturnType<typeof attachResponseInterceptor>,
     promptSelector: string,
     promptText: string,
+    beforeDispatch?: () => void,
   ): Promise<AnchorInfo | null> {
     const visible = await findVisibleAnchors(page, sendSelectors);
     const sendAnchor =
@@ -1065,6 +1070,7 @@ export class PlaywrightDriver implements BrowserDriver {
           }).catch(() => null)
         : null;
     await humanPause(pacing, 120, 380);
+    beforeDispatch?.();
     await humanPage.keyboard.press("Enter");
     await humanPause(pacing, 700, 1_400);
     if (await this.turnStarted(page, sendAnchor)) return sendAnchor;
@@ -1694,7 +1700,7 @@ export class PlaywrightDriver implements BrowserDriver {
     structuredOutput: StructuredOutputSpec | null,
     requireLive = false,
     keepTab = false,
-    options: { promptText?: string } = {},
+    options: { promptText?: string; beforeDispatch?: () => void } = {},
   ): Promise<ProviderResult> {
     this.lastDomDrift = null;
     this.failedChallenge = null;
@@ -1710,11 +1716,12 @@ export class PlaywrightDriver implements BrowserDriver {
     structuredOutput: StructuredOutputSpec | null,
     requireLive = false,
     keepTab = false,
-    options: { promptText?: string } = {},
+    options: { promptText?: string; beforeDispatch?: () => void } = {},
   ): Promise<ProviderResult> {
     const pw = await this.loadPlaywright();
     if (!pw) {
       if (requireLive) throw new Error("Chrome is unavailable.");
+      options.beforeDispatch?.();
       return this.fallback.infer(cfg, model, messages, structuredOutput);
     }
 
@@ -1868,6 +1875,7 @@ export class PlaywrightDriver implements BrowserDriver {
             tap,
             promptAnchor.selector,
             promptText,
+            options.beforeDispatch,
           );
 
           if (cfg.id === "deepseek_web") {
@@ -1930,6 +1938,7 @@ export class PlaywrightDriver implements BrowserDriver {
         await this.closeSession(cfg.profileDir).catch(() => {});
       }
       if (requireLive) throw err;
+      if (typeof (err as { statusCode?: unknown })?.statusCode === "number") throw err;
       if (
         err instanceof Error &&
         (err.name === "DomDriftError" || Boolean((err as { challengeType?: string }).challengeType))

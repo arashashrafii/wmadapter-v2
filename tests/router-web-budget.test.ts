@@ -69,7 +69,10 @@ function mockDriver(infer: (...args: unknown[]) => Promise<ProviderResult>): Bro
     discoverModels: async () => [],
     extractInteractiveSnapshot: async () => ({ nodes: [], byteLength: 0 }) as never,
     verifySelectors: async () => [],
-    infer: infer as BrowserDriver["infer"],
+    infer: async (...args) => {
+      (args[6] as { beforeDispatch?: () => void } | undefined)?.beforeDispatch?.();
+      return infer(...args);
+    },
     generateImage: async () => ({ buffer: Buffer.alloc(0), mimeType: "image/png" }),
     openInteractiveStream: async () => { throw new Error("not used"); },
   };
@@ -363,4 +366,59 @@ test("a cancelled request queued behind the same profile is checked before dispa
   await assert.rejects(queued, /cancelled before web provider dispatch/);
   assert.equal(submissions, 0);
   assert.equal(limiter.usage(provider.id), 0);
+});
+
+test("cancellation while waiting in PlaywrightDriver profile queue consumes no web capacity", async (t) => {
+  const ctx = setupRouter(5_000);
+  t.after(ctx.cleanup);
+  const { PlaywrightDriver } = await import("../src/server/browserDriver");
+  const { HttpError } = await import("../src/validation");
+  const driver = new PlaywrightDriver() as BrowserDriver & Record<string, any>;
+  ctx.router.setBrowserDriver(driver);
+  const cfg = ctx.store.get().webProviders.deepseek_web;
+  let releaseActive!: () => void;
+  let activeStarted!: () => void;
+  let queuedInferStarted!: () => void;
+  const activeGate = new Promise<void>((resolve) => { releaseActive = resolve; });
+  const activeSignal = new Promise<void>((resolve) => { activeStarted = resolve; });
+  const queuedSignal = new Promise<void>((resolve) => { queuedInferStarted = resolve; });
+  let runCount = 0;
+  let submissions = 0;
+  driver.runChatTurn = async (...args: unknown[]) => {
+    runCount++;
+    if (runCount === 1) {
+      activeStarted();
+      await activeGate;
+      return success("active chat finished");
+    }
+    const options = args[6] as { beforeDispatch?: () => void } | undefined;
+    options?.beforeDispatch?.();
+    submissions++;
+    return success("queued chat dispatched");
+  };
+  const originalInfer = driver.infer.bind(driver);
+  driver.infer = ((...args: Parameters<BrowserDriver["infer"]>) => {
+    if (args[6]?.promptText?.includes("queued profile cancellation")) queuedInferStarted();
+    return originalInfer(...args);
+  }) as BrowserDriver["infer"];
+
+  const activeChat = driver.infer(cfg, "deepseek-chat", [{ role: "user", content: "occupy profile" }], null);
+  await activeSignal;
+  const before = ctx.router.webDispatchLimiter.usage(cfg.id);
+  const queuedChat = ctx.router.executeChat({
+    jobId: "queued-profile-cancel",
+    idempotencyKey: null,
+    client: "API",
+    chat: { model: "deepseek_web/deepseek-chat", messages: [{ role: "user", content: "queued profile cancellation" }] } as never,
+    structuredOutput: null,
+    conversationId: "queued-profile-cancel",
+  });
+  await queuedSignal;
+  ctx.router.cancelJob("queued-profile-cancel");
+  assert.equal(ctx.router.webDispatchLimiter.usage(cfg.id), before, "queued request must not consume capacity before profile ownership");
+  releaseActive();
+  await activeChat;
+  await assert.rejects(queuedChat, (error: unknown) => error instanceof HttpError && /cancelled before web provider dispatch/.test(error.message));
+  assert.equal(submissions, 0, "cancelled profile-queued request must not submit to the provider");
+  assert.equal(ctx.router.webDispatchLimiter.usage(cfg.id), before);
 });
