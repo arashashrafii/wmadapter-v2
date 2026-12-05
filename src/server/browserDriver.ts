@@ -1813,13 +1813,13 @@ export class PlaywrightDriver implements BrowserDriver {
             // The DOM renders the complete Markdown; the tap covers the case
             // where the answer block is virtualized away before it is read.
             const content = answer || tapped || "";
-            if (!content) throw new Error("DeepSeek did not render a new chat response.");
+            if (!content) return { content: "", finish_reason: "stop", submissionConfirmed: true };
             await readingPause(content.length, pacing);
-            return { content, finish_reason: "stop" };
+            return { content, finish_reason: "stop", submissionConfirmed: true };
           }
           const tapped = await tap.waitForText(45_000);
           if (tapped && tapped.trim()) {
-            return { content: tapped.trim(), finish_reason: "stop" };
+            return { content: tapped.trim(), finish_reason: "stop", submissionConfirmed: true };
           }
           for (const respSel of selectors.responseContainer) {
             const loc = page.locator(respSel);
@@ -1828,9 +1828,10 @@ export class PlaywrightDriver implements BrowserDriver {
                 .first()
                 .innerText()
                 .catch(() => "");
-              if (txt.trim()) return { content: txt.trim(), finish_reason: "stop" };
+              if (txt.trim()) return { content: txt.trim(), finish_reason: "stop", submissionConfirmed: true };
             }
           }
+          return { content: "", finish_reason: "stop", submissionConfirmed: true };
         } finally {
           tap.detach();
         }

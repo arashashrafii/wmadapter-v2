@@ -898,7 +898,7 @@ export class SmartGatewayRouter {
       // default 1,500-character history quote truncation.
       const webPromptText = budgetedWeb.promptText;
 
-      const runWebTurn = async (): Promise<ProviderResult> => {
+      const runWebTurn = async (allowRepair = true): Promise<ProviderResult> => {
         jobRec.status = "queued";
         const queueStart = Date.now();
         return buildWebProviderInferenceWrapper(
@@ -919,6 +919,16 @@ export class SmartGatewayRouter {
             );
           },
           callableTools as unknown as Array<{ function?: { name?: string } }>,
+          allowRepair ? async () => this.driver.infer(
+            webCfg,
+            step.modelId,
+            bridgedChat.messages,
+            params.structuredOutput,
+            false,
+            false,
+            { promptText: `${webPromptText}\n\nYour previous response was empty or did not follow the required response protocol. Give a valid user-facing text response now. Do not call tools or repeat any action.` },
+          ) : undefined,
+          params.chat.messages.slice(Math.max(0, params.chat.messages.map((message) => message.role).lastIndexOf("user"))).some((message) => message.role === "tool"),
         );
       };
 
@@ -994,6 +1004,8 @@ export class SmartGatewayRouter {
       } catch (err) {
         const latencyMs = Date.now() - hopStart;
         this.loadDistributor.recordModelExecution(webCfg.id, step.modelId, latencyMs, false);
+
+        if (err instanceof HttpError) throw err;
 
         if (err instanceof DomDriftError) {
           this.telemetry.record({

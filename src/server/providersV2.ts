@@ -3,6 +3,7 @@ import type { ChatMessage, ChatRequest, ProviderResult, StructuredOutputSpec, To
 import { decryptSecret, isValidOutboundEndpoint } from "./crypto";
 import { defaultOutboundClient, type OutboundClient } from "./outbound";
 import { DomDriftError, type ResilienceManager } from "./resilience";
+import { HttpError } from "../validation";
 import {
   extractToolCallStatus,
   extractToolCalls,
@@ -650,12 +651,25 @@ export function buildWebProviderInferenceWrapper(
   resilience: ResilienceManager,
   driverInfer: () => Promise<ProviderResult>,
   tools?: ToolSchemaEntry[],
+  repair?: () => Promise<ProviderResult>,
+  repairAfterToolResult = false,
 ): Promise<ProviderResult> {
   return resilience.enqueueWebTurn(cfg.id, cfg.antiBot, async () => {
     const started = Date.now();
     try {
       resilience.markHalfOpenProbeStart(cfg.id);
-      const result = await driverInfer();
+      let result = await driverInfer();
+      const protocol = result.content == null ? null : extractToolCallStatus(result.content, tools);
+      const repairable = result.submissionConfirmed === true && Boolean(repair) &&
+        ((repairAfterToolResult && !result.content?.trim()) || protocol?.status === "unresolved_marker");
+      if (repairable && repair) {
+        const repaired = await repair();
+        const repairedStatus = repaired.content == null ? null : extractToolCallStatus(repaired.content, tools);
+        if (!repaired.content?.trim() || repairedStatus?.status !== "ordinary_text" || repaired.tool_calls?.length) {
+          throw new HttpError(502, "Web response remained invalid after one safe repair.");
+        }
+        result = { ...repaired, content: normalizeVisibleText(repaired.content), tool_calls: undefined, finish_reason: "stop" };
+      }
       const latency = Date.now() - started;
       store.update((draft) => {
         const target = draft.webProviders[cfg.id];
