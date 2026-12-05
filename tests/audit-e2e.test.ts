@@ -405,7 +405,14 @@ test("WMAdapter v2 full end-to-end audit suite", { timeout: 60_000 }, async (t) 
         body: JSON.stringify({ model: "auto/coding", messages: [{ role: "user", content: "Make a picture" }],
           tools: [{ type: "function", function: { name: "generate_video", parameters: { type: "object" } } }] }),
       });
-      assert.equal(imageTool.status, 501, "video generation tool must report an explicit unavailable capability");
+      assert.equal(imageTool.status, 200, "custom function names do not identify a media endpoint");
+      const noToolCall = await fetch(`${baseUrl}/v1/chat/completions`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${gatewayKey}` },
+        body: JSON.stringify({ model: "auto/coding", messages: [{ role: "user", content: "Explain image tools" }],
+          tools: [{ type: "function", function: { name: "generate_image", parameters: { type: "object" } } }], tool_choice: "none" }),
+      });
+      assert.equal(noToolCall.status, 200, "tool_choice none remains a text request even with a media-like function name");
 
       const imageInput = await fetch(`${baseUrl}/v1/chat/completions`, {
         method: "POST",

@@ -61,15 +61,12 @@ export function registerOpenAIRoutes(app: Express, ctx: AppContext): void {
     if (req.header("x-wmadapter-task")?.trim().toLowerCase() === "image_gen") {
       throw new HttpError(501, "live_media_generation_unavailable");
     }
-    const nativeMediaTool = (payload.tools as Array<{ function?: { name?: unknown } }> | undefined)?.find((tool) =>
-      typeof tool.function?.name === "string" && /^(?:generate_image|generate_video|image_generation|video_generation)$/i.test(tool.function.name),
-    );
     const modelId = model.includes("/") ? model.slice(model.lastIndexOf("/") + 1) : model;
     const selectedCombo = store.get().combos.find((combo) => combo.enabled && (combo.alias === model || combo.id === model));
     const comboUsesUnavailableMedia = selectedCombo?.steps.some((step) =>
       step.modelId === QWEN_IMAGE_MODEL || step.modelId === "auto/image_gen",
     );
-    if (modelId === QWEN_IMAGE_MODEL || model === "auto/image_gen" || nativeMediaTool || comboUsesUnavailableMedia) {
+    if (modelId === QWEN_IMAGE_MODEL || model === "auto/image_gen" || comboUsesUnavailableMedia) {
       throw new HttpError(501, "live_media_generation_unavailable");
     }
     const caps = defaultGatewayCaps(config);
