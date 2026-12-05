@@ -14,6 +14,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Browser model discovery now shares profile ownership with chat, reads an
+  eligible warm page without navigation, and labels live, cached, and default
+  catalogs separately. Login and discovery failures are reported explicitly.
+
 - Web browser responses receive at most one safe repair after a confirmed
   submission when a post-tool answer is empty or the tool protocol is invalid.
   Challenges, login walls, rate limits, cancellations and uncertain submissions

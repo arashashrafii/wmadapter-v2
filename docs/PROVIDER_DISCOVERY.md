@@ -40,3 +40,9 @@ and the profiles declared by `config.test.yaml`.
 
 The model endpoint should stay small and stable for clients. Use `/ready`,
 `check ready`, and `doctor` for authentication, browser, and provider diagnostics.
+
+Admin model discovery reports whether its catalog came from a live browser
+observation, a previously cached catalog, or configured defaults. Discovery
+shares browser profile ownership with chat; when a warm chat page exists it is
+read in place and is never navigated. Login and browser discovery failures are
+reported to the admin caller instead of being presented as a live catalog.

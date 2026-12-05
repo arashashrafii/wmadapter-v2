@@ -429,6 +429,41 @@ test("DeepSeek token normalizer always emits the exact browser envelope", async 
   }
 });
 
+test("model discovery waits for the profile owner and reuses its active page without navigation", async () => {
+  const { PlaywrightDriver } = await import("../src/server/browserDriver");
+  const driver = new PlaywrightDriver() as any;
+  const profileDir = "/tmp/wmadapter-discovery-fixture";
+  let releaseChat!: () => void;
+  let startedChat!: () => void;
+  const chatGate = new Promise<void>((resolve) => (releaseChat = resolve));
+  const chatStarted = new Promise<void>((resolve) => (startedChat = resolve));
+  let evaluations = 0;
+  let navigations = 0;
+  driver.loadPlaywright = async () => ({});
+  driver.fallback.discoverModels = async () => [];
+  driver.sessions.set(profileDir, {
+    context: { close: async () => { throw new Error("active context must stay open"); } },
+    page: {
+      goto: async () => { navigations++; throw new Error("active page must not navigate"); },
+      evaluate: async () => { evaluations++; return ["qwen3.8-max"]; },
+    },
+    fingerprint: "fixture", ready: true, lastUsedMs: Date.now(),
+  });
+  const chat = driver.withProfileTurn(profileDir, async () => { startedChat(); await chatGate; });
+  await chatStarted;
+  const cfg = { id: "qwen_web", name: "Qwen", profileDir };
+  const discovery = driver.discoverModels(cfg);
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(evaluations, 0, "discovery must wait while chat owns the profile");
+  releaseChat();
+  await chat;
+  const result = await discovery;
+  assert.equal(evaluations, 1);
+  assert.equal(navigations, 0);
+  assert.ok(driver.sessions.has(profileDir), "warm profile remains open");
+  assert.equal(driver.lastDiscoverySource, "live");
+  assert.ok(result.some((model: { id: string }) => model.id === "qwen3.8-max"));
+});
 test("Enter request starting during the composer check suppresses fallback click", async () => {
   const { PlaywrightDriver } = await import("../src/server/browserDriver");
   const driver = new PlaywrightDriver() as any;

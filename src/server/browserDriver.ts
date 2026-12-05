@@ -51,6 +51,7 @@ export interface DiscoveredModelCandidate {
   id: string;
   displayName: string;
   capabilities: ModelCapability[];
+  source?: "live" | "default";
 }
 
 export type BrowserDriverMode = "playwright" | "simulated";
@@ -89,6 +90,7 @@ export interface BrowserHealthResult {
 }
 
 export interface BrowserDriver {
+  lastDiscoverySource?: "live" | "default";
   /** Closes any warm browser session (graceful shutdown). */
   shutdown?(): Promise<void>;
   readonly mode: BrowserDriverMode;
@@ -1417,13 +1419,39 @@ export class PlaywrightDriver implements BrowserDriver {
   }
 
   async discoverModels(cfg: StoredWebProviderConfig): Promise<DiscoveredModelCandidate[]> {
+    return this.withProfileTurn(cfg.profileDir, () => this.discoverModelsOwned(cfg));
+  }
+
+  private async discoverModelsOwned(cfg: StoredWebProviderConfig): Promise<DiscoveredModelCandidate[]> {
+    this.lastDiscoverySource = "default";
     const pw = await this.loadPlaywright();
     if (!pw) {
       return this.fallback.discoverModels(cfg);
     }
 
-    // Free the warm profile so this one-off context can own it.
-    await this.closeSession(cfg.profileDir).catch(() => {});
+    const warmSession = this.sessions.get(cfg.profileDir);
+    if (warmSession) {
+      const observed = await warmSession.page.evaluate((pid: string) => {
+        const selectors = pid === "deepseek_web" ? ["[data-model-id]", '[class*="model"]', "button"] :
+          pid === "qwen_web" ? ["[data-model]", '[class*="model-selector"] *', "button"] :
+          pid === "z_ai_web" ? ["[data-model-id]", '[class*="model-select"] *', "button"] :
+          ["ms-model-selector button", '[data-test-id*="model"]', "mat-option", "[data-model-id]", '[aria-label*="Gemini"]'];
+        const result = new Set<string>();
+        for (const selector of selectors) for (const el of Array.from(document.querySelectorAll(selector))) {
+          const value = el.getAttribute("data-model-id") || el.getAttribute("data-model") || (el.textContent || "").trim();
+          if (value && value.length < 48 && /deepseek|qwen|gemini|glm/i.test(value)) result.add(value.toLowerCase().replace(/\s+/g, "-"));
+        }
+        return Array.from(result);
+      }, cfg.id).catch(() => [] as string[]);
+      if (observed.length) {
+        this.lastDiscoverySource = "live";
+        const baseline = await this.fallback.discoverModels(cfg);
+        const merged = new Map<string, DiscoveredModelCandidate>(baseline.map((model) => [model.id, { ...model, source: "default" }]));
+        for (const id of observed) merged.set(id, { id, displayName: `${id} (${cfg.name})`, capabilities: ["coding", "research"], source: "live" });
+        return Array.from(merged.values());
+      }
+      return this.fallback.discoverModels(cfg);
+    }
     try {
       if (!fs.existsSync(cfg.profileDir)) {
         fs.mkdirSync(cfg.profileDir, { recursive: true, mode: 0o700 });
@@ -1445,6 +1473,9 @@ export class PlaywrightDriver implements BrowserDriver {
           evaluate: <T>(fn: (providerId: string) => T, arg: string) => Promise<T>;
         };
         await page.goto(cfg.loginUrl, { waitUntil: "domcontentloaded", timeout: 20_000 });
+        if (await pageLooksLikeLoginWall(page as unknown as PlaywrightLikePage, cfg.id)) {
+          throw Object.assign(new Error(`Provider login required for model discovery: ${cfg.name}`), { challengeType: "login_wall" });
+        }
         const domModels = await page.evaluate((pid: string) => {
           const collected = new Set<string>();
           const selectors =
@@ -1477,7 +1508,7 @@ export class PlaywrightDriver implements BrowserDriver {
         if (domModels.length > 0) {
           const baseFallback = await this.fallback.discoverModels(cfg);
           const merged = new Map<string, DiscoveredModelCandidate>();
-          for (const m of baseFallback) merged.set(m.id, m);
+          for (const m of baseFallback) merged.set(m.id, { ...m, source: "default" });
           for (const rawId of domModels) {
             if (!merged.has(rawId)) {
               const lower = rawId.toLowerCase();
@@ -1503,16 +1534,20 @@ export class PlaywrightDriver implements BrowserDriver {
                 if (lower.includes("flash") || lower.includes("lite")) caps.push("fast");
                 caps.push("coding", "research");
               }
-              merged.set(rawId, { id: rawId, displayName: `${rawId} (${cfg.name})`, capabilities: caps });
+              merged.set(rawId, { id: rawId, displayName: `${rawId} (${cfg.name})`, capabilities: caps, source: "live" });
+            } else {
+              merged.set(rawId, { ...merged.get(rawId)!, source: "live" });
             }
           }
+          this.lastDiscoverySource = "live";
           return Array.from(merged.values());
         }
       } finally {
         await context.close();
       }
-    } catch {
-      // Fall through cleanly to simulated baseline if Chromium fails
+    } catch (error) {
+      if ((error as { challengeType?: string } | null)?.challengeType) throw error;
+      throw new Error(`Model discovery failed for ${cfg.name}: ${error instanceof Error ? error.message : "browser error"}`);
     }
     return this.fallback.discoverModels(cfg);
   }
@@ -1636,6 +1671,18 @@ export class PlaywrightDriver implements BrowserDriver {
   }
 
   private readonly chatTurns = new Map<string, Promise<unknown>>();
+  lastDiscoverySource: "live" | "default" = "default";
+
+  private async withProfileTurn<T>(profileDir: string, operation: () => Promise<T>): Promise<T> {
+    const previous = this.chatTurns.get(profileDir) ?? Promise.resolve();
+    const turn = previous.catch(() => {}).then(operation);
+    this.chatTurns.set(profileDir, turn);
+    try {
+      return await turn as T;
+    } finally {
+      if (this.chatTurns.get(profileDir) === turn) this.chatTurns.delete(profileDir);
+    }
+  }
 
   async infer(
     cfg: StoredWebProviderConfig,
@@ -1648,16 +1695,9 @@ export class PlaywrightDriver implements BrowserDriver {
   ): Promise<ProviderResult> {
     this.lastDomDrift = null;
     this.failedChallenge = null;
-    const previous = this.chatTurns.get(cfg.profileDir) ?? Promise.resolve();
-    const turn = previous
-      .catch(() => {})
-      .then(() => this.runChatTurn(cfg, model, messages, structuredOutput, requireLive, keepTab, options));
-    this.chatTurns.set(cfg.profileDir, turn);
-    try {
-      return await turn;
-    } finally {
-      if (this.chatTurns.get(cfg.profileDir) === turn) this.chatTurns.delete(cfg.profileDir);
-    }
+    return this.withProfileTurn(cfg.profileDir, () =>
+      this.runChatTurn(cfg, model, messages, structuredOutput, requireLive, keepTab, options),
+    );
   }
 
   private async runChatTurn(

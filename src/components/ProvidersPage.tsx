@@ -207,7 +207,7 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
       const res = await wmadapterClient.discoverModels(provider.id);
       onNotify(
         "ok",
-        `Discovered ${res.discovered.length} models on ${provider.name} (${res.newlyAddedCount} new)`,
+        `${res.observation === "live" ? "Live discovery" : res.observation === "live+default" ? "Live and default catalog" : res.observation === "cached" ? "Cached catalog" : "Default catalog"}: ${res.discovered.length} models on ${provider.name} (${res.newlyAddedCount} new)`,
       );
       await onRefresh();
     } catch (err) {

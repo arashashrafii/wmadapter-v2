@@ -893,7 +893,7 @@ export class WMAdapterClient {
 
   discoverModels(
     providerId: string,
-  ): Promise<{ ok: boolean; providerId: string; discovered: DiscoveredModel[]; newlyAddedCount: number }> {
+    ): Promise<{ ok: boolean; providerId: string; discovered: DiscoveredModel[]; newlyAddedCount: number; observation: "live" | "live+default" | "cached" | "default" }> {
     return this.requestJson(`/admin/providers/${encodeURIComponent(providerId)}/discover`, {
       method: "POST",
     });

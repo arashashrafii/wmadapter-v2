@@ -1,4 +1,4 @@
-import type { BrowserDriver } from "../browserDriver";
+import type { BrowserDriver, DiscoveredModelCandidate } from "../browserDriver";
 import { defaultOutboundClient, type OutboundClient } from "../outbound";
 import { isValidOutboundEndpoint, decryptSecret } from "../crypto";
 import { GEMINI_FREE_MODELS, ZAI_FREE_MODELS } from "../providersV2";
@@ -17,6 +17,7 @@ export interface DiscoveryResult {
   providerId: string;
   discovered: DiscoveredModelRecord[];
   newlyAddedCount: number;
+  observation: "live" | "live+default" | "cached" | "default";
 }
 
 const GEMINI_DISPLAY_NAMES: Record<
@@ -254,7 +255,9 @@ export class ModelDiscoveryService {
       displayName: string;
       capabilities: ModelCapability[];
       latency: number;
+      source?: DiscoveredModelCandidate["source"];
     }> = [];
+    let observation: DiscoveryResult["observation"] = "default";
 
     if (providerId === "gemini_api") {
       tosRisk = "safe";
@@ -265,7 +268,11 @@ export class ModelDiscoveryService {
     } else if (WEB_PROVIDER_IDS.includes(providerId as WebProviderId)) {
       tosRisk = "experimental/web";
       const webCfg = data.webProviders[providerId as WebProviderId];
-      const found = await this.getDriver().discoverModels(webCfg);
+      const driver = this.getDriver();
+      const found = await driver.discoverModels(webCfg);
+      observation = driver.lastDiscoverySource === "live"
+        ? (found.some((model) => model.source === "default") ? "live+default" : "live") :
+        data.discoveredModels.some((model) => model.providerId === providerId) ? "cached" : "default";
       candidates = found.map((c) => ({
         id: c.id,
         displayName: c.displayName,
@@ -289,8 +296,10 @@ export class ModelDiscoveryService {
         if (existing) {
           existing.displayName = cand.displayName;
           existing.capabilities = cand.capabilities;
-          existing.source = "discovered";
-          existing.lastDiscoveredAt = nowIso;
+          if (cand.source === "live") {
+            existing.source = "discovered";
+            existing.lastDiscoveredAt = nowIso;
+          }
         } else {
           newlyAddedCount += 1;
           draft.discoveredModels.push({
@@ -300,8 +309,8 @@ export class ModelDiscoveryService {
             capabilities: cand.capabilities,
             tosRisk,
             isEnabled: true,
-            source: "discovered",
-            lastDiscoveredAt: nowIso,
+            source: cand.source === "live" ? "discovered" : "builtin",
+            lastDiscoveredAt: cand.source === "live" ? nowIso : null,
             stats: {
               requestsLastHour: 0,
               requestsLastHourResetAt: nowMs,
@@ -347,7 +356,7 @@ export class ModelDiscoveryService {
     );
 
     const updated = this.store.get().discoveredModels.filter((m) => m.providerId === providerId);
-    return { providerId, discovered: updated, newlyAddedCount };
+    return { providerId, discovered: updated, newlyAddedCount, observation };
   }
 
   toggleModelEnabled(providerId: string, modelId: string): DiscoveredModelRecord {

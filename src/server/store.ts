@@ -26,7 +26,7 @@ export interface DiscoveredModelRecord {
   tosRisk: TosRiskClass;
   isEnabled: boolean;
   source: "discovered" | "builtin";
-  lastDiscoveredAt: string;
+  lastDiscoveredAt: string | null;
   stats: {
     requestsLastHour: number;
     requestsLastHourResetAt: number;
