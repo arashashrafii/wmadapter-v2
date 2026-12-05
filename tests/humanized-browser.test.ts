@@ -195,8 +195,9 @@ test(
   async () => {
     const callbacks: Array<Record<string, unknown>> = [];
     let pageLoads = 0;
-    let responseMode: "success" | "uncertain" | "empty" = "success";
+    let responseMode: "success" | "uncertain" | "empty" | "late-prior" = "success";
     let submissions = 0;
+    let releaseLatePrior: (() => void) | null = null;
     const server = http.createServer((req, res) => {
       if (req.url === "/api/v0/__probe" && req.method === "POST") {
         let raw = "";
@@ -210,7 +211,18 @@ test(
       }
       if (req.url === "/api/v0/chat/completion") {
         submissions += 1;
-        if (responseMode === "uncertain") return;
+        if (responseMode === "late-prior") {
+          releaseLatePrior = () => {
+            res.writeHead(200, { "content-type": "text/event-stream" });
+            res.end('data: {"v":"STALE"}\n\ndata: [DONE]\n\n');
+          };
+          return;
+        }
+        if (responseMode === "uncertain") {
+          releaseLatePrior?.();
+          releaseLatePrior = null;
+          return;
+        }
         if (responseMode === "empty") {
           res.writeHead(200, { "content-type": "application/json" });
           res.end("");
@@ -300,6 +312,16 @@ test(
       // click/send attempt and inference must fail without a repair response.
       responseMode = "uncertain";
       process.env.WMADAPTER_PROVIDER_TIMEOUT_MS = "100";
+      responseMode = "late-prior";
+      const beforeLatePrior = submissions;
+      await assert.rejects(
+        driver.infer(provider as never, "deepseek-chat", [{ role: "user", content: "previous turn" }], null, true),
+      );
+      assert.equal(submissions - beforeLatePrior, 1);
+
+      // The first request responds only after the next turn starts. Its
+      // response/request identity must not confirm the new submission.
+      responseMode = "uncertain";
       const beforeUncertain = submissions;
       await assert.rejects(
         driver.infer(provider as never, "deepseek-chat", [{ role: "user", content: "uncertain turn" }], null, true),
