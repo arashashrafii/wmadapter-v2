@@ -185,6 +185,9 @@ export function registerOpenAIRoutes(app: Express, ctx: AppContext): void {
       if (job.error instanceof ChallengeHoldExpiredError) {
         throw new HttpError(job.error.httpStatus, job.error.message);
       }
+      if (job.error instanceof HttpError) {
+        throw new HttpError(job.error.statusCode, job.error.message, job.error.headers);
+      }
       throw new HttpError(503, job.error instanceof Error ? job.error.message : "provider_unavailable");
     }
 
