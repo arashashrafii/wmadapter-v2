@@ -440,7 +440,7 @@ test("model discovery waits for the profile owner and reuses its active page wit
   let evaluations = 0;
   let navigations = 0;
   driver.loadPlaywright = async () => ({});
-  driver.fallback.discoverModels = async () => [];
+  driver.fallback.discoverModels = async () => [{ id: "qwen-chat", displayName: "Qwen Chat", capabilities: ["chat"] }];
   driver.sessions.set(profileDir, {
     context: { close: async () => { throw new Error("active context must stay open"); } },
     page: {
@@ -461,8 +461,30 @@ test("model discovery waits for the profile owner and reuses its active page wit
   assert.equal(evaluations, 1);
   assert.equal(navigations, 0);
   assert.ok(driver.sessions.has(profileDir), "warm profile remains open");
-  assert.equal(driver.lastDiscoverySource, "live");
-  assert.ok(result.some((model: { id: string }) => model.id === "qwen3.8-max"));
+  assert.ok(result.some((model: { id: string; source?: string }) => model.id === "qwen3.8-max" && model.source === "live"));
+  assert.ok(result.some((model: { source?: string }) => model.source === "default"));
+});
+
+test("warm-profile discovery reports login walls and page evaluation failures", async () => {
+  const { PlaywrightDriver } = await import("../src/server/browserDriver");
+  const cfg = { id: "qwen_web", name: "Qwen", profileDir: "/tmp/wmadapter-discovery-errors" };
+  const makeDriver = (page: Record<string, unknown>) => {
+    const driver = new PlaywrightDriver() as any;
+    driver.sessions.set(cfg.profileDir, { context: { close: async () => {} }, page, ready: true, lastUsedMs: Date.now() });
+    return driver;
+  };
+  const login = makeDriver({ locator: () => ({ count: async () => 1, first: () => ({ isVisible: async () => true }) }) });
+  await assert.rejects(login.discoverModels(cfg), (error: Error & { challengeType?: string }) => {
+    assert.match(error.message, /login required/i);
+    assert.equal(error.challengeType, "login_wall");
+    return true;
+  });
+
+  const evaluationFailure = makeDriver({
+    locator: () => ({ count: async () => 0 }),
+    evaluate: async () => { throw new Error("local evaluation fixture failed"); },
+  });
+  await assert.rejects(evaluationFailure.discoverModels(cfg), /page evaluation failed.*local evaluation fixture failed/i);
 });
 test("Enter request starting during the composer check suppresses fallback click", async () => {
   const { PlaywrightDriver } = await import("../src/server/browserDriver");

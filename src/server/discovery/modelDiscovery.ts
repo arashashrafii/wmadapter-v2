@@ -270,14 +270,20 @@ export class ModelDiscoveryService {
       const webCfg = data.webProviders[providerId as WebProviderId];
       const driver = this.getDriver();
       const found = await driver.discoverModels(webCfg);
-      observation = driver.lastDiscoverySource === "live"
-        ? (found.some((model) => model.source === "default") ? "live+default" : "live") :
-        data.discoveredModels.some((model) => model.providerId === providerId) ? "cached" : "default";
-      candidates = found.map((c) => ({
+      const live = found.some((model) => model.source === "live");
+      const cached = data.discoveredModels.filter((model) => model.providerId === providerId);
+      const selected = !live && cached.length > 0
+        ? cached.map((model) => ({ ...model, source: "cached" as const }))
+        : found;
+      const sources = new Set(selected.map((model) => model.source ?? "default"));
+      observation = sources.has("live") && sources.has("default") ? "live+default" :
+        sources.has("live") ? "live" : sources.has("cached") ? "cached" : "default";
+      candidates = selected.map((c) => ({
         id: c.id,
         displayName: c.displayName,
         capabilities: c.capabilities.length > 0 ? c.capabilities : inferCapabilitiesFromModelId(c.id),
         latency: webCfg.avgLatencyMs || 2400,
+        source: c.source,
       }));
     } else {
       tosRisk = "safe";

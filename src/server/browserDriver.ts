@@ -51,7 +51,7 @@ export interface DiscoveredModelCandidate {
   id: string;
   displayName: string;
   capabilities: ModelCapability[];
-  source?: "live" | "default";
+  source?: "live" | "default" | "cached";
 }
 
 export type BrowserDriverMode = "playwright" | "simulated";
@@ -90,7 +90,6 @@ export interface BrowserHealthResult {
 }
 
 export interface BrowserDriver {
-  lastDiscoverySource?: "live" | "default";
   /** Closes any warm browser session (graceful shutdown). */
   shutdown?(): Promise<void>;
   readonly mode: BrowserDriverMode;
@@ -1423,15 +1422,19 @@ export class PlaywrightDriver implements BrowserDriver {
   }
 
   private async discoverModelsOwned(cfg: StoredWebProviderConfig): Promise<DiscoveredModelCandidate[]> {
-    this.lastDiscoverySource = "default";
     const pw = await this.loadPlaywright();
     if (!pw) {
-      return this.fallback.discoverModels(cfg);
+      return (await this.fallback.discoverModels(cfg)).map((model) => ({ ...model, source: "default" }));
     }
 
     const warmSession = this.sessions.get(cfg.profileDir);
     if (warmSession) {
-      const observed = await warmSession.page.evaluate((pid: string) => {
+      if (await pageLooksLikeLoginWall(warmSession.page, cfg.id)) {
+        throw Object.assign(new Error(`Provider login required for model discovery: ${cfg.name}`), { challengeType: "login_wall" });
+      }
+      let observed: string[];
+      try {
+        observed = await warmSession.page.evaluate((pid: string) => {
         const selectors = pid === "deepseek_web" ? ["[data-model-id]", '[class*="model"]', "button"] :
           pid === "qwen_web" ? ["[data-model]", '[class*="model-selector"] *', "button"] :
           pid === "z_ai_web" ? ["[data-model-id]", '[class*="model-select"] *', "button"] :
@@ -1441,16 +1444,18 @@ export class PlaywrightDriver implements BrowserDriver {
           const value = el.getAttribute("data-model-id") || el.getAttribute("data-model") || (el.textContent || "").trim();
           if (value && value.length < 48 && /deepseek|qwen|gemini|glm/i.test(value)) result.add(value.toLowerCase().replace(/\s+/g, "-"));
         }
-        return Array.from(result);
-      }, cfg.id).catch(() => [] as string[]);
+          return Array.from(result);
+        }, cfg.id);
+      } catch (error) {
+        throw new Error(`Model discovery page evaluation failed for ${cfg.name}: ${error instanceof Error ? error.message : "page evaluation error"}`);
+      }
       if (observed.length) {
-        this.lastDiscoverySource = "live";
         const baseline = await this.fallback.discoverModels(cfg);
-        const merged = new Map<string, DiscoveredModelCandidate>(baseline.map((model) => [model.id, { ...model, source: "default" }]));
+        const merged = new Map<string, DiscoveredModelCandidate>(baseline.map((model) => [model.id, { ...model, source: "default" as const }]));
         for (const id of observed) merged.set(id, { id, displayName: `${id} (${cfg.name})`, capabilities: ["coding", "research"], source: "live" });
         return Array.from(merged.values());
       }
-      return this.fallback.discoverModels(cfg);
+      return (await this.fallback.discoverModels(cfg)).map((model) => ({ ...model, source: "default" }));
     }
     try {
       if (!fs.existsSync(cfg.profileDir)) {
@@ -1539,7 +1544,6 @@ export class PlaywrightDriver implements BrowserDriver {
               merged.set(rawId, { ...merged.get(rawId)!, source: "live" });
             }
           }
-          this.lastDiscoverySource = "live";
           return Array.from(merged.values());
         }
       } finally {
@@ -1549,7 +1553,7 @@ export class PlaywrightDriver implements BrowserDriver {
       if ((error as { challengeType?: string } | null)?.challengeType) throw error;
       throw new Error(`Model discovery failed for ${cfg.name}: ${error instanceof Error ? error.message : "browser error"}`);
     }
-    return this.fallback.discoverModels(cfg);
+    return (await this.fallback.discoverModels(cfg)).map((model) => ({ ...model, source: "default" }));
   }
 
   async extractInteractiveSnapshot(cfg: StoredWebProviderConfig): Promise<CompactDomSnapshot> {
@@ -1671,7 +1675,6 @@ export class PlaywrightDriver implements BrowserDriver {
   }
 
   private readonly chatTurns = new Map<string, Promise<unknown>>();
-  lastDiscoverySource: "live" | "default" = "default";
 
   private async withProfileTurn<T>(profileDir: string, operation: () => Promise<T>): Promise<T> {
     const previous = this.chatTurns.get(profileDir) ?? Promise.resolve();
