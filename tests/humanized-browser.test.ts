@@ -195,6 +195,8 @@ test(
   async () => {
     const callbacks: Array<Record<string, unknown>> = [];
     let pageLoads = 0;
+    let responseMode: "success" | "uncertain" | "empty" = "success";
+    let submissions = 0;
     const server = http.createServer((req, res) => {
       if (req.url === "/api/v0/__probe" && req.method === "POST") {
         let raw = "";
@@ -207,6 +209,13 @@ test(
         return;
       }
       if (req.url === "/api/v0/chat/completion") {
+        submissions += 1;
+        if (responseMode === "uncertain") return;
+        if (responseMode === "empty") {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end("");
+          return;
+        }
         res.writeHead(200, { "content-type": "text/event-stream" });
         res.end('data: {"v":"OK"}\n\ndata: [DONE]\n\n');
         return;
@@ -224,6 +233,7 @@ test(
       profiles: process.env.WMADAPTER_PROFILES_DIR,
       exe: process.env.WMADAPTER_BROWSER_EXECUTABLE,
       speed: process.env.WMADAPTER_HUMANIZE_SPEED,
+      timeout: process.env.WMADAPTER_PROVIDER_TIMEOUT_MS,
     };
     process.env.WMADAPTER_DATA_DIR = path.join(tmpRoot, "data");
     process.env.WMADAPTER_PROFILES_DIR = path.join(tmpRoot, "profiles");
@@ -285,6 +295,24 @@ test(
       // reuse the warm page instead of opening a new Chromium/chat.
       assert.equal(pageLoads, 2, `expected warm session reuse, saw ${pageLoads} page loads`);
 
+      // UI submission alone is not acceptance evidence. The server receives
+      // one request but deliberately never responds; there must be no second
+      // click/send attempt and inference must fail without a repair response.
+      responseMode = "uncertain";
+      process.env.WMADAPTER_PROVIDER_TIMEOUT_MS = "100";
+      const beforeUncertain = submissions;
+      await assert.rejects(
+        driver.infer(provider as never, "deepseek-chat", [{ role: "user", content: "uncertain turn" }], null, true),
+      );
+      assert.equal(submissions - beforeUncertain, 1, "uncertain acceptance must not trigger another send");
+
+      // A fresh successful provider response can confirm an empty answer; the
+      // web recovery layer may then apply its one bounded post-tool repair.
+      responseMode = "empty";
+      const empty = await driver.infer(provider as never, "deepseek-chat", [{ role: "user", content: "empty turn" }], null, true);
+      assert.equal(empty.content, "");
+      assert.equal(empty.submissionConfirmed, true);
+
       // What the page observed: real key events (not fill()), a curved pointer
       // trail, and the stored userToken restored on the provider origin.
       const deadline = Date.now() + 5_000;
@@ -309,6 +337,7 @@ test(
         WMADAPTER_PROFILES_DIR: previousEnv.profiles,
         WMADAPTER_BROWSER_EXECUTABLE: previousEnv.exe,
         WMADAPTER_HUMANIZE_SPEED: previousEnv.speed,
+        WMADAPTER_PROVIDER_TIMEOUT_MS: previousEnv.timeout,
       })) {
         if (value === undefined) delete process.env[key];
         else process.env[key] = value;

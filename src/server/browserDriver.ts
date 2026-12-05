@@ -1070,16 +1070,9 @@ export class PlaywrightDriver implements BrowserDriver {
       await humanPause(pacing, 700, 1_200);
       if (await this.turnStarted(page, sendAnchor)) return sendAnchor;
     }
-    const retry = await findVisibleAnchor(page, providerId, "sendButton", sendSelectors, challengeSelectors, {
-      preferLast: true,
-      timeoutMs: 4_000,
-    }).catch(() => null);
-    if (retry?.box) {
-      await humanClick(humanPage, retry.box, pacing);
-      await humanPause(pacing, 700, 1_200);
-      if (await this.turnStarted(page, retry)) return retry;
-    }
-    throw new Error("The chat composer did not accept the prompt.");
+    // Enter and its optional click fallback are one submission attempt. A
+    // second click could duplicate a request accepted without a visible state.
+    return sendAnchor;
   }
 
   /** Heuristic: the send control flips to a stop control, or the DOM starts streaming. */
@@ -1096,19 +1089,14 @@ export class PlaywrightDriver implements BrowserDriver {
             (b as HTMLElement).offsetParent !== null
           );
         });
-        const sendDisabled = nodes.some((b) => {
-          const role = b.getAttribute("role");
-          const cls = b.getAttribute("class") ?? "";
-          return (role === "button" || b.tagName === "BUTTON") && /disabled/.test(cls);
-        });
-        return { stop: isBusy, sendDisabled };
+        return { stop: isBusy };
       });
       if (state.stop) return true;
       if (sendAnchor?.selector) {
         const loc = page.locator(sendAnchor.selector);
         if ((await loc.count().catch(() => 0)) === 0) return true; // button disappeared -> turn running
       }
-      return state.stop || state.sendDisabled;
+      return state.stop;
     } catch {
       return false;
     }
@@ -1790,6 +1778,7 @@ export class PlaywrightDriver implements BrowserDriver {
           // A person takes a breath before sending; DeepSeek disables the send
           // control until the composer's change handler has run.
           await humanPause(pacing, 320, 1250);
+          tap.markSubmission();
           const sendAnchor = await this.pressSendLikeHuman(
             humanPage,
             cfg.id,
@@ -1801,18 +1790,31 @@ export class PlaywrightDriver implements BrowserDriver {
           );
 
           if (cfg.id === "deepseek_web") {
-            const answer = await this.waitForDeepSeekAnswer(
-              page,
-              deepseekAnswerSelector,
-              previousAnswers,
-              previousText,
-              sendAnchor,
-              pacing,
-            );
+            let answer = "";
+            try {
+              answer = await this.waitForDeepSeekAnswer(
+                page,
+                deepseekAnswerSelector,
+                previousAnswers,
+                previousText,
+                sendAnchor,
+                pacing,
+              );
+            } catch (error) {
+              if ((error as { challengeType?: string })?.challengeType) throw error;
+              const status = await tap.waitForSubmissionResponse(0);
+              if (status === 429) throw new Error("Provider rate limited this submission (HTTP 429).");
+              if (status === null || status < 200 || status >= 300) throw error;
+            }
             const tapped = tap.getLatestText();
             // The DOM renders the complete Markdown; the tap covers the case
             // where the answer block is virtualized away before it is read.
             const content = answer || tapped || "";
+            const status = await tap.waitForSubmissionResponse(0);
+            if (status === 429) throw new Error("Provider rate limited this submission (HTTP 429).");
+            if (!content && (status === null || status < 200 || status >= 300)) {
+              return { content: "", finish_reason: "stop", submissionConfirmed: false };
+            }
             if (!content) return { content: "", finish_reason: "stop", submissionConfirmed: true };
             await readingPause(content.length, pacing);
             return { content, finish_reason: "stop", submissionConfirmed: true };
@@ -1821,17 +1823,9 @@ export class PlaywrightDriver implements BrowserDriver {
           if (tapped && tapped.trim()) {
             return { content: tapped.trim(), finish_reason: "stop", submissionConfirmed: true };
           }
-          for (const respSel of selectors.responseContainer) {
-            const loc = page.locator(respSel);
-            if ((await loc.count().catch(() => 0)) > 0) {
-              const txt = await loc
-                .first()
-                .innerText()
-                .catch(() => "");
-              if (txt.trim()) return { content: txt.trim(), finish_reason: "stop", submissionConfirmed: true };
-            }
-          }
-          return { content: "", finish_reason: "stop", submissionConfirmed: true };
+          const status = await tap.waitForSubmissionResponse(0);
+          if (status === 429) throw new Error("Provider rate limited this submission (HTTP 429).");
+          return { content: "", finish_reason: "stop", submissionConfirmed: status !== null && status >= 200 && status < 300 };
         } finally {
           tap.detach();
         }
