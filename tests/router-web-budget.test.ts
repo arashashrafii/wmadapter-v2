@@ -336,3 +336,31 @@ test("the actual post-tool repair submission consumes web dispatch capacity", as
   assert.equal(submissions, 1, "the repair was blocked before a second browser dispatch");
   assert.equal(ctx.router.webDispatchLimiter.usage("deepseek_web"), 1);
 });
+
+test("a cancelled request queued behind the same profile is checked before dispatch", async (t) => {
+  const ctx = setupRouter(5_000);
+  t.after(ctx.cleanup);
+  const limiter = ctx.router.webDispatchLimiter;
+  const provider = ctx.store.get().webProviders.deepseek_web;
+  let releaseFirst!: () => void;
+  let firstStarted!: () => void;
+  const gate = new Promise<void>((resolve) => { releaseFirst = resolve; });
+  const started = new Promise<void>((resolve) => { firstStarted = resolve; });
+  const first = ctx.router.resilience.enqueueWebTurn(provider.id, provider.antiBot, async () => {
+    firstStarted();
+    await gate;
+  });
+  await started;
+
+  let cancelled = false;
+  let submissions = 0;
+  const queued = ctx.router.resilience.enqueueWebTurn(provider.id, provider.antiBot, () =>
+    limiter.dispatch(provider.id, 12, () => cancelled, async () => { submissions++; }),
+  );
+  cancelled = true;
+  releaseFirst();
+  await first;
+  await assert.rejects(queued, /cancelled before web provider dispatch/);
+  assert.equal(submissions, 0);
+  assert.equal(limiter.usage(provider.id), 0);
+});
