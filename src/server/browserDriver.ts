@@ -1803,7 +1803,7 @@ export class PlaywrightDriver implements BrowserDriver {
 
       try {
         if (cfg.id === "ai_studio_web") {
-          return await this.aiStudioAdapter.inferOnPlaywrightPage(page, cfg, model, messages);
+          return await this.aiStudioAdapter.inferOnPlaywrightPage(page, cfg, model, messages, options.beforeDispatch);
         }
 
         const selectors = cfg.selectorProfile.selectors;

@@ -155,6 +155,7 @@ export class AiStudioWebAdapter {
     cfg: StoredWebProviderConfig,
     model: string,
     messages: ChatMessage[],
+    beforeDispatch?: () => void,
   ): Promise<ProviderResult> {
     const playground = cfg.playgroundConfig ?? createDefaultAiStudioPlaygroundConfig();
     const selectors = cfg.selectorProfile.selectors;
@@ -221,6 +222,7 @@ export class AiStudioWebAdapter {
     const tap = attachResponseInterceptor(page, "ai_studio_web");
     try {
       await page.locator(promptAnchor.selector).first().fill(promptText);
+      beforeDispatch?.();
       await page.locator(sendAnchor.selector).first().click();
 
       // Primary: Network Stream Tap capture

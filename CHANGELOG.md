@@ -27,6 +27,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Browser-backed providers enforce a configurable per-provider rolling
   60-second dispatch cap. Actual repair submissions count; cancellation before
   dispatch does not. API-key providers remain outside the web limiter.
+  AI Studio checks capacity and cancellation immediately before Send.
 
 - Web tool calls are preserved through JSON and SSE: multiple calls keep their
   declared order with unique generated IDs, correlated tool results are

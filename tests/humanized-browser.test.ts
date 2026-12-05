@@ -519,3 +519,75 @@ test("Enter request starting during the composer check suppresses fallback click
   assert.equal(clicks, 0);
   assert.equal(requests, 1);
 });
+
+test("AI Studio checks web capacity at the adapter send after waiting for the profile", async (t) => {
+  const { PlaywrightDriver } = await import("../src/server/browserDriver");
+  const { createDefaultSelectorProfile } = await import("../src/server/store");
+  const { WebDispatchLimiter } = await import("../src/server/routing/webDispatchLimiter");
+  const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), "wm-ai-studio-"));
+  const driver = new PlaywrightDriver() as any;
+  t.after(async () => { await driver.shutdown(); fs.rmSync(profileDir, { recursive: true, force: true }); });
+  const cfg = {
+    id: "ai_studio_web", profileDir, loginUrl: "http://localhost/",
+    selectorProfile: createDefaultSelectorProfile("ai_studio_web"),
+  };
+  const listeners = new Map<string, (response: unknown) => void>();
+  let sends = 0;
+  let hold = false;
+  let started!: () => void;
+  let release!: () => void;
+  const activeSend = new Promise<void>((resolve) => { started = resolve; });
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const page = {
+    url: () => cfg.loginUrl,
+    evaluate: async () => {},
+    on: (event: string, handler: (response: unknown) => void) => listeners.set(event, handler),
+    off: (event: string) => listeners.delete(event),
+    locator: () => ({
+      count: async () => 1,
+      first: () => ({
+        isVisible: async () => true, isEnabled: async () => true,
+        fill: async () => {}, innerText: async () => "fixture-model",
+        click: async () => {
+          sends++;
+          if (hold) { started(); await gate; }
+          listeners.get("response")?.({
+            url: () => "http://localhost/generateContent",
+            status: () => 200, text: async () => '{"text":"fixture reply"}',
+          });
+        },
+      }),
+    }),
+  };
+  driver.loadPlaywright = async () => ({});
+  driver.sessions.set(profileDir, {
+    context: { close: async () => {} }, page, ready: true, lastUsedMs: Date.now(),
+    fingerprint: JSON.stringify([null, cfg.loginUrl, null]),
+  });
+  const limiter = new WebDispatchLimiter(() => 0);
+  const infer = (capacity: number, cancelled = () => false) =>
+    driver.infer(cfg, "fixture-model", [{ role: "user", content: "fixture" }], null, true, false, {
+      beforeDispatch: () => limiter.consume(cfg.id, capacity, cancelled),
+    });
+
+  assert.equal((await infer(1)).content, "fixture reply");
+  assert.equal(sends, 1);
+  assert.equal(limiter.usage(cfg.id), 1);
+  await assert.rejects(infer(1), { statusCode: 429 });
+  assert.equal(sends, 1);
+  assert.equal(limiter.usage(cfg.id), 1);
+
+  hold = true;
+  const active = infer(3);
+  await activeSend;
+  const before = limiter.usage(cfg.id);
+  let cancelled = false;
+  const queued = infer(3, () => cancelled);
+  cancelled = true;
+  hold = false;
+  release();
+  await active;
+  await assert.rejects(queued, { statusCode: 409 });
+  assert.equal(sends, 2);
+  assert.equal(limiter.usage(cfg.id), before);
+});
