@@ -269,9 +269,9 @@ export class ModelDiscoveryService {
       tosRisk = "experimental/web";
       const webCfg = data.webProviders[providerId as WebProviderId];
       const driver = this.getDriver();
-      const found = await driver.discoverModels(webCfg);
+      const found = (await driver.discoverModels(webCfg)).filter((candidate) => !candidate.capabilities.includes("image_gen"));
       const live = found.some((model) => model.source === "live");
-      const cached = data.discoveredModels.filter((model) => model.providerId === providerId);
+      const cached = data.discoveredModels.filter((model) => model.providerId === providerId && !model.capabilities.includes("image_gen"));
       const selected = !live && cached.length > 0
         ? cached.map((model) => ({ ...model, source: "cached" as const }))
         : found;

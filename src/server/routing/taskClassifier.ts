@@ -24,7 +24,6 @@ export const AUTO_CATEGORY_MODELS = [
   "auto/research",
   "auto/fast",
   "auto/vision",
-  "auto/image_gen",
 ] as const;
 
 function extractText(content: unknown): string {

@@ -281,7 +281,7 @@ export class SmartGatewayRouter {
     for (const id of WEB_PROVIDER_IDS) {
       const wp = data.webProviders[id];
       const wRes = this.resilience.getSnapshot(wp.id, true, wp.enabled);
-      const webDiscovered = modelsFor(wp.id);
+      const webDiscovered = modelsFor(wp.id).filter((model) => !model.capabilities.includes("image_gen"));
       views.push({
         id: wp.id,
         name: wp.name,
@@ -293,7 +293,7 @@ export class SmartGatewayRouter {
         state: wRes.state,
         reasonCode: wRes.reasonCode,
         challengeType: wRes.challengeType,
-        models: webDiscovered.length > 0 ? webDiscovered.map((m) => m.id) : wp.models,
+        models: (webDiscovered.length > 0 ? webDiscovered.map((m) => m.id) : wp.models).filter((id) => id !== "qwen-image-3.0"),
         discoveredModels: webDiscovered,
         profileDir: wp.profileDir,
         hasStorageState: Boolean(wp.encryptedStorageState),
@@ -335,7 +335,10 @@ export class SmartGatewayRouter {
 
     // Custom Combos
     for (const combo of data.combos) {
-      if (combo.enabled) {
+      const hasUnavailableMedia = combo.steps.some((step) =>
+        step.modelId === "qwen-image-3.0" || step.modelId === "auto/image_gen",
+      );
+      if (combo.enabled && !hasUnavailableMedia) {
         out.push({
           id: combo.alias,
           providerId: "combo_router",
@@ -394,7 +397,7 @@ export class SmartGatewayRouter {
       }
     }
 
-    return out;
+    return out.filter((model) => model.id !== "qwen-image-3.0");
   }
 
   private orderStepsForCombo(combo: StoredCombo, conversationKey: string): StoredCombo["steps"] {

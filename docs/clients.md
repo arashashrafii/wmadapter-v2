@@ -18,7 +18,7 @@ Authorization: Bearer <YOUR_WMADAPTER_GATEWAY_KEY>
 
 | Header | Values / Format | Effect |
 | --- | --- | --- |
-| `X-WMAdapter-Task` | `coding` \| `reasoning` \| `research` \| `fast` \| `vision` \| `image_gen` | Bypasses heuristic classification and forces routing into the specified category bucket. |
+| `X-WMAdapter-Task` | `coding` \| `reasoning` \| `research` \| `fast` \| `vision` | Bypasses heuristic classification and forces routing into the specified category bucket. |
 | `X-WMAdapter-Client` | `opencode`, `dsh`, `hermes`, `pi`, `omp` | Overrides `User-Agent` detection for per-client context budget compaction. |
 | `X-WMAdapter-Async` | `1` \| `true` \| `yes` | Returns `202 Accepted` immediately with `id` and `poll_url` (`GET /v1/jobs/:request_id`). |
 | `Idempotency-Key` / `X-WMAdapter-Request-Key` | Any unique string | Deduplicates retries safely (`409` on payload mismatch). |
@@ -30,8 +30,8 @@ Authorization: Bearer <YOUR_WMADAPTER_GATEWAY_KEY>
 
 Query `GET /v1/models` to see all active auto aliases, enabled combos, and discovered models:
 
-- **`auto/smart`** — Zero-latency `<1 ms` classification into `coding`, `reasoning`, `research`, `fast`, `vision`, or `image_gen`.
-- **`auto/coding`**, **`auto/reasoning`**, **`auto/research`**, **`auto/fast`**, **`auto/vision`**, **`auto/image_gen`** — Direct category pool routing.
+- **`auto/smart`** — Zero-latency `<1 ms` classification into `coding`, `reasoning`, `research`, `fast`, or `vision`.
+- **`auto/coding`**, **`auto/reasoning`**, **`auto/research`**, **`auto/fast`**, **`auto/vision`** — Direct category pool routing.
 - **`auto/coding-free`** — Built-in combo prioritizing `gemini-4-hydrogen` (`tos: safe`) with automatic fallback to `deepseek-chat` and `qwen3.8-max`.
 - **`coding/safe-api`** — Strictly `tos: safe` combo (`gemini-4-hydrogen` -> `gemini-3.8-flash`), never touches browser providers.
 - **`coding/balanced`** — Balanced coding chain across `gemini-4-hydrogen`, `glm-4.7-flash` (`tos: safe`), and `deepseek-chat`.
@@ -110,7 +110,7 @@ PI_OPENAI_BASE_URL=<API_BASE> OPENAI_API_KEY=<GATEWAY_KEY> pi --model qwen3.8-ma
     "wmadapter": {
       "baseUrl": "<API_BASE>",
       "apiKey": "<GATEWAY_KEY>",
-      "models": ["auto/coding-free", "qwen3.8-max", "qwen-image-3.0"]
+      "models": ["auto/coding-free", "qwen3.8-max"]
     }
   }
 }
@@ -195,7 +195,15 @@ curl -sS -H "Authorization: Bearer <GATEWAY_KEY>" "http://127.0.0.1:3000/v1/jobs
 
 ### Image Generation (`/v1/images/generations`)
 
+Live image and video generation are not implemented in v2. `/v1/images` and
+`/v1/images/generations` return HTTP 501 with `image_generation_unavailable`;
+generation tools and `X-WMAdapter-Task: image_gen` return HTTP 501 as well.
+Image input remains a separate capability and is currently rejected by chat
+validation (HTTP 400). `GET /v1/models` reports these media capabilities as
+false and does not list the legacy Qwen Image model.
+
 ```bash
+# Returns HTTP 501 until a live v2 image provider is implemented.
 curl -sS -X POST http://127.0.0.1:3000/v1/images/generations \
   -H "Authorization: Bearer <GATEWAY_KEY>" \
   -H "Content-Type: application/json" \

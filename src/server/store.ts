@@ -545,7 +545,6 @@ export function createDefaultDiscoveredModels(): DiscoveredModelRecord[] {
       "experimental/web",
       1900,
     ),
-    mk("qwen_web", "qwen-image-3.0", "Qwen Image 3.0 (Web)", ["image_gen"], "experimental/web", 4500),
 
     mk(
       "ai_studio_web",
@@ -845,9 +844,9 @@ export function createDefaultCategories(
     image_gen: {
       category: "image_gen",
       label: "Image Gen",
-      description: "Image generation requests routed to /v1/images/generations.",
+      description: "Reserved category; live image and video generation are unavailable in v2.",
       policy: "least-loaded",
-      modelKeys: keysFor("image_gen"),
+      modelKeys: [],
       excludedKeys: [],
       manualOverride: false,
     },
@@ -912,7 +911,7 @@ function createInitialStore(): WMAdapterStoreData {
         name: "Qwen Web",
         enabled: true,
         loginUrl: "https://chat.qwen.ai/",
-        models: ["qwen-chat", "qwen3.7-plus", "qwen3.8-max", "qwen3.8-omni-flash", "qwen-image-3.0"],
+        models: ["qwen-chat", "qwen3.7-plus", "qwen3.8-max", "qwen3.8-omni-flash"],
         profileDir: path.join(profilesRoot, "qwen_web"),
         proxy: {
           enabled: false,
@@ -1215,6 +1214,7 @@ export function hydrateStoreData(parsed: Partial<WMAdapterStoreData>): WMAdapter
       }
     }
   }
+  mergedCats.image_gen.modelKeys = [];
   const mergedWebProviders = { ...base.webProviders };
   if (parsed.webProviders && typeof parsed.webProviders === "object") {
     for (const id of WEB_PROVIDER_IDS) {

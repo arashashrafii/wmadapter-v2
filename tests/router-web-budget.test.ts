@@ -422,3 +422,16 @@ test("cancellation while waiting in PlaywrightDriver profile queue consumes no w
   assert.equal(submissions, 0, "cancelled profile-queued request must not submit to the provider");
   assert.equal(ctx.router.webDispatchLimiter.usage(cfg.id), before);
 });
+
+test("combos using removed Qwen image generation models are not advertised", (t) => {
+  const ctx = setupRouter(12_000);
+  t.after(ctx.cleanup);
+  ctx.store.update((draft) => {
+    draft.combos.push({
+      id: "legacy-image-combo", alias: "legacy/image", description: "old media combo", strategy: "priority_fallback",
+      allowExperimentalWeb: true, enabled: true, steps: [{ id: "image-step", providerId: "qwen_web", providerName: "Qwen Web",
+        modelId: "qwen-image-3.0", tosClass: "experimental/web" }], requestsToday: 0, avgLatencyMs: 0,
+    });
+  });
+  assert.ok(!ctx.router.getAvailableModels().some((model) => model.id === "legacy/image"));
+});

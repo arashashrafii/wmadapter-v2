@@ -47,7 +47,7 @@ Browser providers run inside isolated persistent Playwright Chromium profiles (`
 | Provider ID | Login URL | Default Models | Capabilities / Special Features |
 | --- | --- | --- | --- |
 | `deepseek_web` | `https://chat.deepseek.com/` | `deepseek-chat`, `deepseek-reasoner` | Coding, reasoning, DeepThink / web chat |
-| `qwen_web` | `https://chat.qwen.ai/` | `qwen-chat`, `qwen3.7-plus`, `qwen3.8-max`, `qwen3.8-omni-flash`, `qwen-image-3.0` | Multimodal vision + native image generation (`/v1/images`) |
+| `qwen_web` | `https://chat.qwen.ai/` | `qwen-chat`, `qwen3.7-plus`, `qwen3.8-max`, `qwen3.8-omni-flash` | Browser chat; live image/video generation is unavailable in v2 |
 | `z_ai_web` | `https://chat.z.ai/` | `glm-5.3`, `glm-5.3-flash`, `glm-5.2` | Coding, reasoning, fast chat |
 | `ai_studio_web` | `https://aistudio.google.com/` | `gemini-4-hydrogen-web`, `gemini-3.8-pro-web`, `gemini-3.8-flash-web`, `gemini-4-pro-preview-web` | **Google AI Studio Playground Controls** (disabled by default until configured) |
 
@@ -178,8 +178,8 @@ Browser chat UIs do not natively accept OpenAI's `tools` JSON array. When a codi
 Manage routing in **Routing & Combos**:
 
 ### Default Virtual Routes & Combos
-- `auto/smart` — Automatically classifies each request into one of the 6 categories below and applies that category's policy.
-- `auto/coding`, `auto/reasoning`, `auto/research`, `auto/fast`, `auto/vision`, `auto/image_gen` — Routes directly to a specific category bucket.
+- `auto/smart` — Automatically classifies each request into one of the 5 advertised categories below and applies that category's policy.
+- `auto/coding`, `auto/reasoning`, `auto/research`, `auto/fast`, `auto/vision` — Routes directly to a specific category bucket.
 - `auto/coding-free` *(Combo, `priority_fallback`, `allowExperimentalWeb: true`)*: `gemini-4-hydrogen` -> `deepseek-chat` -> `qwen3.8-max`.
 - `coding/safe-api` *(Combo, `quota_aware`, `allowExperimentalWeb: false`)*: `gemini-4-hydrogen` -> `gemini-3.8-flash` (strictly `tos: safe`).
 - `coding/balanced` *(Combo, `priority_fallback`, `allowExperimentalWeb: true`)*: `gemini-4-hydrogen` -> `glm-4.7-flash` -> `deepseek-chat`.

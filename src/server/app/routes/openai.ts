@@ -14,10 +14,8 @@ import {
 import { HttpError, validateChat } from "../../../validation";
 import {
   type ChatRequest,
-  normalizeQwenImageSize,
   normalizeStructuredOutput,
   QWEN_IMAGE_MODEL,
-  qwenImageAspectForSize,
   type StructuredOutputSpec,
   validateStructuredOutput,
 } from "../../../contract";
@@ -26,21 +24,18 @@ import { classifyTask } from "../../routing/taskClassifier";
 import { detectClientFromHeaders } from "../../providersV2";
 import { JobIdempotencyConflict } from "../../../jobs";
 import { errorEnvelope } from "../../http/errors";
-import { type WebProviderId, WEB_PROVIDER_IDS } from "../../store";
 import { ConversationStateConflict, GatewayState, UnknownResponseId } from "../../../state";
 import type { InferenceJob } from "../../../jobs";
 import type { RoutedExecutionResult } from "../../routerV2";
 import { ChallengeHoldExpiredError } from "../../resilience/challengeLinks";
-import { BreakerOpenError, DomDriftError } from "../../resilience";
 
 /**
- * OpenAI-compatible surface: model catalog, chat/responses/completions, async
- * jobs and image generation. Everything funnels through the same router, so
- * provider selection, resilience and streaming behave identically for all
- * clients.
+ * OpenAI-compatible surface: model catalog, chat/responses/completions and
+ * async jobs. Unsupported media generation endpoints return explicit
+ * capability errors rather than simulated success responses.
  */
 export function registerOpenAIRoutes(app: Express, ctx: AppContext): void {
-  const { config, store, resilience, router: gatewayRouter, state: responseState, jobs: inferenceJobs } = ctx;
+  const { config, store, router: gatewayRouter, state: responseState, jobs: inferenceJobs } = ctx;
 
   app.get("/v1/models", (req, res) => {
     authorizeGateway(store, req);
@@ -54,6 +49,7 @@ export function registerOpenAIRoutes(app: Express, ctx: AppContext): void {
         owned_by: m.providerId,
         provider: m.providerId,
         tos_class: m.tosClass,
+        capabilities: { image_input: false, image_generation: false, video_generation: false },
       })),
     });
   });
@@ -62,6 +58,20 @@ export function registerOpenAIRoutes(app: Express, ctx: AppContext): void {
     authorizeGateway(store, req);
     const requestId = `chatcmpl-${crypto.randomUUID().replace(/-/g, "")}`;
     const model = payload.model || "auto/coding-free";
+    if (req.header("x-wmadapter-task")?.trim().toLowerCase() === "image_gen") {
+      throw new HttpError(501, "live_media_generation_unavailable");
+    }
+    const nativeMediaTool = (payload.tools as Array<{ function?: { name?: unknown } }> | undefined)?.find((tool) =>
+      typeof tool.function?.name === "string" && /^(?:generate_image|generate_video|image_generation|video_generation)$/i.test(tool.function.name),
+    );
+    const modelId = model.includes("/") ? model.slice(model.lastIndexOf("/") + 1) : model;
+    const selectedCombo = store.get().combos.find((combo) => combo.enabled && (combo.alias === model || combo.id === model));
+    const comboUsesUnavailableMedia = selectedCombo?.steps.some((step) =>
+      step.modelId === QWEN_IMAGE_MODEL || step.modelId === "auto/image_gen",
+    );
+    if (modelId === QWEN_IMAGE_MODEL || model === "auto/image_gen" || nativeMediaTool || comboUsesUnavailableMedia) {
+      throw new HttpError(501, "live_media_generation_unavailable");
+    }
     const caps = defaultGatewayCaps(config);
     validateChat({ ...payload, model }, caps, config.limits.max_input_chars, {
       allowMaxTokens: true,
@@ -414,106 +424,18 @@ export function registerOpenAIRoutes(app: Express, ctx: AppContext): void {
     });
   });
 
-  async function handleImages(req: Request, res: Response) {
+  async function handleImages(req: Request, _res: Response): Promise<void> {
     authorizeGateway(store, req);
     const body = (req.body ?? {}) as Record<string, unknown>;
-    const prompt = String(body.prompt ?? "").trim();
-    if (!prompt) throw new HttpError(400, "Image prompt is required");
-    const model = typeof body.model === "string" ? body.model : QWEN_IMAGE_MODEL;
-    if (model === QWEN_IMAGE_MODEL) {
-      const normalizedSize = normalizeQwenImageSize({
-        size: body.size as string | undefined,
-        aspect_ratio: (body.aspect_ratio ?? body.aspectRatio) as string | undefined,
-      });
-      qwenImageAspectForSize(normalizedSize);
-    }
-    const dist = gatewayRouter.loadDistributor.selectCandidatesForCategory("image_gen", "images");
-    const candidates =
-      dist.candidates.length > 0 ? dist.candidates : [{ providerId: "qwen_web", modelId: model }];
-
-    let lastErr: unknown = new HttpError(503, "No healthy image generation provider available");
-    for (const chosen of candidates) {
-      const targetProvider = chosen.providerId as WebProviderId;
-      if (!WEB_PROVIDER_IDS.includes(targetProvider)) continue;
-      const targetModel = chosen.modelId || model;
-      const wp = store.get().webProviders[targetProvider];
-      if (!wp) continue;
-      try {
-        gatewayRouter.resilience.canAttempt(wp.id, targetModel, true, wp.enabled);
-        const started = Date.now();
-        const { buffer, mimeType } = await gatewayRouter.resilience.enqueueWebTurn(
-          wp.id,
-          wp.antiBot,
-          async () => {
-            gatewayRouter.resilience.markHalfOpenProbeStart(wp.id);
-            try {
-              const generated = await gatewayRouter.getBrowserDriver().generateImage(wp, prompt);
-              const latency = Date.now() - started;
-              store.update((draft) => {
-                const target = draft.webProviders[wp.id];
-                if (target) {
-                  target.requestsToday += 1;
-                  target.avgLatencyMs = Math.round(target.avgLatencyMs * 0.8 + latency * 0.2);
-                }
-              });
-              gatewayRouter.resilience.recordSuccess(wp.id, wp.antiBot);
-              return generated;
-            } catch (err) {
-              const challengeType = (err as { challengeType?: string } | null)?.challengeType;
-              if (err instanceof DomDriftError) {
-                gatewayRouter.resilience.markDomDrift(wp.id, err.message);
-              } else if (
-                challengeType === "cloudflare" ||
-                challengeType === "captcha" ||
-                challengeType === "login_wall" ||
-                challengeType === "abuse_banner"
-              ) {
-                gatewayRouter.resilience.freezeOnChallenge(
-                  wp.id,
-                  challengeType,
-                  err instanceof Error ? err.message : "Anti-bot challenge detected",
-                );
-              } else {
-                gatewayRouter.resilience.recordFailure(
-                  wp.id,
-                  err instanceof Error ? err.message : "Web provider image error",
-                );
-              }
-              throw err;
-            }
-          },
-        );
-        const latencyMs = Date.now() - started;
-        gatewayRouter.loadDistributor.recordModelExecution(
-          wp.id,
-          targetModel,
-          latencyMs,
-          true,
-          "images",
-          "image_gen",
-        );
-        store.appendLog(
-          "info",
-          wp.id,
-          "image_generated",
-          `Image generation [image_gen] -> ${wp.id}/${targetModel} (${latencyMs}ms)`,
-          { taskCategory: "image_gen", resolvedModel: targetModel },
-        );
-        res.json({
-          created: Math.floor(Date.now() / 1000),
-          model: targetModel,
-          data: [{ b64_json: buffer.toString("base64"), mime_type: mimeType }],
-        });
-        return;
-      } catch (err) {
-        lastErr = err;
-      }
-    }
-
-    if (lastErr instanceof HttpError) throw lastErr;
-    throw new HttpError(503, lastErr instanceof Error ? lastErr.message : "Image generation unavailable");
+    if (!String(body.prompt ?? "").trim()) throw new HttpError(400, "Image prompt is required");
+    throw new HttpError(501, "image_generation_unavailable: no live image generation provider is implemented");
   }
 
   app.post("/v1/images", handleImages);
   app.post("/v1/images/generations", handleImages);
+
+  app.post("/v1/videos", (req, _res) => {
+    authorizeGateway(store, req);
+    throw new HttpError(501, "video_generation_unavailable: no live video generation provider is implemented");
+  });
 }

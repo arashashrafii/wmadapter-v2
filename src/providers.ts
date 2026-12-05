@@ -6,15 +6,10 @@ import {
   defaultCapabilities,
   ModelCapabilities,
   ProviderResult,
-  QWEN_IMAGE_MODEL,
   StructuredOutputSpec,
   ToolCall,
 } from "./contract";
 import { ProviderScheduler } from "./scheduler";
-
-// Valid 1x1 PNG pixel (transparent) used by the mocked Qwen Image adapter.
-const MOCK_PNG_BASE64 =
-  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
 
 export function contentText(content: unknown): string {
   if (typeof content === "string") return content;
@@ -137,7 +132,6 @@ export class StubWebProvider implements WebProvider {
   readonly capabilities: ModelCapabilities;
   ready = true;
   lastError: string | null = null;
-  private readonly verifiedImageModels: Set<string>;
   private readonly conversations = new Map<string, ChatMessage[]>();
   private readonly updatedAt = Date.now() / 1000;
 
@@ -146,22 +140,12 @@ export class StubWebProvider implements WebProvider {
     if (name === "deepseek") {
       this.modelIds = BUILTIN_PROVIDER_MODELS.deepseek;
       this.capabilities = defaultCapabilities({ image_input: false });
-      this.verifiedImageModels = new Set();
     } else {
       this.modelIds = config.qwen.models;
-      const imageVerified = Boolean(config.qwen.image_generation_verified);
       this.capabilities = defaultCapabilities({
         image_input: false,
-        image_generation: imageVerified,
+        image_generation: false,
       });
-      const verifiedList = config.qwen.image_generation_verified_models;
-      if (verifiedList === null) {
-        this.verifiedImageModels = imageVerified ? new Set(["qwen-chat"]) : new Set();
-      } else {
-        this.verifiedImageModels = imageVerified
-          ? new Set(verifiedList.filter((m) => this.modelIds.includes(m)))
-          : new Set();
-      }
     }
   }
 
@@ -169,12 +153,7 @@ export class StubWebProvider implements WebProvider {
     if (this.name !== "qwen") {
       return { ...this.capabilities };
     }
-    if (model === "qwen-chat" || model === QWEN_IMAGE_MODEL) {
-      return {
-        ...this.capabilities,
-        image_generation: this.capabilities.image_generation && this.verifiedImageModels.has(model),
-      };
-    }
+    void model;
     return { ...this.capabilities, image_generation: false };
   }
 
@@ -260,10 +239,7 @@ export class StubWebProvider implements WebProvider {
   }
 
   async generateImage(): Promise<{ buffer: Buffer; mimeType: string }> {
-    return {
-      buffer: Buffer.from(MOCK_PNG_BASE64, "base64"),
-      mimeType: "image/png",
-    };
+    throw new Error("image_generation_unavailable");
   }
 
   stop(): void {

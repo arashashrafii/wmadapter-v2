@@ -14,6 +14,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Media capability reporting now matches v2 behavior: image/video generation is
+  unavailable, unsupported requests return HTTP 501, media-only models are
+  omitted from the catalog/routing UI, and image input remains a separate
+  capability. Simulated image bytes are test-only.
+
 - Browser model discovery now shares profile ownership with chat, reads an
   eligible warm page without navigation, and labels live, cached, and default
   catalogs separately. Login and discovery failures are reported explicitly.

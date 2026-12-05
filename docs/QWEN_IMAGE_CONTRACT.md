@@ -1,10 +1,35 @@
-# Qwen Image 3 contract
+# Legacy Python v1 Qwen Image 3 contract
 
-WM Adapter exposes Qwen Image 3 as the provider model `qwen-image-3.0` on the
-existing `POST /v1/images` endpoint. This is a provider-layer contract; the
-gateway stays provider-neutral and adds no client-specific behavior.
+> This file records the legacy Python contract for comparison. WMAdapter v2
+> does not implement live image or video generation: Qwen Image is omitted from
+> the v2 model catalog, `/v1/images` returns HTTP 501, and `/v1/models` reports
+> `image_input`, `image_generation`, and `video_generation` as false. Image
+> input and image generation are separate capabilities.
 
-## Configuration and discovery
+## WM-06 parity status
+
+The legacy fixtures `tests/test_qwen_images.py` and
+`tests/test_qwen_image_contract.py` cover Qwen Image model naming, ratio/size
+mapping, validation, and image artifact handling. Those request normalization
+rules are intentionally excluded from v2 while no live v2 image adapter
+exists. The v2 gateway preserves standard OpenAI-compatible endpoints and
+returns an explicit unsupported-capability error rather than simulated output.
+
+| Area | Status | v2 behavior |
+| --- | --- | --- |
+| Standard image endpoint paths | matched | Both `/v1/images` and `/v1/images/generations` are recognized and return explicit unsupported-capability errors |
+| Request model/ratio normalization | intentionally excluded | Legacy Python fixtures only; no v2 live Qwen Image flow |
+| Successful image artifact response | intentionally excluded | No successful v2 media response is emitted |
+| Image generation capability | missing | Always false and not exposed in the model catalog |
+| Image input | intentionally excluded | Separate flag; currently false and rejected by validation |
+| Video generation | missing | False; media generation tools return HTTP 501 |
+| Simulated image bytes | test-only | Used only by explicitly simulated driver tests |
+
+The legacy Python v1 adapter exposed Qwen Image 3 as `qwen-image-3.0` on
+`POST /v1/images`. The detailed sections below document that historical
+provider-layer contract and are not a statement of v2 support.
+
+## Historical Python v1 behavior
 
 Register the model under `qwen.models`:
 

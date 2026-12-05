@@ -137,6 +137,7 @@ export class LoadDistributor {
   ): CategorySelectionResult {
     const data = this.store.get();
     const bucket = data.categories[category];
+    if (category === "image_gen") return { category, policy: bucket.policy, candidates: [] };
     const nowMs = Date.now();
 
     const eligible: DistributedCandidate[] = [];

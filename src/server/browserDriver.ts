@@ -219,7 +219,6 @@ export class SimulatedBrowserDriver implements BrowserDriver {
           displayName: "Qwen 3.8 Omni Flash (Web)",
           capabilities: ["vision", "fast", "research"],
         },
-        { id: "qwen-image-3.0", displayName: "Qwen Image 3.0 (Web)", capabilities: ["image_gen"] },
       ];
     }
     if (cfg.id === "z_ai_web") {

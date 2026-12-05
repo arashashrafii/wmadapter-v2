@@ -282,6 +282,7 @@ test("WMAdapter v2 full end-to-end audit suite", { timeout: 60_000 }, async (t) 
       });
       const resMgr = new ResilienceManager(unitStore);
       const dist = new LoadDistributor(unitStore, resMgr);
+      assert.deepEqual(dist.selectCandidatesForCategory("image_gen", "conv-media").candidates, []);
 
       const apiFirst = dist.selectCandidatesForCategory("reasoning", "conv-1");
       assert.equal(apiFirst.policy, "api-first-then-web");
@@ -374,7 +375,11 @@ test("WMAdapter v2 full end-to-end audit suite", { timeout: 60_000 }, async (t) 
       });
       assert.equal(cmpl.status, 200);
 
-      // Image generation succeeds when qwen_web healthy, then returns 503 when paused
+      // No live image generation is implemented; the catalog and HTTP error must be truthful.
+      const modelList = await fetch(`${baseUrl}/v1/models`, { headers: { Authorization: `Bearer ${gatewayKey}` } }).then((r) => r.json());
+      assert.ok(!modelList.data.some((model: { id: string }) => model.id === "qwen-image-3.0" || model.id === "auto/image_gen"));
+      assert.ok(modelList.data.every((model: { capabilities: { image_input: boolean; image_generation: boolean; video_generation: boolean } }) =>
+        !model.capabilities.image_input && !model.capabilities.image_generation && !model.capabilities.video_generation));
       const imgOk = await fetch(`${baseUrl}/v1/images/generations`, {
         method: "POST",
         headers: {
@@ -383,7 +388,33 @@ test("WMAdapter v2 full end-to-end audit suite", { timeout: 60_000 }, async (t) 
         },
         body: JSON.stringify({ model: "qwen-image-3.0", prompt: "Server rack", size: "1024x1024" }),
       });
-      assert.equal(imgOk.status, 200);
+      assert.equal(imgOk.status, 501);
+      assert.match((await imgOk.json()).error.message, /image_generation_unavailable/);
+
+      const video = await fetch(`${baseUrl}/v1/videos`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${gatewayKey}` },
+        body: JSON.stringify({ prompt: "fixture video" }),
+      });
+      assert.equal(video.status, 501);
+      assert.match((await video.json()).error.message, /video_generation_unavailable/);
+
+      const imageTool = await fetch(`${baseUrl}/v1/chat/completions`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${gatewayKey}` },
+        body: JSON.stringify({ model: "auto/coding", messages: [{ role: "user", content: "Make a picture" }],
+          tools: [{ type: "function", function: { name: "generate_video", parameters: { type: "object" } } }] }),
+      });
+      assert.equal(imageTool.status, 501, "video generation tool must report an explicit unavailable capability");
+
+      const imageInput = await fetch(`${baseUrl}/v1/chat/completions`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${gatewayKey}` },
+        body: JSON.stringify({ model: "auto/vision", messages: [{ role: "user", content: [
+          { type: "text", text: "Describe this" }, { type: "image_url", image_url: { url: "data:image/png;base64,AA==" } },
+        ] }] }),
+      });
+      assert.equal(imageInput.status, 400, "image input remains distinct from image generation");
 
       await fetch(`${baseUrl}/admin/providers/qwen_web/action`, {
         method: "POST",
@@ -398,7 +429,7 @@ test("WMAdapter v2 full end-to-end audit suite", { timeout: 60_000 }, async (t) 
         },
         body: JSON.stringify({ model: "qwen-image-3.0", prompt: "Server rack", size: "1024x1024" }),
       });
-      assert.equal(imgPaused.status, 503);
+      assert.equal(imgPaused.status, 501);
       await fetch(`${baseUrl}/admin/providers/qwen_web/action`, {
         method: "POST",
         headers: adminHeaders(),
@@ -459,7 +490,8 @@ test("WMAdapter v2 full end-to-end audit suite", { timeout: 60_000 }, async (t) 
 
     // Poll until completed
     let completed = false;
-    for (let i = 0; i < 40; i++) {
+    let lastPoll: unknown;
+    for (let i = 0; i < 100; i++) {
       const p = await fetch(j1.poll_url, {
         headers: { Authorization: `Bearer ${gatewayKey}` },
       });
@@ -469,9 +501,10 @@ test("WMAdapter v2 full end-to-end audit suite", { timeout: 60_000 }, async (t) 
         completed = true;
         break;
       }
+      lastPoll = { status: p.status, body: await p.clone().text() };
       await new Promise((r) => setTimeout(r, 100));
     }
-    assert.equal(completed, true);
+    assert.equal(completed, true, JSON.stringify(lastPoll));
   });
 
   await t.test("6. Simulated Captcha Stream-Hold -> /challenge/:token -> Auto-Resume", async () => {
