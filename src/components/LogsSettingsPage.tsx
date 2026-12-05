@@ -782,6 +782,12 @@ export const LogsSettingsPage: React.FC<LogsSettingsPageProps> = ({
                   </div>
                 ))}
               </div>
+              <div className="max-w-xs">
+                <label className="block text-xs text-slate-400 mb-1">Web submissions per provider / rolling minute</label>
+                <input type="number" min={1} max={600} step={1} value={draftSettings.webDispatchesPerMinute}
+                  onChange={(e) => setDraftSettings({ ...draftSettings, webDispatchesPerMinute: Number(e.target.value) })}
+                  className="w-full rounded border border-slate-700 bg-[#0B101B] px-3 py-1.5 font-mono text-xs text-slate-100 tabular-nums" />
+              </div>
             </div>
           </div>
 

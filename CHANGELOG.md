@@ -24,6 +24,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   are not retried; a second invalid response returns an explicit error.
   A request that starts during the Send fallback checks suppresses the click.
 
+- Browser-backed providers enforce a configurable per-provider rolling
+  60-second dispatch cap. Actual repair submissions count; cancellation before
+  dispatch does not. API-key providers remain outside the web limiter.
+
 - Web tool calls are preserved through JSON and SSE: multiple calls keep their
   declared order with unique generated IDs, correlated tool results are
   validated against pending call IDs, and surrounding text is preserved in

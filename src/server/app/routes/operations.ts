@@ -73,6 +73,10 @@ export function registerOperationsRoutes(app: Express, ctx: AppContext): void {
     if (typeof settings.publicBaseUrl === "string" && !isValidPublicBaseUrl(settings.publicBaseUrl)) {
       throw new HttpError(400, "Invalid publicBaseUrl (must be http:// or https://)");
     }
+    if (settings.webDispatchesPerMinute !== undefined &&
+      (!Number.isInteger(settings.webDispatchesPerMinute) || settings.webDispatchesPerMinute < 1 || settings.webDispatchesPerMinute > 600)) {
+      throw new HttpError(400, "webDispatchesPerMinute must be an integer from 1 to 600");
+    }
     if (body.newChallengePin && body.newChallengePin.trim().length < 4) {
       throw new HttpError(400, "Challenge PIN must be at least 4 characters");
     }

@@ -710,7 +710,7 @@ export function buildWebProviderInferenceWrapper(
           challengeType,
           err instanceof Error ? err.message : "Anti-bot challenge detected",
         );
-      } else {
+      } else if (!(err instanceof HttpError)) {
         resilience.recordFailure(cfg.id, err instanceof Error ? err.message : "Web provider error");
       }
       throw err;

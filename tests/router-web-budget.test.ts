@@ -300,7 +300,7 @@ test("web budget does not change the native API payload", async (t) => {
   ctx.store.update((draft) => {
     draft.customApis.push({
       id: "native-fixture", name: "Native fixture", enabled: true, models: ["fixture-model"],
-      baseUrl: `http://127.0.0.1:${address.port}/v1`, encryptedApiKey: "", maskedKey: "",
+      baseUrl: `http://127.0.0.1:${address.port}/v1`, encryptedApiKey: encryptSecret("fixture-api-key"), maskedKey: "fixture…",
       requestsToday: 0, avgLatencyMs: 0,
     });
   });
@@ -311,4 +311,28 @@ test("web budget does not change the native API payload", async (t) => {
   });
   assert.equal(result.result.content, "ok");
   assert.deepEqual(outbound, { model: "fixture-model", messages, tools, tool_choice: "none", stream: false });
+  assert.equal(ctx.router.webDispatchLimiter.usage("native-fixture"), 0,
+    "API-key custom providers must not consume browser dispatch capacity");
+  assert.equal(ctx.router.webDispatchLimiter.usage("deepseek_web"), 0,
+    "an API-key provider request must not be recorded as a browser submission");
+});
+
+test("the actual post-tool repair submission consumes web dispatch capacity", async (t) => {
+  const ctx = setupRouter(12_000);
+  t.after(ctx.cleanup);
+  ctx.store.update((draft) => { draft.settings.webDispatchesPerMinute = 1; });
+  let submissions = 0;
+  ctx.router.setBrowserDriver(mockDriver(async () => {
+    submissions++;
+    return { content: "", finish_reason: "stop", submissionConfirmed: true };
+  }));
+  const messages: ChatMessage[] = [
+    { role: "user", content: "Find the result." },
+    { role: "assistant", tool_calls: [{ id: "call-1", type: "function", function: { name: "lookup", arguments: "{}" } }] },
+    { role: "tool", tool_call_id: "call-1", content: "42" },
+  ];
+  await assert.rejects(execute(ctx.router, messages, [{ type: "function", function: { name: "lookup", parameters: { type: "object" } } }]),
+    /Web dispatch capacity exhausted/);
+  assert.equal(submissions, 1, "the repair was blocked before a second browser dispatch");
+  assert.equal(ctx.router.webDispatchLimiter.usage("deepseek_web"), 1);
 });

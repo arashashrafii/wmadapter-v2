@@ -241,6 +241,8 @@ export interface StoreSettings {
     pi: number;
     omp: number;
   };
+  /** Max actual browser submissions per provider in a rolling 60-second window. */
+  webDispatchesPerMinute: number;
 }
 
 export interface EvolutionConstitution {
@@ -1151,6 +1153,7 @@ function createInitialStore(): WMAdapterStoreData {
         pi: 32_000,
         omp: 40_000,
       },
+      webDispatchesPerMinute: 12,
     },
     logs: [
       {

@@ -29,6 +29,7 @@ import {
 } from "./resilience";
 import { ChallengeHoldExpiredError, ChallengeLinkManager } from "./resilience/challengeLinks";
 import { LoadDistributor } from "./routing/loadDistributor";
+import { WebDispatchLimiter } from "./routing/webDispatchLimiter";
 import { AUTO_CATEGORY_MODELS, type ClassificationResult, classifyTask } from "./routing/taskClassifier";
 import {
   type DistributionPolicy,
@@ -129,6 +130,7 @@ export class SmartGatewayRouter {
   private driver: BrowserDriver;
   readonly discovery: ModelDiscoveryService;
   readonly loadDistributor: LoadDistributor;
+  readonly webDispatchLimiter = new WebDispatchLimiter();
   private readonly geminiService = new GeminiApiPoolService();
   private readonly zaiService = new ZAiApiPoolService();
   private readonly customApiService = new CustomApiService();
@@ -908,25 +910,20 @@ export class SmartGatewayRouter {
           async () => {
             jobRec.queueWaitMs = Date.now() - queueStart;
             jobRec.status = params.chat.stream ? "streaming_heartbeat" : "running";
-            return this.driver.infer(
-              webCfg,
-              step.modelId,
-              bridgedChat.messages,
-              params.structuredOutput,
-              false,
-              false,
-              { promptText: webPromptText },
+            return this.webDispatchLimiter.dispatch(
+              webCfg.id,
+              this.store.get().settings.webDispatchesPerMinute,
+              () => jobRec.cancelled,
+              () => this.driver.infer(webCfg, step.modelId, bridgedChat.messages, params.structuredOutput, false, false, { promptText: webPromptText }),
             );
           },
           callableTools as unknown as Array<{ function?: { name?: string } }>,
-          allowRepair ? async () => this.driver.infer(
-            webCfg,
-            step.modelId,
-            bridgedChat.messages,
-            params.structuredOutput,
-            false,
-            false,
-            { promptText: `${webPromptText}\n\nYour previous response was empty or did not follow the required response protocol. Give a valid user-facing text response now. Do not call tools or repeat any action.` },
+          allowRepair ? async () => this.webDispatchLimiter.dispatch(
+            webCfg.id,
+            this.store.get().settings.webDispatchesPerMinute,
+            () => jobRec.cancelled,
+            () => this.driver.infer(webCfg, step.modelId, bridgedChat.messages, params.structuredOutput, false, false,
+              { promptText: `${webPromptText}\n\nYour previous response was empty or did not follow the required response protocol. Give a valid user-facing text response now. Do not call tools or repeat any action.` }),
           ) : undefined,
           params.chat.messages.slice(Math.max(0, params.chat.messages.map((message) => message.role).lastIndexOf("user"))).some((message) => message.role === "tool"),
         );
@@ -1030,9 +1027,9 @@ export class SmartGatewayRouter {
               this.store,
               this.resilience,
               async () =>
-                this.driver.infer(refreshedCfg, step.modelId, bridgedChat.messages, params.structuredOutput, false, false, {
-                  promptText: webPromptText,
-                }),
+                this.webDispatchLimiter.dispatch(refreshedCfg.id, this.store.get().settings.webDispatchesPerMinute,
+                  () => jobRec.cancelled,
+                  () => this.driver.infer(refreshedCfg, step.modelId, bridgedChat.messages, params.structuredOutput, false, false, { promptText: webPromptText })),
               callableTools as unknown as Array<{ function?: { name?: string } }>,
             );
             hops.push({

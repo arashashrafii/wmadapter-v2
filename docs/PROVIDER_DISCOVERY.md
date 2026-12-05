@@ -46,3 +46,9 @@ observation, a previously cached catalog, or configured defaults. Discovery
 shares browser profile ownership with chat; when a warm chat page exists it is
 read in place and is never navigated. Login and browser discovery failures are
 reported to the admin caller instead of being presented as a live catalog.
+
+The admin runtime settings include **Web submissions per provider / rolling
+minute** (1–600, default 12). The cap applies at browser dispatch time, counts
+repair submissions, and returns HTTP 429 with `Retry-After` when capacity is
+exhausted. Cancelled jobs that have not dispatched do not consume capacity;
+API-key providers use their own provider limits.

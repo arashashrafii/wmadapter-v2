@@ -428,6 +428,7 @@ export interface GatewayLogEntry {
 }
 
 export interface WMAdapterSettings {
+  webDispatchesPerMinute: number;
   streamHeartbeatSeconds: number;
   streamWatchdogSeconds: number;
   providerTimeoutMs: number;
