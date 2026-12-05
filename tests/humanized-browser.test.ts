@@ -428,3 +428,37 @@ test("DeepSeek token normalizer always emits the exact browser envelope", async 
     assert.throws(() => normalizeDeepSeekUserToken(bad), InvalidDeepSeekTokenError, `should reject: ${bad}`);
   }
 });
+
+test("Enter request starting during the composer check suppresses fallback click", async () => {
+  const { PlaywrightDriver } = await import("../src/server/browserDriver");
+  const driver = new PlaywrightDriver() as any;
+  let entered!: () => void;
+  let release!: () => void;
+  const checking = new Promise<void>((resolve) => { entered = resolve; });
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  let requests = 0;
+  let clicks = 0;
+  let onRequest!: (request: unknown) => void;
+  const page = {
+    on(event: string, handler: typeof onRequest) { if (event === "request") onRequest = handler; },
+    locator: () => ({ count: async () => 1, first: () => ({
+      isVisible: async () => true, isEnabled: async () => true,
+      boundingBox: async () => ({ x: 1, y: 1, width: 20, height: 20 }),
+    }) }),
+    keyboard: { press: async () => {} },
+    mouse: { move: async () => {}, click: async () => { clicks++; } },
+  };
+  driver.turnStarted = async () => false;
+  driver.composerStillHasPrompt = async () => { entered(); await gate; return true; };
+  const tap = attachResponseInterceptor(page as never, "deepseek_web");
+  tap.markSubmission();
+  const sending = driver.pressSendLikeHuman(page, "deepseek_web", page, ["button"], [], 0, { speed: 0 }, tap, "textarea", "hello");
+  await checking;
+  requests++;
+  onRequest({ url: () => "http://localhost/api/v0/chat/completion", method: () => "POST", resourceType: () => "fetch" });
+  release();
+  await sending;
+  tap.detach();
+  assert.equal(clicks, 0);
+  assert.equal(requests, 1);
+});

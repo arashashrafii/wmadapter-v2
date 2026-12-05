@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   submission when a post-tool answer is empty or the tool protocol is invalid.
   Challenges, login walls, rate limits, cancellations and uncertain submissions
   are not retried; a second invalid response returns an explicit error.
+  A request that starts during the Send fallback checks suppresses the click.
 
 - Web tool calls are preserved through JSON and SSE: multiple calls keep their
   declared order with unique generated IDs, correlated tool results are

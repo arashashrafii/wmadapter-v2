@@ -1074,9 +1074,10 @@ export class PlaywrightDriver implements BrowserDriver {
       sendAnchor?.box &&
       !tap.hasSubmissionRequest() &&
       await this.composerStillHasPrompt(page, promptSelector, promptText) &&
-      await this.sendControlEnabled(page, sendAnchor.selector)
+      await this.sendControlEnabled(page, sendAnchor.selector) &&
+      !tap.hasSubmissionRequest()
     ) {
-      await humanClick(humanPage, sendAnchor.box, pacing);
+      await humanClick(humanPage, sendAnchor.box, pacing, undefined, () => !tap.hasSubmissionRequest());
       await humanPause(pacing, 700, 1_200);
       if (await this.turnStarted(page, sendAnchor)) return sendAnchor;
     }
