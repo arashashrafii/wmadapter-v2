@@ -195,6 +195,9 @@ test(
   async () => {
     const callbacks: Array<Record<string, unknown>> = [];
     let pageLoads = 0;
+    let responseMode: "success" | "uncertain" | "empty" | "late-prior" = "success";
+    let submissions = 0;
+    let releaseLatePrior: (() => void) | null = null;
     const server = http.createServer((req, res) => {
       if (req.url === "/api/v0/__probe" && req.method === "POST") {
         let raw = "";
@@ -207,6 +210,24 @@ test(
         return;
       }
       if (req.url === "/api/v0/chat/completion") {
+        submissions += 1;
+        if (responseMode === "late-prior") {
+          releaseLatePrior = () => {
+            res.writeHead(200, { "content-type": "text/event-stream" });
+            res.end('data: {"v":"STALE"}\n\ndata: [DONE]\n\n');
+          };
+          return;
+        }
+        if (responseMode === "uncertain") {
+          releaseLatePrior?.();
+          releaseLatePrior = null;
+          return;
+        }
+        if (responseMode === "empty") {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end("");
+          return;
+        }
         res.writeHead(200, { "content-type": "text/event-stream" });
         res.end('data: {"v":"OK"}\n\ndata: [DONE]\n\n');
         return;
@@ -224,6 +245,7 @@ test(
       profiles: process.env.WMADAPTER_PROFILES_DIR,
       exe: process.env.WMADAPTER_BROWSER_EXECUTABLE,
       speed: process.env.WMADAPTER_HUMANIZE_SPEED,
+      timeout: process.env.WMADAPTER_PROVIDER_TIMEOUT_MS,
     };
     process.env.WMADAPTER_DATA_DIR = path.join(tmpRoot, "data");
     process.env.WMADAPTER_PROFILES_DIR = path.join(tmpRoot, "profiles");
@@ -285,6 +307,34 @@ test(
       // reuse the warm page instead of opening a new Chromium/chat.
       assert.equal(pageLoads, 2, `expected warm session reuse, saw ${pageLoads} page loads`);
 
+      // UI submission alone is not acceptance evidence. The server receives
+      // one request but deliberately never responds; there must be no second
+      // click/send attempt and inference must fail without a repair response.
+      responseMode = "uncertain";
+      process.env.WMADAPTER_PROVIDER_TIMEOUT_MS = "100";
+      responseMode = "late-prior";
+      const beforeLatePrior = submissions;
+      await assert.rejects(
+        driver.infer(provider as never, "deepseek-chat", [{ role: "user", content: "previous turn" }], null, true),
+      );
+      assert.equal(submissions - beforeLatePrior, 1);
+
+      // The first request responds only after the next turn starts. Its
+      // response/request identity must not confirm the new submission.
+      responseMode = "uncertain";
+      const beforeUncertain = submissions;
+      await assert.rejects(
+        driver.infer(provider as never, "deepseek-chat", [{ role: "user", content: "uncertain turn" }], null, true),
+      );
+      assert.equal(submissions - beforeUncertain, 1, "uncertain acceptance must not trigger another send");
+
+      // A fresh successful provider response can confirm an empty answer; the
+      // web recovery layer may then apply its one bounded post-tool repair.
+      responseMode = "empty";
+      const empty = await driver.infer(provider as never, "deepseek-chat", [{ role: "user", content: "empty turn" }], null, true);
+      assert.equal(empty.content, "");
+      assert.equal(empty.submissionConfirmed, true);
+
       // What the page observed: real key events (not fill()), a curved pointer
       // trail, and the stored userToken restored on the provider origin.
       const deadline = Date.now() + 5_000;
@@ -309,6 +359,7 @@ test(
         WMADAPTER_PROFILES_DIR: previousEnv.profiles,
         WMADAPTER_BROWSER_EXECUTABLE: previousEnv.exe,
         WMADAPTER_HUMANIZE_SPEED: previousEnv.speed,
+        WMADAPTER_PROVIDER_TIMEOUT_MS: previousEnv.timeout,
       })) {
         if (value === undefined) delete process.env[key];
         else process.env[key] = value;
@@ -376,4 +427,38 @@ test("DeepSeek token normalizer always emits the exact browser envelope", async 
   for (const bad of ["", "{}", '{"value":null}', '{"value":123}', "not json {"]) {
     assert.throws(() => normalizeDeepSeekUserToken(bad), InvalidDeepSeekTokenError, `should reject: ${bad}`);
   }
+});
+
+test("Enter request starting during the composer check suppresses fallback click", async () => {
+  const { PlaywrightDriver } = await import("../src/server/browserDriver");
+  const driver = new PlaywrightDriver() as any;
+  let entered!: () => void;
+  let release!: () => void;
+  const checking = new Promise<void>((resolve) => { entered = resolve; });
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  let requests = 0;
+  let clicks = 0;
+  let onRequest!: (request: unknown) => void;
+  const page = {
+    on(event: string, handler: typeof onRequest) { if (event === "request") onRequest = handler; },
+    locator: () => ({ count: async () => 1, first: () => ({
+      isVisible: async () => true, isEnabled: async () => true,
+      boundingBox: async () => ({ x: 1, y: 1, width: 20, height: 20 }),
+    }) }),
+    keyboard: { press: async () => {} },
+    mouse: { move: async () => {}, click: async () => { clicks++; } },
+  };
+  driver.turnStarted = async () => false;
+  driver.composerStillHasPrompt = async () => { entered(); await gate; return true; };
+  const tap = attachResponseInterceptor(page as never, "deepseek_web");
+  tap.markSubmission();
+  const sending = driver.pressSendLikeHuman(page, "deepseek_web", page, ["button"], [], 0, { speed: 0 }, tap, "textarea", "hello");
+  await checking;
+  requests++;
+  onRequest({ url: () => "http://localhost/api/v0/chat/completion", method: () => "POST", resourceType: () => "fetch" });
+  release();
+  await sending;
+  tap.detach();
+  assert.equal(clicks, 0);
+  assert.equal(requests, 1);
 });

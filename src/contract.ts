@@ -345,6 +345,8 @@ export interface ChatRequest {
 }
 
 export interface ProviderResult {
+  /** Internal web-adapter evidence that the browser accepted this submission. */
+  submissionConfirmed?: boolean;
   response_id?: string | null;
   conversation_id?: string | null;
   content: string | null;

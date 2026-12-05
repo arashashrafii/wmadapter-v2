@@ -69,6 +69,10 @@ export interface PlaywrightLikePage {
 export interface ResponseTapHandle {
   waitForText: (timeoutMs: number) => Promise<string | null>;
   getLatestText: () => string | null;
+  markSubmission: () => void;
+  hasSubmissionRequest: () => boolean;
+  waitForSubmissionResponse: (timeoutMs: number) => Promise<number | null>;
+  getSubmissionResponseStatus: () => number | null;
   detach: () => void;
 }
 
@@ -167,6 +171,10 @@ export function attachResponseInterceptor(
   providerId: WebProviderId,
 ): ResponseTapHandle {
   let latestText: string | null = null;
+  let submissionAttemptActive = false;
+  const submissionRequests = new Set<unknown>();
+  let submissionResponseStatus: number | null = null;
+  let submissionResponseResolver: ((status: number) => void) | null = null;
   let resolver: ((text: string | null) => void) | null = null;
   const waiters = new Set<(text: string) => void>();
 
@@ -248,15 +256,28 @@ export function attachResponseInterceptor(
       url?: () => string;
       status?: () => number;
       text?: () => Promise<string>;
+      request?: () => unknown;
     };
     try {
       const url = res.url?.() ?? "";
       if (!urlMatcher(url)) return;
       const status = res.status?.() ?? 0;
-      if (status < 200 || status >= 300) return;
+      const request = res.request?.();
+      const belongsToSubmission = submissionRequests.has(request);
+      if (submissionAttemptActive && !belongsToSubmission) return;
+      const publishStatus = () => {
+        if (!belongsToSubmission) return;
+        submissionResponseStatus = status;
+        const resolve = submissionResponseResolver;
+        submissionResponseResolver = null;
+        resolve?.(status);
+      };
+      if (status < 200 || status >= 300) {
+        publishStatus();
+        return;
+      }
       const body = await res.text?.();
-      if (!body) return;
-      const parsed = extractContentFromBody(body);
+      const parsed = body ? extractContentFromBody(body) : null;
       if (parsed) {
         latestText = parsed;
         for (const waiter of waiters) waiter(parsed);
@@ -267,15 +288,52 @@ export function attachResponseInterceptor(
           r(parsed);
         }
       }
+      publishStatus();
     } catch {
       // Non-fatal tap read error
     }
   };
 
+  const onRequest = (rawRequest: unknown) => {
+    if (!submissionAttemptActive) return;
+    const request = rawRequest as {
+      url?: () => string;
+      method?: () => string;
+      resourceType?: () => string;
+    };
+    if (!urlMatcher(request.url?.() ?? "")) return;
+    if (request.method?.().toUpperCase() !== "POST") return;
+    if (!["fetch", "xhr"].includes(request.resourceType?.() ?? "")) return;
+    submissionRequests.add(rawRequest);
+  };
+
+  page.on("request", onRequest);
   page.on("response", onResponse);
 
   return {
     getLatestText: () => latestText,
+    markSubmission: () => {
+      submissionAttemptActive = true;
+      submissionRequests.clear();
+      latestText = null;
+      submissionResponseStatus = null;
+    },
+    hasSubmissionRequest: () => submissionRequests.size > 0,
+    waitForSubmissionResponse: (timeoutMs: number) => {
+      if (submissionResponseStatus !== null) return Promise.resolve(submissionResponseStatus);
+      if (timeoutMs <= 0) return Promise.resolve(null);
+      return new Promise((resolve) => {
+        const timer = setTimeout(() => {
+          submissionResponseResolver = null;
+          resolve(null);
+        }, timeoutMs);
+        submissionResponseResolver = (status) => {
+          clearTimeout(timer);
+          resolve(status);
+        };
+      });
+    },
+    getSubmissionResponseStatus: () => submissionResponseStatus,
     waitForText: (timeoutMs: number) => {
       if (latestText) return Promise.resolve(latestText);
       return new Promise((resolve) => {
@@ -295,6 +353,8 @@ export function attachResponseInterceptor(
       });
     },
     detach: () => {
+      if (page.off) page.off("request", onRequest);
+      else if (page.removeListener) page.removeListener("request", onRequest);
       if (page.off) page.off("response", onResponse);
       else if (page.removeListener) page.removeListener("response", onResponse);
     },
