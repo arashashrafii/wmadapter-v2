@@ -37,7 +37,7 @@ Free-tier developer APIs (Google AI Studio, Z.ai, NVIDIA NIM, Groq, OpenRouter) 
 ## Key Features
 
 - **100% Web UI Control Plane & Password-Protected Vault**
-  Set your Admin dashboard password on first run, then configure your Gateway Bearer key (`wm_live_...`), API pools, browser logins, routing policies, and backups directly in the React Control Plane — **zero manual YAML editing** required. All secrets are encrypted at rest with **AES-256-GCM** in `data/store.json`.
+  Set your Admin dashboard password on first run, then configure your Gateway Bearer key (`wm_live_...`), API pools, browser logins, routing policies, and backups directly in the React Control Plane — **zero manual YAML editing** required. All secrets are encrypted at rest with **AES-256-GCM** in `data/wmadapter.db` (or `data/store.json` when `WMADAPTER_STORE=json`).
 - **Multi-Provider Pool (`tos: safe` + `tos: experimental/web`)**
   - **Official & OpenAI-Compatible APIs (`tos: safe`):**
     - **Google Gemini Free API Pool (`gemini_api`):** `gemini-4-hydrogen`, `gemini-3.8-flash`, `gemini-3.6-flash`, `gemini-3.5-flash-lite` with multi-key RPM/RPD rotation.
@@ -103,7 +103,9 @@ Deep dive: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 ```
 server.ts                     thin entrypoint
 src/
-  app/                        React control plane
+  App.tsx                     React control plane root
+  api/                        Control plane API client
+  components/                 dashboard pages and shared UI
   server/
     app/
       routes/                 one module per HTTP feature
@@ -119,7 +121,6 @@ src/
     sqliteStore.ts            SQLite backend + migration
     store.ts                  store model + JSON backend
   contract.ts                 OpenAI DTOs and canonical messages
-  components/                 dashboard pages and shared UI
 tests/                        node:test suites (gateway, browser, store)
 scripts/diagnostics/          mock console and browser diagnostics
 docs/                         architecture, development, ADRs, providers
@@ -234,7 +235,7 @@ Full reverse proxy (Tailscale Serve / Caddy / Nginx SSE & WebSocket) and proxy s
 ### First-Run Setup
 
 1. Navigate to **`http://localhost:3000`** (or your HTTPS domain).
-2. **Set Admin Dashboard Password:** On first launch, only set and confirm an administrator password (at least 8 characters) to lock the Control Plane and initialize `data/store.json`.
+2. **Set Admin Dashboard Password:** On first launch, only set and confirm an administrator password (at least 8 characters) to lock the Control Plane and initialize `data/wmadapter.db`.
 3. **Configure Everything Inside the Dashboard:** Once logged in, configure your API keys (`gemini_api`, `z_ai_api`, NVIDIA NIM, Groq, OpenRouter), browser logins (`DeepSeek Web`, `Qwen Web`, `Z.ai Web`, `AI Studio Web`), Gateway Bearer key (`wm_live_...`), and routing policies from **Providers & Auth**, **Clients & Snippets**, and **Logs & Settings**.
 
 ---
@@ -303,6 +304,9 @@ The dashboard header shows gateway availability and active requests. Check `GET 
 | [docs/clients.md](docs/clients.md) | Client snippets (OpenCode, dsh, Hermes, Pi, OMP), SDKs, Async jobs, Timeout settings |
 | [docs/evolution-and-self-healing.md](docs/evolution-and-self-healing.md) | Fitness Constitution, Tier 1 vs Tier 2 proposals, Rollback snapshots, `DOM_DRIFT` & Selector Healer |
 | [docs/security-and-tos.md](docs/security-and-tos.md) | AES-256-GCM encryption, `scrypt` & Cookie auth, SSRF guardrails, ToS isolation policies |
+| [docs/api-and-cli.md](docs/api-and-cli.md) | Complete `/admin/*`, WebSocket, and `wmadapter-v2` CLI reference |
+| [docs/configuration.md](docs/configuration.md) | Full environment variable (`WMADAPTER_*`) and `config.yaml` reference |
+| [docs/TESTING.md](docs/TESTING.md) | Unit, audit, SQLite, and humanized-browser test suites |
 
 ---
 

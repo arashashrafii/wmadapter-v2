@@ -166,6 +166,7 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
   const [stateProvider, setStateProvider] = useState<AdminProvider | null>(null);
   const [importCookies, setImportCookies] = useState(true);
   const [stateImportNote, setStateImportNote] = useState("");
+  const [stateImportTone, setStateImportTone] = useState<"info" | "ok" | "err">("info");
   const [stateImportPending, setStateImportPending] = useState(false);
   const [tokenValidated, setTokenValidated] = useState(false);
   const [stateJson, setStateJson] = useState("");
@@ -518,6 +519,7 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
     setStateProvider(p);
     setImportCookies(false);
     setStateImportNote("");
+    setStateImportTone("info");
     try {
       const res = await wmadapterClient.getStorageState(p.id);
       setStateJson(res.storageStateJson);
@@ -530,6 +532,7 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
     if (!stateProvider || stateImportPending) return;
     setStateImportPending(true);
     setStateImportNote("");
+    setStateImportTone("info");
     if (checkOnly) setTokenValidated(false);
     try {
       const pastedToken = stateProvider.id === "deepseek_web" ? stateJson.trim() : "";
@@ -550,17 +553,28 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
           await wmadapterClient.importStorageState("deepseek_web", { sessionToken: pastedToken });
           setStateJson("");
           setStateProvider({ ...stateProvider, hasStorageState: true });
-          setStateImportNote("Token validated and saved. Use Test chat to run a live turn.");
+          setStateImportTone("ok");
+          setStateImportNote(
+            driverMode === "playwright"
+              ? "Token validated and saved. Use Test chat to run a live turn."
+              : "Token validated and saved encrypted. Live Test chat requires Chrome (unavailable in Simulation Mode).",
+          );
           void onRefresh();
           return;
         }
+        setStateImportTone("ok");
         setStateImportNote(result.verificationNote);
         return;
       }
       if (importCookies) {
         setStateProvider({ ...stateProvider, hasStorageState: true });
         setStateJson("");
-        setStateImportNote("Session saved. Use Test chat to try it.");
+        setStateImportTone("ok");
+        setStateImportNote(
+          driverMode === "playwright"
+            ? "Session saved. Use Test chat to try it."
+            : "Session saved encrypted. Live Test chat requires Chrome (unavailable in Simulation Mode).",
+        );
         void onRefresh();
         return;
       }
@@ -569,6 +583,7 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
       setStateJson("");
       await onRefresh();
     } catch (err) {
+      setStateImportTone("err");
       setStateImportNote(err instanceof Error ? err.message : "Failed to import session.");
     } finally {
       setStateImportPending(false);
@@ -578,6 +593,7 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
   const handleTestChat = async () => {
     if (!stateProvider || stateImportPending) return;
     setStateImportPending(true);
+    setStateImportTone("info");
     const draft = stateProvider.id === "deepseek_web" ? stateJson.trim() : "";
     setStateImportNote(
       draft ? "Saving the validated token and testing chat…" : "Testing chat with the saved session…",
@@ -590,9 +606,11 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
         void onRefresh();
       }
       const { reply } = await wmadapterClient.testProviderChat(stateProvider.id);
+      setStateImportTone("ok");
       setStateImportNote(`Live chat replied: ${reply}`);
     } catch (err) {
       const message = err instanceof Error ? err.message : "Live chat test failed.";
+      setStateImportTone("err");
       setStateImportNote(
         message === "Provider page returned HTTP 403."
           ? "Chat test stopped before sending a message. The provider blocked the browser page (HTTP 403). Use Validate token to verify the credential separately."
@@ -1089,6 +1107,7 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
                     setImportCookies(true);
                     setTokenValidated(false);
                     setStateImportNote("");
+                    setStateImportTone("info");
                     setStateProvider(provider);
                   }}
                   className="rounded border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800"
@@ -2117,10 +2136,28 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
                 {stateImportNote && (
                   <p
                     role="status"
-                    className="mt-4 rounded-md border border-slate-700 bg-[#0B101B] p-3 text-sm text-slate-200"
+                    className={`mt-4 rounded-md border p-3 text-sm ${
+                      stateImportTone === "err"
+                        ? "border-rose-500/40 bg-rose-500/10 text-rose-200"
+                        : stateImportTone === "ok"
+                          ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-200"
+                          : "border-slate-700 bg-[#0B101B] text-slate-200"
+                    }`}
                   >
                     {stateImportNote}
                   </p>
+                )}
+
+                {guide && driverMode !== "playwright" && (
+                  <div className="mt-4 flex items-start gap-2 rounded-md border border-amber-500/35 bg-amber-950/25 p-3 text-xs text-amber-200">
+                    <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
+                    <span>
+                      Running in <strong>Simulation Mode</strong> (no Chrome/Chromium binary in this
+                      container). Token validation and encrypted saving work, while live browser{" "}
+                      <strong>Test chat</strong> requires Playwright Chromium (available in Docker Compose
+                      or a local Chrome setup).
+                    </span>
+                  </div>
                 )}
 
                 <div className="mt-5 flex flex-wrap items-center justify-end gap-2 border-t border-slate-800 pt-4">
@@ -2146,7 +2183,13 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
                       type="button"
                       disabled={
                         stateImportPending ||
+                        driverMode !== "playwright" ||
                         (stateProvider.id === "deepseek_web" && Boolean(stateJson.trim()) && !tokenValidated)
+                      }
+                      title={
+                        driverMode !== "playwright"
+                          ? "Live chat testing requires Chrome (unavailable in Simulation Mode)"
+                          : undefined
                       }
                       onClick={() => void handleTestChat()}
                       className="rounded-md border border-blue-500/40 px-3 py-2 text-sm text-blue-200 disabled:opacity-50"

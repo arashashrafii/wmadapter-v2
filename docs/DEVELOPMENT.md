@@ -9,7 +9,7 @@
 ```bash
 git clone https://github.com/arashashrafii/wmadapter-v2.git
 cd wmadapter-v2
-npm ci
+npm install
 cp .env.example .env
 npm run build
 npm run start:test

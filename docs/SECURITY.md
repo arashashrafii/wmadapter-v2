@@ -1,27 +1,15 @@
 # Security Guidance
 
-## Provider account safety
+This summary covers provider account safety when operating WMAdapter v2. For the full technical security architecture, encryption model, reverse-proxy checklist, and ToS isolation controls, see:
 
-Web providers may suspend accounts after high-volume browser automation,
-repeated retries, CAPTCHA interaction, or policy-sensitive test prompts. Never
-run the full live compatibility suite against a personal or production
-account. Use a dedicated test account, keep live runs bounded, and run
-contract and negative cases against the local fixture transport.
+- [Security Policy & VPS Checklist](../SECURITY.md)
+- [Security Model & Terms of Service Isolation](security-and-tos.md)
 
-Web Model Adapter detects provider suspension pages as a terminal
-`ACCOUNT_SUSPENDED` state and disables automatic login retries. Re-authenticate
-manually or use a separate test account before attempting another live run.
+## Provider Account Safety
 
-Uninstall removes the persistent Web Model Adapter provider profile directory
-under `~/.local/share/wmadapter/profiles`, so reinstalling starts with a fresh
-browser profile and requires a new provider login. Credentials outside that
-profile are not removed automatically.
+Web providers (`tos: experimental/web`) may challenge or suspend accounts after high-volume browser automation, repeated retries, CAPTCHA loops, or policy-sensitive prompts. Never run automated browser sessions against a primary personal or production account:
 
-- Do not commit `config.yaml`, browser profiles, logs, credentials, or encryption keys.
-- Never put chatbot passwords or tokens in `config.yaml`, commands, or logs.
-- Provider usernames and passwords are not accepted, logged, or stored. Login is
-  performed manually in the isolated Google Chrome profile; only browser-managed
-  session state remains in that profile.
-- Logs redact common password, token, cookie, authorization, and credential values.
-- Both web adapters can require CAPTCHA or manual login. Tool markers are
-  allowlisted and are never executed by the bridge itself.
+- Use dedicated secondary accounts for `deepseek_web`, `qwen_web`, `z_ai_web`, and especially `ai_studio_web`.
+- Prefer `tos: safe` official API pools (`gemini_api`, `z_ai_api`, Custom OpenAI APIs) or `api-first-then-web` / `coding/safe-api` routing for routine workloads.
+- Keep `data/`, `profiles/`, `.test-state/`, and `.env` out of version control — they hold `data/.master.key`, `data/wmadapter.db`, and browser session state.
+- Never store upstream account passwords in `config.yaml`, commands, or logs. Web logins are performed interactively via the encrypted remote browser viewport or normalized session import, and `redact()` scrubs sensitive tokens from logs and `/ready` diagnostics.

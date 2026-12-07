@@ -51,7 +51,7 @@ curl http://127.0.0.1:3000/ready
 ```
 
 Persistent state is mounted into two host directories defined in `docker-compose.yml`:
-- `./data` -> `/app/data` (`store.json` + `.master.key`)
+- `./data` -> `/app/data` (`wmadapter.db` + `.master.key`)
 - `./profiles` -> `/app/profiles` (persistent Playwright Chromium `user-data-dir` per web provider)
 
 ---
@@ -158,6 +158,6 @@ Set this explicitly in **Logs & Settings -> Challenge Link Public Base URL** so 
 
 Datacenter VPS IP ranges are frequently challenged by Cloudflare or Google login checks. In **Providers & Auth**, every browser-backed provider (`deepseek_web`, `qwen_web`, `z_ai_web`, `ai_studio_web`) supports an isolated proxy configuration:
 - **Proxy URL:** `http://host:port`, `https://host:port`, or `socks5://host:port`
-- **Optional Username & Password:** Password is encrypted at rest via AES-256-GCM before storage in `data/store.json`.
+- **Optional Username & Password:** Password is encrypted at rest via AES-256-GCM before storage in `data/wmadapter.db`.
 
 > **Google AI Studio Web (`ai_studio_web`):** Disabled by default (`enabled: false`). Before enabling it on a VPS, configure a clean residential/ISP proxy and sign in with a **dedicated secondary Google account**.

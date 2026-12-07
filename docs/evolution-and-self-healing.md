@@ -9,7 +9,7 @@ WMAdapter v2 combines **goal-driven operational reflection** with **AI-assisted 
 Upstream web AI interfaces (`deepseek_web`, `qwen_web`, `z_ai_web`, `ai_studio_web`) periodically redesign buttons, CSS classes, or Angular/React wrappers. WMAdapter handles this with three cooperating layers:
 
 ### A. Data-Driven Fallback Selector Chains (`SelectorProfile`)
-Instead of hardcoded single selectors, every web provider persists an editable `SelectorProfile` in `data/store.json` (inspectable and editable in **Providers & Auth**) with ordered ARIA-first fallback chains across **7 UI slots**:
+Instead of hardcoded single selectors, every web provider persists an editable `SelectorProfile` in `data/wmadapter.db` (or `data/store.json` with `WMADAPTER_STORE=json`; inspectable and editable in **Providers & Auth**) with ordered ARIA-first fallback chains across **7 UI slots**:
 1. `promptInput`
 2. `sendButton`
 3. `modelPickerTrigger`
@@ -64,4 +64,4 @@ Run **Run Self-Reflection** manually or enable periodic analysis (`evolutionSche
   - **Never** auto-applied or executed at runtime — `approveProposal()` explicitly rejects `tier === "code_patch"`.
 
 ### Automatic Pre-Apply Snapshots & 1-Click Rollback
-Every time a Tier-1 proposal is approved (or a verified selector patch auto-applies), WMAdapter saves an `EvolutionConfigSnapshot` (capturing `settings`, `categories`, `webAntiBot`, and `webSelectorProfiles`, keeping the latest **20** snapshots) in `data/store.json`. Clicking **Rollback** in **Evolution Center** immediately restores the prior configuration state.
+Every time a Tier-1 proposal is approved (or a verified selector patch auto-applies), WMAdapter saves an `EvolutionConfigSnapshot` (capturing `settings`, `categories`, `webAntiBot`, and `webSelectorProfiles`, keeping the latest **20** snapshots) in `data/wmadapter.db`. Clicking **Rollback** in **Evolution Center** immediately restores the prior configuration state.
