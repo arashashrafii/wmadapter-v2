@@ -181,6 +181,8 @@ export function attachWebSockets(server: http.Server, ctx: AppContext): WebSocke
             type: string;
             x?: number;
             y?: number;
+            fromX?: number;
+            fromY?: number;
             deltaY?: number;
             text?: string;
             key?: string;
@@ -188,6 +190,13 @@ export function attachWebSockets(server: http.Server, ctx: AppContext): WebSocke
           };
           if (msg.type === "click" && typeof msg.x === "number" && typeof msg.y === "number") {
             await session.click(msg.x, msg.y);
+          } else if (
+            msg.type === "drag" &&
+            typeof msg.fromX === "number" && typeof msg.fromY === "number" &&
+            typeof msg.x === "number" && typeof msg.y === "number" &&
+            [msg.fromX, msg.fromY, msg.x, msg.y].every(Number.isFinite)
+          ) {
+            await session.drag?.(msg.fromX, msg.fromY, msg.x, msg.y);
           } else if (msg.type === "scroll" && typeof msg.deltaY === "number") {
             await session.scroll(msg.deltaY);
           } else if (msg.type === "type" && typeof msg.text === "string") {
@@ -203,13 +212,13 @@ export function attachWebSockets(server: http.Server, ctx: AppContext): WebSocke
             store.update((draft) => {
               draft.webProviders[providerId as WebProviderId].encryptedStorageState = encryptSecret(exported);
             });
+            await session.close();
             const resolved = gatewayRouter.challengeLinks.resolveToken(challengeToken);
             if (!resolved) {
               ws.send(JSON.stringify({ type: "error", message: "Verification link expired or used" }));
               return;
             }
             resilience.resumeProvider(providerId);
-            await gatewayRouter.discovery.discoverForProvider(providerId).catch(() => null);
             ws.send(JSON.stringify({ type: "saved", ok: true, providerId }));
           }
         } catch (err) {

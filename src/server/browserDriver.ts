@@ -72,6 +72,7 @@ export interface InteractiveBrowserSession {
   driverMode: BrowserDriverMode;
   initialNavigationMessage?: string;
   click(x: number, y: number): Promise<void>;
+  drag?(fromX: number, fromY: number, x: number, y: number): Promise<void>;
   scroll(deltaY: number): Promise<void>;
   typeText(text: string): Promise<void>;
   pressKey(key: string): Promise<void>;
@@ -847,7 +848,10 @@ export class PlaywrightDriver implements BrowserDriver {
     cfg: StoredWebProviderConfig,
     challengeSelectors: string[],
     keepTab: boolean,
-  ): Promise<{ ok: true } | { ok: false; detail: string }> {
+  ): Promise<
+    | { ok: true }
+    | { ok: false; detail: string; challengeType?: "login_wall" | "captcha" | "cloudflare" }
+  > {
     const budget = keepTab ? 15_000 : 8_000;
     const deadline = Date.now() + budget;
     let sawLogin = false;
@@ -879,7 +883,11 @@ export class PlaywrightDriver implements BrowserDriver {
     try {
       await assertNoVisibleChallenge(page, cfg.id, "promptInput", challengeSelectors);
     } catch (error) {
-      return { ok: false, detail: error instanceof Error ? error.message : "Challenge detected" };
+      return {
+        ok: false,
+        detail: error instanceof Error ? error.message : "Challenge detected",
+        challengeType: (error as { challengeType?: "captcha" | "cloudflare" })?.challengeType ?? "captcha",
+      };
     }
     return { ok: false, detail: "Provider login required" };
   }
@@ -1758,7 +1766,7 @@ export class PlaywrightDriver implements BrowserDriver {
 
         const selectors = cfg.selectorProfile.selectors;
         const guard = await this.assertProviderReady(page, cfg, selectors.challengeIndicator, keepTab);
-        if (!guard.ok) throw this.challengeError(guard.detail);
+        if (!guard.ok) throw this.challengeError(guard.detail, guard.challengeType ?? "login_wall");
 
         // The prompt carries agent context (system/tool history). Long prompts are
         // typed humanly for a stretch and pasted for the remainder, like a person
@@ -1948,10 +1956,16 @@ export class PlaywrightDriver implements BrowserDriver {
         mouse: {
           click: (x: number, y: number) => Promise<void>;
           wheel: (dx: number, dy: number) => Promise<void>;
+          move: (x: number, y: number, options?: { steps: number }) => Promise<void>;
+          down: () => Promise<void>;
+          up: () => Promise<void>;
         };
         keyboard: { type: (t: string) => Promise<void>; press: (k: string) => Promise<void> };
       };
 
+      const viewport = (page as typeof page & {
+        viewportSize(): { width: number; height: number } | null;
+      }).viewportSize();
       const cdp = await context.newCDPSession(page);
       cdp.on("Page.screencastFrame", async (payload) => {
         const sessionId = payload.sessionId as number;
@@ -1962,8 +1976,8 @@ export class PlaywrightDriver implements BrowserDriver {
           driverMode: "playwright",
           mime: "image/jpeg",
           dataBase64: data,
-          width: 1024,
-          height: 640,
+          width: viewport?.width ?? 1024,
+          height: viewport?.height ?? 640,
           url: page.url(),
           title,
           challengeCleared: false,
@@ -1992,6 +2006,15 @@ export class PlaywrightDriver implements BrowserDriver {
         initialNavigationMessage,
         async click(x: number, y: number) {
           await page.mouse.click(x, y);
+        },
+        async drag(fromX: number, fromY: number, x: number, y: number) {
+          await page.mouse.move(fromX, fromY);
+          await page.mouse.down();
+          try {
+            await page.mouse.move(x, y, { steps: 12 });
+          } finally {
+            await page.mouse.up();
+          }
         },
         async scroll(deltaY: number) {
           await page.mouse.wheel(0, deltaY);

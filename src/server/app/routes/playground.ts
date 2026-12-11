@@ -106,14 +106,24 @@ export function registerPlaygroundRoutes(app: Express, ctx: AppContext): void {
       enableTestTool?: boolean;
       taskHeader?: string;
       conversationId?: string;
+      qwenTest?: boolean;
       simulateChallenge?: boolean;
       simulateDomDrift?: boolean;
     };
-    const model = String(body.model ?? "auto/smart");
-    const prompt = String(body.prompt ?? "").trim();
+    const qwenTest = body.qwenTest === true;
+    const qwen = store.get().webProviders.qwen_web;
+    const simulateChallenge = Boolean(body.simulateChallenge);
+    if (qwenTest) {
+      if (!qwen.enabled) throw new HttpError(409, "Enable Qwen before testing chat.");
+      if (!simulateChallenge && gatewayRouter.getBrowserDriver().mode !== "playwright") {
+        throw new HttpError(503, "Live chat testing requires Chrome.");
+      }
+    }
+    const model = qwenTest ? `qwen_web/${qwen.models[0] ?? "qwen-chat"}` : String(body.model ?? "auto/smart");
+    const prompt = qwenTest ? "Reply with OK." : String(body.prompt ?? "").trim();
     if (!prompt) throw new HttpError(400, "Prompt is required");
 
-    const tools = body.enableTestTool
+    const tools = !qwenTest && body.enableTestTool
       ? [
           {
             type: "function",
@@ -164,7 +174,8 @@ export function registerPlaygroundRoutes(app: Express, ctx: AppContext): void {
         conversationId: body.conversationId || `playground:${Date.now()}`,
         taskHeader: body.taskHeader || null,
         requestOriginUrl: resolveRequestOrigin(req),
-        simulateChallenge: Boolean(body.simulateChallenge),
+        simulateChallenge,
+        requireLiveWeb: qwenTest && !simulateChallenge,
         simulateDomDrift: Boolean(body.simulateDomDrift),
         onDomDrift: (report) => {
           writeEvent("dom_drift", report);

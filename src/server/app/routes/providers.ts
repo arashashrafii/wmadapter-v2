@@ -1,5 +1,4 @@
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 
 import type { Express } from "express";
@@ -547,10 +546,9 @@ export function registerProviderRoutes(app: Express, ctx: AppContext): void {
       const driver = gatewayRouter.getBrowserDriver();
       if (driver.mode !== "playwright")
         throw new HttpError(503, "Live checking requires Chrome. No session was saved.");
-      const profileDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "wmadapter-session-check-"));
       try {
         await driver.infer(
-          { ...wp, profileDir, encryptedStorageState },
+          { ...wp, encryptedStorageState },
           wp.models[0] ?? wp.id,
           [{ role: "user", content: "Reply with OK." }],
           null,
@@ -562,6 +560,23 @@ export function registerProviderRoutes(app: Express, ctx: AppContext): void {
         });
       } catch (error) {
         const message = error instanceof Error ? error.message : "";
+        const failedChallenge = (driver as PlaywrightDriver).failedChallenge;
+        if (failedChallenge) {
+          const challenge = gatewayRouter.challengeLinks.createChallengeSession({
+            providerId,
+            providerName: wp.name,
+            jobId: `cookie-check-${Date.now()}`,
+            challengeType: failedChallenge.type,
+            driverMode: driver.mode,
+            originBaseUrl: `${req.protocol}://${req.get("host")}`,
+          });
+          const challengeError = new HttpError(
+            409,
+            `${failedChallenge.detail} Complete human verification and validate cookies again.`,
+          );
+          challengeError.challengeUrl = challenge.challengeUrl;
+          throw challengeError;
+        }
         const detail =
           /^(Provider page returned HTTP \d+\.|Provider login required|The provider page timed out in Chrome\.|Could not open the provider page in Chrome\.)$/.test(
             message,
@@ -569,8 +584,6 @@ export function registerProviderRoutes(app: Express, ctx: AppContext): void {
             ? message
             : "The provider did not complete the live chat test.";
         throw new HttpError(409, `${detail} No session was saved.`);
-      } finally {
-        await fs.promises.rm(profileDir, { recursive: true, force: true }).catch(() => {});
       }
       return;
     }

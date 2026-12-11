@@ -14,6 +14,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Provider cookie validation reuses the persistent browser profile so it shares the provider tab with chat tests. Human verification links open a separate browser tab, and Qwen CAPTCHA checks retain their correct challenge type. Test mode launches headed Chromium when a display is available.
+
+- Qwen Test chat streams a human verification link and resumes the same test after confirmation. The verification viewport accepts manual drag gestures.
+
 - Web browser responses receive at most one safe repair after a confirmed
   submission when a post-tool answer is empty or the tool protocol is invalid.
   Challenges, login walls, rate limits, cancellations and uncertain submissions

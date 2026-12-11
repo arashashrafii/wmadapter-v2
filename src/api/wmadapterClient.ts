@@ -652,14 +652,20 @@ export class WMAdapterClient {
 
     if (!res.ok) {
       let msg = res.statusText;
+      let challengeUrl: string | undefined;
       try {
-        const err = (await res.json()) as { error?: { message?: string }; message?: string };
+        const err = (await res.json()) as { error?: { message?: string }; message?: string; challengeUrl?: string };
         msg = err.error?.message || err.message || msg;
+        challengeUrl = err.challengeUrl;
       } catch {
-        const txt = await res.text().catch(() => "");
-        if (txt) msg = txt;
+        if (msg === res.statusText) {
+          const txt = await res.text().catch(() => "");
+          if (txt) msg = txt;
+        }
       }
-      throw new Error(msg);
+      const failure = new Error(msg) as Error & { challengeUrl?: string };
+      failure.challengeUrl = challengeUrl;
+      throw failure;
     }
 
     return (await res.json()) as T;
@@ -1000,6 +1006,7 @@ export class WMAdapterClient {
       conversationId?: string;
       simulateChallenge?: boolean;
       simulateDomDrift?: boolean;
+      qwenTest?: boolean;
     },
     handlers: {
       onChallengeLink?: (info: ChallengeLinkStreamNotice) => void;

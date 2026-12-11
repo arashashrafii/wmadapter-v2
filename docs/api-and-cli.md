@@ -81,7 +81,7 @@ Supported `POST /admin/providers/:id/action` values for `action`:
 | `GET /admin/backup` | Exports the store snapshot as JSON (secrets remain encrypted unless exported/handled per store schema) |
 | `POST /admin/restore` | Restores a previously exported JSON backup |
 | `POST /admin/playground/chat` | Executes a non-streaming playground chat turn through the gateway router |
-| `POST /admin/playground/chat/stream` | Executes a streaming SSE playground turn emitting `challenge_link`, `dom_drift`, `result`, and `done` events |
+| `POST /admin/playground/chat/stream` | Executes a streaming SSE turn emitting `challenge_link`, `dom_drift`, `result`, and `done` events. With `qwenTest: true`, runs the fixed Qwen chat probe and holds it for human verification when needed. |
 
 ---
 
