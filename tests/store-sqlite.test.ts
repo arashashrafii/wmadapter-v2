@@ -4,9 +4,99 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { encryptSecret } from "../src/server/crypto";
+import { decryptSecret, encryptSecret } from "../src/server/crypto";
 import { createStoreRepository, SqlitePersistenceBackend } from "../src/server/sqliteStore";
-import { FileStoreRepository, hydrateStoreData } from "../src/server/store";
+import { applyProviderEnvironment, FileStoreRepository, hydrateStoreData } from "../src/server/store";
+
+test("provider environment profile overrides stored credentials and encrypts imported secrets", (t) => {
+  const names = [
+    "WMADAPTER_PROVIDER_CONFIG_SOURCE",
+    "WMADAPTER_GEMINI_API_KEYS",
+    "WMADAPTER_ZAI_API_KEYS",
+    "WMADAPTER_CUSTOM_API_PROVIDERS",
+    "WMADAPTER_DEEPSEEK_WEB_ENABLED",
+    "WMADAPTER_DEEPSEEK_WEB_STORAGE_STATE",
+    "WMADAPTER_QWEN_WEB_ENABLED",
+  ];
+  const previous = Object.fromEntries(names.map((name) => [name, process.env[name]]));
+  t.after(() => {
+    for (const name of names) {
+      const value = previous[name];
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  });
+  process.env.WMADAPTER_PROVIDER_CONFIG_SOURCE = "env";
+  process.env.WMADAPTER_GEMINI_API_KEYS = '[{"projectLabel":"env-project","apiKey":"gemini-secret"}]';
+  process.env.WMADAPTER_ZAI_API_KEYS = "[]";
+  process.env.WMADAPTER_CUSTOM_API_PROVIDERS =
+    '[{"id":"custom","baseUrl":"https://api.example/v1","apiKey":"custom-secret","models":["model-a"],"proxyUrl":"http://proxy.example:8080","proxyUsername":"proxy-user","proxyPassword":"proxy-secret"}]';
+  process.env.WMADAPTER_DEEPSEEK_WEB_ENABLED = "true";
+  process.env.WMADAPTER_DEEPSEEK_WEB_STORAGE_STATE =
+    '{"cookies":[{"name":"sid","value":"web-secret"}],"origins":[]}';
+  process.env.WMADAPTER_QWEN_WEB_ENABLED = "false";
+
+  const stored = hydrateStoreData({
+    geminiPool: {
+      keys: [
+        {
+          id: "db",
+          projectLabel: "db",
+          encryptedKey: encryptSecret("db-secret"),
+          maskedKey: "db",
+          status: "ACTIVE",
+          rpmUsed: 0,
+          rpmLimit: 15,
+          rpdUsed: 0,
+          rpdLimit: 100,
+          cooldownUntilMs: 0,
+          assignedModels: [],
+          lastUsedAt: "",
+        },
+      ],
+    } as never,
+    webProviders: { deepseek_web: { encryptedStorageState: encryptSecret('{"cookies":[]}') } } as never,
+  });
+  const configured = applyProviderEnvironment(stored);
+  assert.equal(configured.geminiPool.keys.length, 1);
+  assert.equal(decryptSecret(configured.geminiPool.keys[0].encryptedKey), "gemini-secret");
+  assert.deepEqual(configured.zaiPool.keys, []);
+  assert.equal(configured.customApis[0].maskedKey, "custom...cret");
+  assert.equal(decryptSecret(configured.customApis[0].encryptedApiKey), "custom-secret");
+  assert.equal(configured.customApis[0].proxy?.url, "http://proxy.example:8080");
+  assert.equal(decryptSecret(configured.customApis[0].proxy?.encryptedPassword), "proxy-secret");
+  assert.equal(configured.webProviders.deepseek_web.enabled, true);
+  assert.equal(
+    decryptSecret(configured.webProviders.deepseek_web.encryptedStorageState),
+    process.env.WMADAPTER_DEEPSEEK_WEB_STORAGE_STATE,
+  );
+  assert.equal(configured.webProviders.qwen_web.enabled, false);
+});
+
+test("environment provider credentials are not written to the store", (t) => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "wmadapter-env-profile-"));
+  const names = ["WMADAPTER_DATA_DIR", "WMADAPTER_PROVIDER_CONFIG_SOURCE", "WMADAPTER_GEMINI_API_KEYS"];
+  const previous = Object.fromEntries(names.map((name) => [name, process.env[name]]));
+  t.after(() => {
+    for (const name of names) {
+      const value = previous[name];
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  });
+  process.env.WMADAPTER_DATA_DIR = dataDir;
+  process.env.WMADAPTER_PROVIDER_CONFIG_SOURCE = "env";
+  process.env.WMADAPTER_GEMINI_API_KEYS = '[{"apiKey":"environment-only-key"}]';
+  const repo = new FileStoreRepository("store.json");
+  repo.update((draft) => {
+    draft.settings.streamWatchdogSeconds = 123;
+  });
+  assert.equal(decryptSecret(repo.get().geminiPool.keys[0].encryptedKey), "environment-only-key");
+  const persisted = JSON.parse(fs.readFileSync(path.join(dataDir, "store.json"), "utf8"));
+  assert.deepEqual(persisted.geminiPool.keys, []);
+  assert.equal(JSON.stringify(persisted).includes("environment-only-key"), false);
+});
 
 /** Node < 22.5 has no `node:sqlite`; the gateway falls back to the JSON store. */
 const sqliteAvailable = (() => {

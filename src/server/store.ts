@@ -1310,6 +1310,144 @@ export function hydrateStoreData(parsed: Partial<WMAdapterStoreData>): WMAdapter
   };
 }
 
+/** Apply the temporary environment-backed provider profile after store hydration. */
+export function applyProviderEnvironment(data: WMAdapterStoreData): WMAdapterStoreData {
+  if (process.env.WMADAPTER_PROVIDER_CONFIG_SOURCE?.trim().toLowerCase() !== "env") return data;
+  const readJson = <T>(name: string, fallback: T): T => {
+    const raw = process.env[name]?.trim();
+    if (!raw) return fallback;
+    try {
+      return JSON.parse(raw) as T;
+    } catch {
+      throw new Error(`Invalid JSON in ${name}`);
+    }
+  };
+  const flag = (name: string, fallback: boolean): boolean => {
+    const value = process.env[name]?.trim().toLowerCase();
+    if (!value) return fallback;
+    if (["1", "true", "yes", "on"].includes(value)) return true;
+    if (["0", "false", "no", "off"].includes(value)) return false;
+    throw new Error(`Expected a boolean value for ${name}`);
+  };
+  const list = (name: string, fallback: string[]): string[] => {
+    const value = process.env[name]?.trim();
+    return value
+      ? value
+          .split(",")
+          .map((item) => item.trim())
+          .filter(Boolean)
+      : fallback;
+  };
+  const proxy = (prefix: string): StoredProxyConfig => {
+    const url = process.env[`${prefix}_PROXY_URL`]?.trim() ?? "";
+    const password = process.env[`${prefix}_PROXY_PASSWORD`]?.trim() ?? "";
+    return {
+      enabled: Boolean(url),
+      url,
+      username: process.env[`${prefix}_PROXY_USERNAME`]?.trim() ?? "",
+      encryptedPassword: password ? encryptSecret(password) : "",
+    };
+  };
+  const apiKeys = (name: string, label: string, defaultModels: string[]) => {
+    const entries = readJson<
+      Array<{
+        projectLabel?: string;
+        apiKey: string;
+        rpmLimit?: number;
+        rpdLimit?: number;
+        models?: string[];
+      }>
+    >(name, []);
+    return entries
+      .filter((entry) => typeof entry.apiKey === "string" && entry.apiKey.trim())
+      .map((entry) => ({
+        ...buildMaskedKeyRecord(
+          entry.projectLabel ?? label,
+          entry.apiKey,
+          entry.rpmLimit ?? 15,
+          entry.rpdLimit ?? 1500,
+          entry.models ?? defaultModels,
+        ),
+        status: "ACTIVE" as const,
+      }));
+  };
+
+  data.geminiPool = {
+    ...data.geminiPool,
+    enabled: flag("WMADAPTER_GEMINI_ENABLED", true),
+    keys: apiKeys("WMADAPTER_GEMINI_API_KEYS", "gemini-free-project", [
+      "gemini-4-hydrogen",
+      "gemini-3.8-flash",
+      "gemini-3.6-flash",
+    ]),
+    proxy: proxy("WMADAPTER_GEMINI"),
+  };
+  data.zaiPool = {
+    ...data.zaiPool,
+    enabled: flag("WMADAPTER_ZAI_API_ENABLED", true),
+    keys: apiKeys("WMADAPTER_ZAI_API_KEYS", "zai-free-project", ["glm-4.7-flash"]),
+    proxy: proxy("WMADAPTER_ZAI_API"),
+  };
+
+  const custom = readJson<
+    Array<{
+      id: string;
+      name: string;
+      baseUrl: string;
+      apiKey: string;
+      models?: string[];
+      enabled?: boolean;
+      proxyUrl?: string;
+      proxyUsername?: string;
+      proxyPassword?: string;
+    }>
+  >("WMADAPTER_CUSTOM_API_PROVIDERS", []);
+  data.customApis = custom
+    .filter((api) => api.id && api.baseUrl && api.apiKey)
+    .map((api) => ({
+      id: api.id,
+      name: api.name || api.id,
+      baseUrl: api.baseUrl,
+      encryptedApiKey: encryptSecret(api.apiKey),
+      maskedKey: maskSecret(api.apiKey),
+      models: api.models ?? [],
+      enabled: api.enabled ?? true,
+      requestsToday: 0,
+      avgLatencyMs: 0,
+      proxy: {
+        enabled: Boolean(api.proxyUrl?.trim()),
+        url: api.proxyUrl?.trim() ?? "",
+        username: api.proxyUsername?.trim() ?? "",
+        encryptedPassword: api.proxyPassword ? encryptSecret(api.proxyPassword) : "",
+      },
+    }));
+
+  const webEnv: Record<WebProviderId, { prefix: string; enabledName: string }> = {
+    deepseek_web: { prefix: "WMADAPTER_DEEPSEEK_WEB", enabledName: "WMADAPTER_DEEPSEEK_WEB_ENABLED" },
+    qwen_web: { prefix: "WMADAPTER_QWEN_WEB", enabledName: "WMADAPTER_QWEN_WEB_ENABLED" },
+    ai_studio_web: { prefix: "WMADAPTER_AI_STUDIO_WEB", enabledName: "WMADAPTER_AI_STUDIO_WEB_ENABLED" },
+    z_ai_web: { prefix: "WMADAPTER_ZAI_WEB", enabledName: "WMADAPTER_ZAI_WEB_ENABLED" },
+  };
+  for (const id of WEB_PROVIDER_IDS) {
+    const { prefix, enabledName } = webEnv[id];
+    const provider = data.webProviders[id];
+    const state = process.env[`${prefix}_STORAGE_STATE`]?.trim() ?? "";
+    if (state) {
+      try {
+        JSON.parse(state);
+      } catch {
+        throw new Error(`Invalid JSON in ${prefix}_STORAGE_STATE`);
+      }
+    }
+    provider.enabled = flag(enabledName, false);
+    provider.encryptedStorageState = state ? encryptSecret(state) : "";
+    provider.loginUrl = process.env[`${prefix}_LOGIN_URL`]?.trim() || provider.loginUrl;
+    provider.models = list(`${prefix}_MODELS`, provider.models);
+    provider.proxy = proxy(prefix);
+  }
+  return data;
+}
+
 export class FileStoreRepository implements StoreRepository {
   private readonly filePath: string;
   private readonly backend?: StorePersistenceBackend;
@@ -1338,22 +1476,36 @@ export class FileStoreRepository implements StoreRepository {
       }
     }
     if (parsed && parsed.version === 2) {
-      return hydrateStoreData(parsed);
+      return applyProviderEnvironment(hydrateStoreData(parsed));
     }
     const fresh = createInitialStore();
     this.atomicWrite(fresh);
-    return fresh;
+    return applyProviderEnvironment(fresh);
   }
 
   private atomicWrite(next: WMAdapterStoreData): void {
+    const persisted = structuredClone(next);
+    if (process.env.WMADAPTER_PROVIDER_CONFIG_SOURCE?.trim().toLowerCase() === "env") {
+      // Credentials belong to the environment profile while that source is active.
+      // Keep normal runtime state writable without mirroring those secrets into SQLite/JSON.
+      persisted.geminiPool.keys = [];
+      persisted.geminiPool.proxy = emptyProxyConfig();
+      persisted.zaiPool.keys = [];
+      persisted.zaiPool.proxy = emptyProxyConfig();
+      persisted.customApis = [];
+      for (const id of WEB_PROVIDER_IDS) {
+        persisted.webProviders[id].encryptedStorageState = "";
+        persisted.webProviders[id].proxy = emptyProxyConfig();
+      }
+    }
     if (this.backend) {
-      this.backend.save(next);
+      this.backend.save(persisted);
       return;
     }
     const tmpPath = `${this.filePath}.${process.pid}.${Date.now()}.tmp`;
     const handle = fs.openSync(tmpPath, "w", 0o600);
     try {
-      fs.writeSync(handle, JSON.stringify(next, null, 2));
+      fs.writeSync(handle, JSON.stringify(persisted, null, 2));
       // Rename is atomic, but without fsync the target can survive a power loss
       // with truncated content. Flush the temp file and the directory entry.
       fs.fsyncSync(handle);
