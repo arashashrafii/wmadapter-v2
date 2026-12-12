@@ -14,6 +14,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Optional rolling 60-second cap per web provider (`antiBot.maxRequestsPerMinute`,
+  off by default). It counts submitted prompts, including repairs and admin live
+  checks. A full window returns HTTP 429 with `Retry-After`, or moves on to the
+  next route candidate. Cancelled jobs are not submitted. API-key providers are
+  not affected.
+
 - Temporary environment-backed provider profiles: `.env` can configure Gemini/Z.ai key pools, custom OpenAI-compatible APIs, all four web providers, their models and proxies. Environment mode clears provider credentials loaded from the store when a variable is empty; `.env.example` lists the complete profile.
 
 - Provider cookie validation reuses the persistent browser profile so it shares the provider tab with chat tests. Human verification links open a separate browser tab, and Qwen CAPTCHA checks retain their correct challenge type. Test mode launches headed Chromium when a display is available.

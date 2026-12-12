@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type { ChatMessage, ProviderResult, StructuredOutputSpec, ToolCall } from "../contract";
+import { DispatchRefusedError } from "./resilience/dispatchWindow";
 import {
   type AnchorInfo,
   attachResponseInterceptor,
@@ -89,6 +90,12 @@ export interface BrowserHealthResult {
   latencyMs: number;
 }
 
+export interface InferOptions {
+  promptText?: string;
+  /** Called right before the prompt is submitted; throwing stops the submission. */
+  onDispatch?: () => void;
+}
+
 export interface BrowserDriver {
   /** Closes any warm browser session (graceful shutdown). */
   shutdown?(): Promise<void>;
@@ -108,7 +115,7 @@ export interface BrowserDriver {
     structuredOutput: StructuredOutputSpec | null,
     requireLive?: boolean,
     keepTab?: boolean,
-    options?: { promptText?: string },
+    options?: InferOptions,
   ): Promise<ProviderResult>;
   generateImage(cfg: StoredWebProviderConfig, prompt: string): Promise<{ buffer: Buffer; mimeType: string }>;
   openInteractiveStream(
@@ -255,7 +262,11 @@ export class SimulatedBrowserDriver implements BrowserDriver {
     model: string,
     messages: ChatMessage[],
     structuredOutput: StructuredOutputSpec | null,
+    _requireLive?: boolean,
+    _keepTab?: boolean,
+    options: InferOptions = {},
   ): Promise<ProviderResult> {
+    options.onDispatch?.();
     await new Promise((r) => setTimeout(r, 180));
 
     if (
@@ -1652,14 +1663,24 @@ export class PlaywrightDriver implements BrowserDriver {
     structuredOutput: StructuredOutputSpec | null,
     requireLive = false,
     keepTab = false,
-    options: { promptText?: string } = {},
+    options: InferOptions = {},
   ): Promise<ProviderResult> {
+    // One infer call is one submission, even if it later uses the fallback.
+    let dispatched = false;
+    const turnOptions: InferOptions = {
+      ...options,
+      onDispatch: () => {
+        if (dispatched) return;
+        options.onDispatch?.();
+        dispatched = true;
+      },
+    };
     this.lastDomDrift = null;
     this.failedChallenge = null;
     const previous = this.chatTurns.get(cfg.profileDir) ?? Promise.resolve();
     const turn = previous
       .catch(() => {})
-      .then(() => this.runChatTurn(cfg, model, messages, structuredOutput, requireLive, keepTab, options));
+      .then(() => this.runChatTurn(cfg, model, messages, structuredOutput, requireLive, keepTab, turnOptions));
     this.chatTurns.set(cfg.profileDir, turn);
     try {
       return await turn;
@@ -1675,12 +1696,12 @@ export class PlaywrightDriver implements BrowserDriver {
     structuredOutput: StructuredOutputSpec | null,
     requireLive = false,
     keepTab = false,
-    options: { promptText?: string } = {},
+    options: InferOptions = {},
   ): Promise<ProviderResult> {
     const pw = await this.loadPlaywright();
     if (!pw) {
       if (requireLive) throw new Error("Chrome is unavailable.");
-      return this.fallback.infer(cfg, model, messages, structuredOutput);
+      return this.fallback.infer(cfg, model, messages, structuredOutput, false, false, options);
     }
 
     try {
@@ -1761,7 +1782,7 @@ export class PlaywrightDriver implements BrowserDriver {
 
       try {
         if (cfg.id === "ai_studio_web") {
-          return await this.aiStudioAdapter.inferOnPlaywrightPage(page, cfg, model, messages);
+          return await this.aiStudioAdapter.inferOnPlaywrightPage(page, cfg, model, messages, options.onDispatch);
         }
 
         const selectors = cfg.selectorProfile.selectors;
@@ -1821,6 +1842,7 @@ export class PlaywrightDriver implements BrowserDriver {
           // A person takes a breath before sending; DeepSeek disables the send
           // control until the composer's change handler has run.
           await humanPause(pacing, 320, 1250);
+          options.onDispatch?.();
           tap.markSubmission();
           const sendAnchor = await this.pressSendLikeHuman(
             humanPage,
@@ -1894,7 +1916,7 @@ export class PlaywrightDriver implements BrowserDriver {
         // the remote login viewport can open it.
         await this.closeSession(cfg.profileDir).catch(() => {});
       }
-      if (requireLive) throw err;
+      if (requireLive || err instanceof DispatchRefusedError) throw err;
       if (
         err instanceof Error &&
         (err.name === "DomDriftError" || Boolean((err as { challengeType?: string }).challengeType))
@@ -1904,7 +1926,7 @@ export class PlaywrightDriver implements BrowserDriver {
       // Fall back to simulated turn only when Playwright Chromium cannot run in sandbox
     }
     if (requireLive) throw new Error("The provider did not return a chat response.");
-    return this.fallback.infer(cfg, model, messages, structuredOutput);
+    return this.fallback.infer(cfg, model, messages, structuredOutput, false, false, options);
   }
 
   async generateImage(

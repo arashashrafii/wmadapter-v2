@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import type { ChatMessage, ChatRequest, ProviderResult, StructuredOutputSpec, ToolCall } from "../contract";
 import { decryptSecret, isValidOutboundEndpoint } from "./crypto";
 import { defaultOutboundClient, type OutboundClient } from "./outbound";
+import { DispatchRefusedError, ProviderCapacityError } from "./resilience/dispatchWindow";
 import { DomDriftError, type ResilienceManager } from "./resilience";
 import { HttpError } from "../validation";
 import {
@@ -654,6 +655,12 @@ export function buildWebProviderInferenceWrapper(
   repair?: () => Promise<ProviderResult>,
   repairAfterToolResult = false,
 ): Promise<ProviderResult> {
+  // Reject before queueing: a full window should not grow the queue.
+  try {
+    resilience.dispatchWindow.assertCapacity(cfg.id, cfg.antiBot.maxRequestsPerMinute);
+  } catch (err) {
+    return Promise.reject(err);
+  }
   return resilience.enqueueWebTurn(cfg.id, cfg.antiBot, async () => {
     const started = Date.now();
     try {
@@ -663,7 +670,12 @@ export function buildWebProviderInferenceWrapper(
       const repairable = result.submissionConfirmed === true && Boolean(repair) &&
         ((repairAfterToolResult && !result.content?.trim()) || protocol?.status === "unresolved_marker");
       if (repairable && repair) {
-        const repaired = await repair();
+        const repaired = await repair().catch((err) => {
+          // The first prompt was already submitted, so the router must not
+          // replay the request on another provider: drop the capacity type.
+          if (err instanceof ProviderCapacityError) throw new HttpError(429, err.message, err.headers);
+          throw err;
+        });
         const repairedStatus = repaired.content == null ? null : extractToolCallStatus(repaired.content, tools);
         if (!repaired.content?.trim() || repairedStatus?.status !== "ordinary_text" || repaired.tool_calls?.length) {
           throw new HttpError(502, "Web response remained invalid after one safe repair.");
@@ -696,6 +708,11 @@ export function buildWebProviderInferenceWrapper(
       }
       return result;
     } catch (err) {
+      // A refused dispatch says nothing about provider health.
+      if (err instanceof DispatchRefusedError || (err instanceof HttpError && err.statusCode === 429)) {
+        resilience.releaseHalfOpenProbe(cfg.id);
+        throw err;
+      }
       const challengeType = (err as { challengeType?: string } | null)?.challengeType;
       if (err instanceof DomDriftError) {
         resilience.markDomDrift(cfg.id, err.message);

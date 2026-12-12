@@ -105,6 +105,8 @@ export interface StoredAntiBotConfig {
   maxJitterMs: number;
   maxConsecutiveTurns: number;
   turnCooldownSeconds: number;
+  /** Rolling 60-second cap on submitted web prompts. 0 or unset: no cap. */
+  maxRequestsPerMinute?: number;
 }
 
 export type SelectorSlotKey =
