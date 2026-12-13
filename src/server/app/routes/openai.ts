@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import type { Express, Request, Response } from "express";
 
 import type { AppContext } from "../context";
@@ -152,6 +153,7 @@ export function registerOpenAIRoutes(app: Express, ctx: AppContext): void {
             chat: { ...payload, model },
             structuredOutput,
             conversationId,
+            tabConversationId: payload.conversation_id?.trim() || undefined,
             taskHeader,
             requestOriginUrl,
             simulateChallenge,
@@ -184,6 +186,9 @@ export function registerOpenAIRoutes(app: Express, ctx: AppContext): void {
     if (job.done && job.error !== undefined) {
       if (job.error instanceof ChallengeHoldExpiredError) {
         throw new HttpError(job.error.httpStatus, job.error.message);
+      }
+      if (job.error instanceof HttpError) {
+        throw new HttpError(job.error.statusCode, job.error.message, job.error.headers);
       }
       throw new HttpError(503, job.error instanceof Error ? job.error.message : "provider_unavailable");
     }
@@ -239,10 +244,13 @@ export function registerOpenAIRoutes(app: Express, ctx: AppContext): void {
         clearInterval(heartbeat);
         clearInterval(sseCommentKeepalive);
         if (watchdogTimer) clearTimeout(watchdogTimer);
-        const delta =
-          exec.result.tool_calls && exec.result.tool_calls.length > 0
-            ? { tool_calls: exec.result.tool_calls.map((call, index) => ({ index, ...call })) }
-            : { content: exec.result.content ?? "" };
+        const hasToolCalls = Boolean(exec.result.tool_calls && exec.result.tool_calls.length > 0);
+        const delta = hasToolCalls
+          ? {
+              ...(exec.result.content ? { content: exec.result.content } : {}),
+              tool_calls: exec.result.tool_calls!.map((call, index) => ({ index, ...call })),
+            }
+          : { content: exec.result.content ?? "" };
         res.write(sse(makeChunk(delta)));
         res.write(sse(makeChunk({}, exec.result.finish_reason)));
         if (payload.stream_options && payload.stream_options.include_usage) {
@@ -384,6 +392,7 @@ export function registerOpenAIRoutes(app: Express, ctx: AppContext): void {
       chat: { model, messages: [{ role: "user", content: body.input }], stream: false },
       structuredOutput: null,
       conversationId,
+      tabConversationId: conversationId,
       taskHeader,
     });
     responseState.remember(exec.jobId, conversationId);

@@ -1,7 +1,16 @@
 import crypto from "node:crypto";
 import type { ChatMessage, ChatRequest, ProviderResult, StructuredOutputSpec, ToolCall } from "../contract";
 import { decryptSecret, isValidOutboundEndpoint } from "./crypto";
+import { defaultOutboundClient, type OutboundClient } from "./outbound";
 import { DomDriftError, type ResilienceManager } from "./resilience";
+import { HttpError } from "../validation";
+import {
+  extractToolCallStatus,
+  extractToolCalls,
+  normalizeVisibleText,
+  toOpenAIToolCall,
+  type ToolSchemaEntry,
+} from "./providers/webProtocol";
 import type {
   StoreRepository,
   StoredCustomApiProvider,
@@ -9,14 +18,13 @@ import type {
   StoredWebProviderConfig,
 } from "./store";
 
-export type ClientId = "OpenCode" | "OpenClaw" | "DSH" | "Hermes" | "Pi" | "OMP" | "TestConsole" | "API";
+export type ClientId = "OpenCode" | "DSH" | "Hermes" | "Pi" | "OMP" | "TestConsole" | "API";
 
 export function detectClientFromHeaders(headers: Record<string, string | string[] | undefined>): ClientId {
   const explicit = String(headers["x-wmadapter-client"] ?? "").toLowerCase();
   const ua = String(headers["user-agent"] ?? "").toLowerCase();
   const combined = `${explicit} ${ua}`;
   if (combined.includes("opencode")) return "OpenCode";
-  if (combined.includes("openclaw")) return "OpenClaw";
   if (combined.includes("dsh")) return "DSH";
   if (combined.includes("hermes")) return "Hermes";
   if (combined.includes("omp")) return "OMP";
@@ -37,17 +45,17 @@ export function applyClientContextBudget(
   messages: ChatMessage[],
   client: ClientId,
   store: StoreRepository,
+  overrides: { budgetChars?: number } = {},
 ): { messages: ChatMessage[]; promptChars: number; budgetChars: number | null; truncatedChars: number } {
   const budgets = store.get().settings.contextBudgets;
   const budgetMap: Partial<Record<ClientId, number>> = {
     OpenCode: budgets.opencode,
-    OpenClaw: budgets.openclaw,
     DSH: budgets.dsh,
     Hermes: budgets.hermes,
     Pi: budgets.pi,
     OMP: budgets.omp,
   };
-  const budgetChars = budgetMap[client] ?? null;
+  const budgetChars = overrides.budgetChars ?? budgetMap[client] ?? null;
   const totalChars = messages.reduce((sum, m) => sum + messageChars(m), 0);
 
   if (!budgetChars || totalChars <= budgetChars || messages.length <= 2) {
@@ -80,54 +88,25 @@ export function applyClientContextBudget(
   };
 }
 
+const NATIVE_ONLY_TOOL = /^(generate_image|generate_video|image_generation|video_generation)$/i;
+
 /**
- * Injects structured JSON tool-calling instructions for browser-backed providers
- * that lack native OpenAI tool_calls protocol support.
+ * Drops tools a web console cannot call (image/video generators). Their schemas
+ * only bloat the prompt and make the request look like an automation harness.
  */
-export function injectWebToolBridge(chat: ChatRequest, promptSuffix?: string): ChatRequest {
-  const tools = chat.tools;
-  if (!tools || tools.length === 0 || chat.tool_choice === "none") {
-    return chat;
-  }
-  const suffix = promptSuffix?.trim() ? `\n${promptSuffix.trim()}` : "";
-  const instruction =
-    `You may invoke one of the declared tools by responding ONLY with <tool_call>{"name":"...","arguments":{...}}</tool_call>.${suffix}\n` +
-    `<wmadapter_tools>${JSON.stringify(tools)}</wmadapter_tools>`;
-
-  const hasSystem = chat.messages.some((m) => m.role === "system");
-  const nextMessages: ChatMessage[] = hasSystem
-    ? chat.messages.map((m, idx) =>
-        idx === chat.messages.findIndex((x) => x.role === "system")
-          ? { ...m, content: `${typeof m.content === "string" ? m.content : ""}\n\n${instruction}` }
-          : m,
-      )
-    : [{ role: "system", content: instruction }, ...chat.messages];
-
-  return { ...chat, messages: nextMessages };
+export function stripNativeOnlyTools<T extends { function?: { name?: string } }>(tools: T[]): T[] {
+  return tools.filter((tool) => !NATIVE_ONLY_TOOL.test(tool.function?.name ?? ""));
 }
 
-export function extractToolCallsFromText(text: string): ToolCall[] | null {
-  const match = /<tool_call>\s*([\s\S]*?)\s*<\/tool_call>/i.exec(text);
-  if (!match) return null;
-  try {
-    const parsed = JSON.parse(match[1]) as { name?: string; arguments?: unknown };
-    if (!parsed.name) return null;
-    return [
-      {
-        id: `call_${crypto.randomUUID().replace(/-/g, "").slice(0, 14)}`,
-        type: "function",
-        function: {
-          name: parsed.name,
-          arguments:
-            typeof parsed.arguments === "string"
-              ? parsed.arguments
-              : JSON.stringify(parsed.arguments ?? {}),
-        },
-      },
-    ];
-  } catch {
-    return null;
-  }
+/**
+ * Extracts tool calls from a web answer using the full protocol port
+ * (`webProtocol.ts`): `<tool_call>`, DeepSeek tokens, DSML, Action/Action Input,
+ * standalone fenced JSON.
+ */
+export function extractToolCallsFromText(text: string, tools?: unknown[]): ToolCall[] | null {
+  const { calls } = extractToolCalls(text, tools as ToolSchemaEntry[] | undefined);
+  if (!calls.length) return null;
+  return calls.map((call) => toOpenAIToolCall(call));
 }
 
 export const GEMINI_FREE_MODELS = [
@@ -137,11 +116,7 @@ export const GEMINI_FREE_MODELS = [
   "gemini-3.5-flash-lite",
 ] as const;
 
-export const ZAI_FREE_MODELS = [
-  "glm-4.7-flash",
-  "glm-4.5-flash",
-  "glm-4.6v-flash",
-] as const;
+export const ZAI_FREE_MODELS = ["glm-4.7-flash", "glm-4.5-flash", "glm-4.6v-flash"] as const;
 
 export class GeminiUpstreamError extends Error {
   readonly status: number;
@@ -156,6 +131,8 @@ export class GeminiUpstreamError extends Error {
 }
 
 export class GeminiApiPoolService {
+  constructor(private readonly outbound: OutboundClient = defaultOutboundClient) {}
+
   private rrCursor = 0;
 
   private selectAvailableKey(store: StoreRepository, model: string): StoredGeminiKey | null {
@@ -218,7 +195,7 @@ export class GeminiApiPoolService {
       }
 
       const started = Date.now();
-      const res = await fetch(
+      const res = await this.outbound.fetch(
         "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
         {
           method: "POST",
@@ -228,6 +205,7 @@ export class GeminiApiPoolService {
           },
           body: JSON.stringify(payload),
         },
+        store.get().geminiPool.proxy,
       );
 
       if (res.status === 429) {
@@ -259,9 +237,7 @@ export class GeminiApiPoolService {
       const latency = Date.now() - started;
       store.update((draft) => {
         draft.geminiPool.requestsToday += 1;
-        draft.geminiPool.avgLatencyMs = Math.round(
-          draft.geminiPool.avgLatencyMs * 0.8 + latency * 0.2,
-        );
+        draft.geminiPool.avgLatencyMs = Math.round(draft.geminiPool.avgLatencyMs * 0.8 + latency * 0.2);
         const target = draft.geminiPool.keys.find((k) => k.id === selected.id);
         if (target) {
           target.status = "ACTIVE";
@@ -356,6 +332,8 @@ export class GeminiApiPoolService {
 }
 
 export class ZAiApiPoolService {
+  constructor(private readonly outbound: OutboundClient = defaultOutboundClient) {}
+
   private rrCursor = 0;
 
   private selectAvailableKey(store: StoreRepository, model: string): StoredGeminiKey | null {
@@ -423,14 +401,18 @@ export class ZAiApiPoolService {
       }
 
       const started = Date.now();
-      const res = await fetch(endpoint, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${apiKey}`,
+      const res = await this.outbound.fetch(
+        endpoint,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${apiKey}`,
+          },
+          body: JSON.stringify(payload),
         },
-        body: JSON.stringify(payload),
-      });
+        store.get().zaiPool.proxy,
+      );
 
       if (res.status === 429) {
         const bodyText = await res.text().catch(() => "RATE_LIMIT");
@@ -555,6 +537,8 @@ export class ZAiApiPoolService {
 }
 
 export class CustomApiService {
+  constructor(private readonly outbound: OutboundClient = defaultOutboundClient) {}
+
   async infer(
     custom: StoredCustomApiProvider,
     store: StoreRepository,
@@ -568,20 +552,24 @@ export class CustomApiService {
     const apiKey = decryptSecret(custom.encryptedApiKey);
     const endpoint = `${custom.baseUrl.replace(/\/$/, "")}/chat/completions`;
     const started = Date.now();
-    const res = await fetch(endpoint, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
+    const res = await this.outbound.fetch(
+      endpoint,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
+        },
+        body: JSON.stringify({
+          model: chat.model,
+          messages: chat.messages,
+          tools: chat.tools,
+          tool_choice: chat.tool_choice,
+          stream: Boolean(onStreamDelta),
+        }),
       },
-      body: JSON.stringify({
-        model: chat.model,
-        messages: chat.messages,
-        tools: chat.tools,
-        tool_choice: chat.tool_choice,
-        stream: Boolean(onStreamDelta),
-      }),
-    });
+      custom.proxy,
+    );
 
     if (res.status === 429) {
       const txt = await res.text().catch(() => "429 Rate Limit");
@@ -662,12 +650,26 @@ export function buildWebProviderInferenceWrapper(
   store: StoreRepository,
   resilience: ResilienceManager,
   driverInfer: () => Promise<ProviderResult>,
+  tools?: ToolSchemaEntry[],
+  repair?: () => Promise<ProviderResult>,
+  repairAfterToolResult = false,
 ): Promise<ProviderResult> {
   return resilience.enqueueWebTurn(cfg.id, cfg.antiBot, async () => {
     const started = Date.now();
     try {
       resilience.markHalfOpenProbeStart(cfg.id);
-      const result = await driverInfer();
+      let result = await driverInfer();
+      const protocol = result.content == null ? null : extractToolCallStatus(result.content, tools);
+      const repairable = result.submissionConfirmed === true && Boolean(repair) &&
+        ((repairAfterToolResult && !result.content?.trim()) || protocol?.status === "unresolved_marker");
+      if (repairable && repair) {
+        const repaired = await repair();
+        const repairedStatus = repaired.content == null ? null : extractToolCallStatus(repaired.content, tools);
+        if (!repaired.content?.trim() || repairedStatus?.status !== "ordinary_text" || repaired.tool_calls?.length) {
+          throw new HttpError(502, "Web response remained invalid after one safe repair.");
+        }
+        result = { ...repaired, content: normalizeVisibleText(repaired.content), tool_calls: undefined, finish_reason: "stop" };
+      }
       const latency = Date.now() - started;
       store.update((draft) => {
         const target = draft.webProviders[cfg.id];
@@ -678,14 +680,19 @@ export function buildWebProviderInferenceWrapper(
       });
       resilience.recordSuccess(cfg.id, cfg.antiBot);
       if (result.content && !result.tool_calls) {
-        const parsedCalls = extractToolCallsFromText(result.content);
-        if (parsedCalls) {
+        const parsed = extractToolCalls(result.content, tools as ToolSchemaEntry[] | undefined);
+        if (parsed.calls.length) {
+          const visible = normalizeVisibleText(parsed.visible).trim();
           return {
-            content: null,
-            tool_calls: parsedCalls,
+            content: visible ? visible : null,
+            tool_calls: parsed.calls.map((call) => toOpenAIToolCall(call)),
             finish_reason: "tool_calls",
           };
         }
+        // Web renderers inject toolbar labels and emit tab-separated tables;
+        // normalize them so every client receives portable Markdown.
+        const visible = normalizeVisibleText(result.content);
+        if (visible !== result.content) return { ...result, content: visible };
       }
       return result;
     } catch (err) {
@@ -704,12 +711,21 @@ export function buildWebProviderInferenceWrapper(
           err instanceof Error ? err.message : "Anti-bot challenge detected",
         );
       } else {
-        resilience.recordFailure(
-          cfg.id,
-          err instanceof Error ? err.message : "Web provider error",
-        );
+        resilience.recordFailure(cfg.id, err instanceof Error ? err.message : "Web provider error");
       }
       throw err;
     }
   });
 }
+
+export {
+  injectWebToolBridge,
+  applyWebPromptBudget,
+  budgetWebPrompt,
+  buildWebPrompt,
+  buildWebPromptBudget,
+  prepareWebPrompt,
+  trimWebPrompt,
+  applyWholeBlockBudget,
+  keepWebPromptBudget,
+} from "./prompt/humanPrompt";

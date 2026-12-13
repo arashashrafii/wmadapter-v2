@@ -190,36 +190,7 @@ export class EvolutionProposalEngine {
       }
     }
 
-    // Rule 4: Detect context trimming pressure on OpenCode/OpenClaw -> Tier 1 context_budget
-    if (fitness.metrics.contextTrimmedCount > 0 && data.settings.contextBudgets.openclaw < 32000) {
-      const title = "Expand OpenClaw context budget to reduce mid-loop truncation";
-      if (!existingPendingTitles.has(title)) {
-        const nextOpenClaw = Math.min(48000, data.settings.contextBudgets.openclaw + 8000);
-        candidates.push({
-          id: `prop-${Date.now()}-ctx-openclaw`,
-          createdAt: nowIso,
-          tier: "config_tuning",
-          title,
-          summary: `${fitness.metrics.contextTrimmedCount} recent request(s) hit client context-budget trimming. Increasing OpenClaw char cap preserves more tool history.`,
-          evidence: [
-            `Context-trimmed turns: ${fitness.metrics.contextTrimmedCount}`,
-            `Current OpenClaw budget: ${data.settings.contextBudgets.openclaw} chars`,
-          ],
-          beforeState: { openclawBudgetChars: data.settings.contextBudgets.openclaw },
-          afterState: { openclawBudgetChars: nextOpenClaw },
-          predictedImpact: "Fewer lost tool declarations in multi-turn loops",
-          riskLevel: "low",
-          status: "pending",
-          patchPayload: {
-            kind: "context_budget",
-            patch: { openclaw: nextOpenClaw },
-          },
-          generatedByModel: usedModel,
-        });
-      }
-    }
-
-    // Rule 5: Always offer a read-only Tier 2 code_patch draft if challenges or malformed tools exist (NEVER auto-applied)
+    // Rule 4: Always offer a read-only Tier 2 code_patch draft if challenges or malformed tools exist (NEVER auto-applied)
     const tier2Title = "Read-only Code Patch Draft: Tolerant JSON tool-call extractor & Turnstile iframe probe";
     if (!existingPendingTitles.has(tier2Title)) {
       const unifiedDiff = [

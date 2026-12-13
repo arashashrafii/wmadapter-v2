@@ -16,11 +16,12 @@ export function defaultGatewayCaps(config: AppConfig): ModelCapabilities {
 }
 
 export function completedChatResponse(requestId: string, model: string, result: ProviderResult) {
+  const hasToolCalls = Boolean(result.tool_calls && result.tool_calls.length > 0);
   const message: Record<string, unknown> = {
     role: "assistant",
-    content: result.tool_calls && result.tool_calls.length > 0 ? null : (result.content ?? ""),
+    content: hasToolCalls ? (result.content ?? null) : (result.content ?? ""),
   };
-  if (result.tool_calls && result.tool_calls.length > 0) {
+  if (hasToolCalls) {
     message.tool_calls = result.tool_calls;
   }
   return {

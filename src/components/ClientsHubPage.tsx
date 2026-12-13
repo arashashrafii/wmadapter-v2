@@ -1,15 +1,5 @@
-import React, { useState } from "react";
-import {
-  Check,
-  CheckCircle2,
-  Copy,
-  ExternalLink,
-  Play,
-  ShieldAlert,
-  Terminal,
-  Wrench,
-  XCircle,
-} from "lucide-react";
+import React, { useMemo, useState } from "react";
+import { Check, Copy, Play, Terminal } from "lucide-react";
 import type {
   AdminProvider,
   ChallengeLinkStreamNotice,
@@ -17,13 +7,16 @@ import type {
   PlaygroundChatResponse,
   RoutingCombo,
 } from "../api/wmadapterClient";
+import { HelpTip } from "./ui/HelpTip";
 
 interface ClientsHubPageProps {
   gatewayBaseUrl: string;
   gatewayApiKey: string;
   providers: AdminProvider[];
   combos: RoutingCombo[];
-  onNavigate?: (tab: "overview" | "providers" | "routing" | "jobs" | "clients" | "evolution" | "logs") => void;
+  onNavigate?: (
+    tab: "overview" | "providers" | "routing" | "jobs" | "clients" | "evolution" | "logs",
+  ) => void;
   onStreamPlaygroundChat: (
     req: {
       model: string;
@@ -37,227 +30,184 @@ interface ClientsHubPageProps {
       onChallengeLink?: (info: ChallengeLinkStreamNotice) => void;
       onDomDrift?: (report: HealSelectorsResult) => void;
       onResult?: (res: PlaygroundChatResponse) => void;
-      onError?: (err: {
-        message: string;
-        challengeUrl?: string;
-        domDriftHealReport?: HealSelectorsResult;
-      }) => void;
+      onError?: (err: { message: string; challengeUrl?: string }) => void;
     },
   ) => Promise<void>;
 }
 
+type AccessMode = "all" | "single";
+
 interface ClientTemplate {
   id: string;
   name: string;
-  subtitle: string;
   configPath: string;
-  cliCommand: string;
-  snippetLabel: string;
-  snippet: string;
+  render: (baseUrl: string, apiKey: string, models: Record<string, string>) => string;
 }
 
+const modelsFor = (combos: RoutingCombo[], providers: AdminProvider[], mode: AccessMode, single: string) => {
+  if (mode === "single") return { [single]: single };
+  const entries: Record<string, string> = {};
+  for (const combo of combos) {
+    if (combo.enabled)
+      entries[combo.alias] = `Combo · ${combo.steps.map((step) => step.modelId).join(" → ") || "empty"}`;
+  }
+  for (const provider of providers) {
+    if (!provider.enabled) continue;
+    for (const model of provider.models) {
+      const key = `${model}`;
+      if (!entries[key]) entries[key] = `${provider.name}`;
+    }
+  }
+  return entries;
+};
+
+/**
+ * Client setup in one place: choose what every client may use (all aliases, or
+ * a single model) and copy a ready config. No per-client model surgery.
+ */
 export const ClientsHubPage: React.FC<ClientsHubPageProps> = ({
   gatewayBaseUrl,
   gatewayApiKey,
   providers,
   combos,
-  onNavigate,
   onStreamPlaygroundChat,
 }) => {
   const apiBase = `${gatewayBaseUrl.replace(/\/$/, "")}/v1`;
-  const effectiveKey = gatewayApiKey || "<YOUR_WMADAPTER_GATEWAY_KEY>";
+  const apiKey = gatewayApiKey || "<YOUR_WMADAPTER_GATEWAY_KEY>";
+  const [mode, setMode] = useState<AccessMode>("all");
+  const [singleModel, setSingleModel] = useState("auto/smart");
   const [selectedClientId, setSelectedClientId] = useState("opencode");
-  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [copied, setCopied] = useState<string | null>(null);
 
-  const availableTargets = [
-    { value: "auto/smart", label: "Smart Auto-Route (auto/smart)" },
-    { value: "auto/coding", label: "Task Category: Coding (auto/coding)" },
-    { value: "auto/reasoning", label: "Task Category: Reasoning (auto/reasoning)" },
-    { value: "auto/research", label: "Task Category: Research (auto/research)" },
-    { value: "auto/fast", label: "Task Category: Fast (auto/fast)" },
-    { value: "auto/vision", label: "Task Category: Vision (auto/vision)" },
-    ...combos.map((c) => ({ value: c.alias, label: `Combo: ${c.alias}` })),
-    ...providers.flatMap((p) =>
-      p.models.map((m) => ({ value: m, label: `${p.name} · ${m}` })),
-    ),
-  ];
-
-  const [testModel, setTestModel] = useState<string>("auto/smart");
-  const [testTaskHeader, setTestTaskHeader] = useState<string>("");
-  const [testPrompt, setTestPrompt] = useState(
-    "Refactor src/server/routerV2.ts to handle rate-limit retries cleanly.",
-  );
-  const [enableTestTool, setEnableTestTool] = useState(false);
-  const [simulateChallenge, setSimulateChallenge] = useState(false);
-  const [simulateDomDrift, setSimulateDomDrift] = useState(false);
+  const [testModel, setTestModel] = useState("auto/smart");
+  const [testPrompt, setTestPrompt] = useState("Reply with exactly: OK");
+  const [enableTool, setEnableTool] = useState(false);
   const [testing, setTesting] = useState(false);
+  const [testResult, setTestResult] = useState<string | null>(null);
   const [testError, setTestError] = useState<string | null>(null);
-  const [challengeNotice, setChallengeNotice] = useState<ChallengeLinkStreamNotice | null>(null);
-  const [domDriftReport, setDomDriftReport] = useState<HealSelectorsResult | null>(null);
-  const [testResult, setTestResult] = useState<PlaygroundChatResponse | null>(null);
+  const [challengeUrl, setChallengeUrl] = useState<string | null>(null);
+
+  const modelChoices = useMemo(
+    () => [
+      { value: "auto/smart", label: "auto/smart — route by task" },
+      ...combos.map((combo) => ({ value: combo.alias, label: `${combo.alias} — combo` })),
+      ...providers.flatMap((provider) =>
+        provider.models.map((model) => ({ value: model, label: `${model} — ${provider.name}` })),
+      ),
+    ],
+    [combos, providers],
+  );
+
+  const models = modelsFor(combos, providers, mode, singleModel);
 
   const templates: ClientTemplate[] = [
     {
       id: "opencode",
       name: "OpenCode",
-      subtitle: "Context compaction · SSE heartbeat keepalive · tool-call bridge",
       configPath: "~/.config/opencode/opencode.json",
-      cliCommand: `OPENAI_BASE_URL=${apiBase} OPENAI_API_KEY=${effectiveKey} opencode`,
-      snippetLabel: "opencode.json",
-      snippet: JSON.stringify(
-        {
-          provider: {
-            wmadapter: {
-              npm: "@ai-sdk/openai-compatible",
-              name: "WMAdapter v2",
-              options: {
-                baseURL: apiBase,
-                apiKey: effectiveKey,
-              },
-              models: {
-                "auto/coding-free": { name: "Auto Coding Free (Combo)" },
-                "gemini-4-hydrogen": { name: "Gemini 4 Hydrogen (Free Pool)" },
-                "deepseek-chat": { name: "DeepSeek Web" },
-              },
-            },
-          },
-        },
-        null,
-        2,
-      ),
-    },
-    {
-      id: "openclaw",
-      name: "OpenClaw",
-      subtitle: "Browser automation harness · compact agent history",
-      configPath: "~/.openclaw/openclaw.json",
-      cliCommand: `OPENAI_BASE_URL=${apiBase} OPENAI_API_KEY=${effectiveKey} openclaw --model auto/coding-free`,
-      snippetLabel: "openclaw.json",
-      snippet: JSON.stringify(
-        {
-          models: {
-            providers: {
+      render: (base, key, modelMap) =>
+        JSON.stringify(
+          {
+            $schema: "https://opencode.ai/config.json",
+            provider: {
               wmadapter: {
-                baseUrl: apiBase,
-                apiKey: effectiveKey,
-                api: "openai-completions",
-                models: [
-                  { id: "auto/coding-free", name: "Auto Coding Free" },
-                  { id: "qwen3.8-max", name: "Qwen 3.8 Max Web" },
-                ],
+                npm: "@ai-sdk/openai-compatible",
+                name: "WMAdapter v2",
+                options: { baseURL: base, apiKey: key },
+                models: Object.fromEntries(Object.entries(modelMap).map(([id, name]) => [id, { name }])),
               },
             },
           },
-        },
-        null,
-        2,
-      ),
-    },
-    {
-      id: "dsh",
-      name: "DeepSeek Harness (dsh)",
-      subtitle: "CLI coding harness with idempotency keys & structured JSON",
-      configPath: "~/.config/dsh/config.yaml",
-      cliCommand: `DSH_BASE_URL=${apiBase} DSH_API_KEY=${effectiveKey} dsh --model deepseek-chat`,
-      snippetLabel: "config.yaml",
-      snippet: `provider: openai_compatible\nbase_url: ${apiBase}\napi_key: ${effectiveKey}\ndefault_model: auto/coding-free\nstream: true\nidempotency_header: Idempotency-Key`,
+          null,
+          2,
+        ),
     },
     {
       id: "hermes",
       name: "Hermes",
-      subtitle: "Multi-agent research & synthesis runner",
       configPath: "~/.hermes/providers.yaml",
-      cliCommand: `hermes --openai-base-url ${apiBase} --openai-api-key ${effectiveKey} --model coding/balanced`,
-      snippetLabel: "providers.yaml",
-      snippet: `wmadapter:\n  type: openai\n  base_url: ${apiBase}\n  api_key: ${effectiveKey}\n  model: coding/balanced`,
+      render: (base, key, modelMap) =>
+        `wmadapter:\n  type: openai\n  base_url: ${base}\n  api_key: ${key}\n  model: ${Object.keys(modelMap)[0] ?? "auto/smart"}\n  models:\n${Object.keys(
+          modelMap,
+        )
+          .map((id) => `    - ${id}`)
+          .join("\n")}`,
     },
     {
       id: "pi",
       name: "Pi",
-      subtitle: "Lightweight terminal coding agent & Qwen image client",
       configPath: "~/.pi/agent/models.json",
-      cliCommand: `PI_OPENAI_BASE_URL=${apiBase} OPENAI_API_KEY=${effectiveKey} pi --model qwen3.8-max`,
-      snippetLabel: "models.json",
-      snippet: JSON.stringify(
-        {
-          providers: {
-            wmadapter: {
-              baseUrl: apiBase,
-              apiKey: effectiveKey,
-              models: ["auto/coding-free", "qwen3.8-max", "qwen-image-3.0"],
+      render: (base, key, modelMap) =>
+        JSON.stringify(
+          {
+            providers: {
+              wmadapter: { baseUrl: base, apiKey: key, models: Object.keys(modelMap) },
             },
           },
-        },
-        null,
-        2,
-      ),
+          null,
+          2,
+        ),
     },
     {
       id: "omp",
       name: "OMP",
-      subtitle: "Open Model Proxy / multi-model orchestrator client",
       configPath: "~/.omp/config.toml",
-      cliCommand: `omp connect --endpoint ${apiBase} --api-key ${effectiveKey} --model reasoning/deep`,
-      snippetLabel: "config.toml",
-      snippet: `[gateway]\nbase_url = "${apiBase}"\napi_key = "${effectiveKey}"\nmodel = "reasoning/deep"\ntimeout_ms = 180000`,
+      render: (base, key, modelMap) =>
+        `[gateway]\nbase_url = "${base}"\napi_key = "${key}"\ndefault_model = "${Object.keys(modelMap)[0] ?? "auto/smart"}"\ntimeout_ms = 180000`,
+    },
+    {
+      id: "dsh",
+      name: "DeepSeek Harness (dsh)",
+      configPath: "~/.config/dsh/config.yaml",
+      render: (base, key, modelMap) =>
+        `provider: openai_compatible\nbase_url: ${base}\napi_key: ${key}\ndefault_model: ${Object.keys(modelMap)[0] ?? "auto/smart"}\nstream: true\nidempotency_header: Idempotency-Key`,
     },
   ];
 
-  const activeTemplate = templates.find((t) => t.id === selectedClientId) ?? templates[0];
+  const active = templates.find((template) => template.id === selectedClientId) ?? templates[0];
+  const snippet = active.render(apiBase, apiKey, models);
 
-  const copyText = async (id: string, value: string) => {
+  const copy = async (id: string, value: string) => {
     try {
       await navigator.clipboard.writeText(value);
-      setCopiedKey(id);
-      window.setTimeout(() => setCopiedKey(null), 1500);
+      setCopied(id);
+      window.setTimeout(() => setCopied(null), 1500);
     } catch {
-      // Clipboard blocked in restricted context; ignore gracefully
+      // Clipboard may be blocked in an insecure context.
     }
   };
 
-  const handleRunTest = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!testPrompt.trim()) return;
+  const copyAll = () => {
+    const bundle = templates
+      .map(
+        (template) =>
+          `### ${template.name} — ${template.configPath}\n\`\`\`\n${template.render(apiBase, apiKey, models)}\n\`\`\``,
+      )
+      .join("\n\n");
+    void copy("all", bundle);
+  };
+
+  const runTest = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (!testPrompt.trim() || testing) return;
     setTesting(true);
-    setTestError(null);
-    setChallengeNotice(null);
-    setDomDriftReport(null);
     setTestResult(null);
+    setTestError(null);
+    setChallengeUrl(null);
     try {
       await onStreamPlaygroundChat(
+        { model: testModel, prompt: testPrompt.trim(), enableTestTool: enableTool },
         {
-          model: testModel,
-          prompt: testPrompt.trim(),
-          enableTestTool,
-          taskHeader: testTaskHeader || undefined,
-          simulateChallenge,
-          simulateDomDrift,
-        },
-        {
-          onChallengeLink: (info) => {
-            setChallengeNotice(info);
-          },
-          onDomDrift: (report) => {
-            setDomDriftReport(report);
-          },
-          onResult: (res) => {
-            setChallengeNotice(null);
-            if (res.domDriftHealReport) {
-              setDomDriftReport(res.domDriftHealReport);
-            }
-            setTestResult(res);
-          },
+          onChallengeLink: (info) => setChallengeUrl(info.challengeUrl),
+          onResult: (res) => setTestResult(res.content || "(empty response)"),
           onError: (err) => {
-            setChallengeNotice(null);
-            if (err.domDriftHealReport) {
-              setDomDriftReport(err.domDriftHealReport);
-            }
             setTestError(err.message);
+            if (err.challengeUrl) setChallengeUrl(err.challengeUrl);
           },
         },
       );
     } catch (err) {
-      setTestError(err instanceof Error ? err.message : "Test chat failed");
+      setTestError(err instanceof Error ? err.message : "Test failed");
     } finally {
       setTesting(false);
     }
@@ -266,404 +216,196 @@ export const ClientsHubPage: React.FC<ClientsHubPageProps> = ({
   return (
     <div className="space-y-6">
       <div>
-        <h1 className="text-xl font-semibold tracking-tight text-slate-100">
-          Clients &amp; Integration Hub
-        </h1>
+        <div className="flex items-center gap-2">
+          <h1 className="text-xl font-semibold tracking-tight text-slate-100">Clients &amp; integrations</h1>
+          <HelpTip title="One setup for every client">
+            Choose what your agents may use — every combo, or one model — and copy a working config. The
+            choice applies to all client snippets at once.
+          </HelpTip>
+        </div>
         <p className="mt-1 text-sm text-slate-400">
-          Ready-to-copy client presets pointing to{" "}
-          <code className="font-mono text-cyan-300">{apiBase}</code> with your Gateway Bearer Key plus a live routing test console.
+          Pick access once, then copy the config for the client you use.
         </p>
       </div>
 
-      <div className="grid grid-cols-1 gap-6 xl:grid-cols-12">
-        {/* Client Snippets */}
-        <div className="xl:col-span-7 rounded-lg border border-slate-800 bg-[#111827] flex flex-col">
-          <div className="border-b border-slate-800 p-3 flex flex-wrap gap-1.5">
-            {templates.map((t) => (
-              <button
-                key={t.id}
-                type="button"
-                onClick={() => setSelectedClientId(t.id)}
-                className={`rounded px-3 py-1.5 text-xs font-medium whitespace-nowrap cursor-pointer ${
-                  selectedClientId === t.id
-                    ? "bg-blue-600 text-white"
-                    : "text-slate-300 hover:bg-slate-800"
-                }`}
-              >
-                {t.name}
-              </button>
-            ))}
-          </div>
-
-          <div className="p-5 space-y-5">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <h2 className="text-base font-semibold text-slate-100">{activeTemplate.name}</h2>
-                <p className="mt-0.5 text-xs text-slate-400">{activeTemplate.subtitle}</p>
-              </div>
-              <span className="font-mono text-xs text-slate-400">
-                {activeTemplate.configPath}
-              </span>
-            </div>
-
-            {/* CLI Command */}
-            <div className="space-y-1.5">
-              <div className="flex items-center justify-between text-xs text-slate-400">
-                <span className="inline-flex items-center gap-1.5 font-medium text-slate-300">
-                  <Terminal className="h-3.5 w-3.5 text-cyan-400" />
-                  Launch Command
-                </span>
-                <button
-                  type="button"
-                  onClick={() => void copyText("cli", activeTemplate.cliCommand)}
-                  className="inline-flex items-center gap-1 text-xs text-blue-400 hover:text-blue-300 cursor-pointer"
-                >
-                  {copiedKey === "cli" ? (
-                    <>
-                      <Check className="h-3.5 w-3.5 text-emerald-400" />
-                      Copied
-                    </>
-                  ) : (
-                    <>
-                      <Copy className="h-3.5 w-3.5" />
-                      Copy CLI
-                    </>
-                  )}
-                </button>
-              </div>
-              <pre className="overflow-x-auto rounded border border-slate-800 bg-[#0B101B] px-3.5 py-2.5 font-mono text-xs text-emerald-300">
-                {activeTemplate.cliCommand}
-              </pre>
-            </div>
-
-            {/* Config Snippet */}
-            <div className="space-y-1.5">
-              <div className="flex items-center justify-between text-xs text-slate-400">
-                <span className="font-mono font-medium text-slate-300">
-                  {activeTemplate.snippetLabel}
-                </span>
-                <button
-                  type="button"
-                  onClick={() => void copyText("snippet", activeTemplate.snippet)}
-                  className="inline-flex items-center gap-1 text-xs text-blue-400 hover:text-blue-300 cursor-pointer"
-                >
-                  {copiedKey === "snippet" ? (
-                    <>
-                      <Check className="h-3.5 w-3.5 text-emerald-400" />
-                      Copied
-                    </>
-                  ) : (
-                    <>
-                      <Copy className="h-3.5 w-3.5" />
-                      Copy Config
-                    </>
-                  )}
-                </button>
-              </div>
-              <pre className="overflow-x-auto rounded border border-slate-800 bg-[#0B101B] p-3.5 font-mono text-xs leading-relaxed text-slate-200">
-                {activeTemplate.snippet}
-              </pre>
-            </div>
-          </div>
-        </div>
-
-        {/* Built-in Playground Chat Panel */}
-        <div className="xl:col-span-5 rounded-lg border border-slate-800 bg-[#111827] flex flex-col">
-          <div className="border-b border-slate-800 px-5 py-3.5">
-            <h2 className="text-sm font-semibold text-slate-100">Test Chat &amp; Fallback Trace</h2>
-            <p className="mt-0.5 text-xs text-slate-400">
-              Probe any virtual combo or provider model and inspect circuit-breaker &amp; tool-call hops
+      {/* Access */}
+      <section className="rounded-lg border border-slate-800 bg-[#111827] p-4">
+        <div className="flex items-center gap-2">
+          <h2 className="text-sm font-semibold text-slate-100">What clients can use</h2>
+          <HelpTip title="Access mode">
+            <p>
+              <strong>All combos and models</strong> gives the client every alias and provider model the
+              gateway exposes. <strong>One model</strong> locks every client to a single alias or model.
             </p>
+          </HelpTip>
+        </div>
+        <div className="mt-3 flex flex-wrap items-center gap-4">
+          <label className="flex items-center gap-2 text-sm text-slate-200">
+            <input
+              type="radio"
+              checked={mode === "all"}
+              onChange={() => setMode("all")}
+              className="h-4 w-4 accent-blue-500"
+            />
+            All combos &amp; models
+          </label>
+          <label className="flex items-center gap-2 text-sm text-slate-200">
+            <input
+              type="radio"
+              checked={mode === "single"}
+              onChange={() => setMode("single")}
+              className="h-4 w-4 accent-blue-500"
+            />
+            One model
+          </label>
+          {mode === "single" && (
+            <select
+              value={singleModel}
+              onChange={(event) => setSingleModel(event.target.value)}
+              className="rounded border border-slate-700 bg-[#0B101B] px-3 py-1.5 text-xs text-slate-100"
+            >
+              {modelChoices.map((choice) => (
+                <option key={choice.value} value={choice.value}>
+                  {choice.label}
+                </option>
+              ))}
+            </select>
+          )}
+          <span className="text-xs text-slate-500">
+            {mode === "all" ? `${Object.keys(models).length} models exposed` : "1 model exposed"}
+          </span>
+          <button
+            type="button"
+            onClick={copyAll}
+            className="ml-auto inline-flex items-center gap-1.5 rounded border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-slate-200 hover:bg-slate-800"
+          >
+            {copied === "all" ? (
+              <Check className="h-3.5 w-3.5 text-emerald-400" />
+            ) : (
+              <Copy className="h-3.5 w-3.5" />
+            )}
+            {copied === "all" ? "Copied all" : "Copy all configs"}
+          </button>
+        </div>
+      </section>
+
+      {/* Client tabs + snippet */}
+      <section className="rounded-lg border border-slate-800 bg-[#111827]">
+        <div className="flex flex-wrap gap-1 border-b border-slate-800 p-2">
+          {templates.map((template) => (
+            <button
+              key={template.id}
+              type="button"
+              onClick={() => setSelectedClientId(template.id)}
+              className={`rounded px-3 py-1.5 text-xs font-medium ${
+                template.id === active.id
+                  ? "bg-blue-600 text-white"
+                  : "text-slate-300 hover:bg-slate-800 hover:text-slate-100"
+              }`}
+            >
+              {template.name}
+            </button>
+          ))}
+        </div>
+        <div className="p-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div className="flex items-center gap-2 text-sm text-slate-100">
+                {active.name} config
+                <HelpTip title="Where to save this">
+                  Save the snippet at <code>{active.configPath}</code>, then start the client. The gateway key
+                  is the same one shown in Logs &amp; Settings.
+                </HelpTip>
+              </div>
+              <div className="mt-0.5 font-mono text-[11px] text-slate-500">{active.configPath}</div>
+            </div>
+            <button
+              type="button"
+              onClick={() => void copy("snippet", snippet)}
+              className="inline-flex items-center gap-1.5 rounded border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-slate-200 hover:bg-slate-800"
+            >
+              {copied === "snippet" ? (
+                <Check className="h-3.5 w-3.5 text-emerald-400" />
+              ) : (
+                <Copy className="h-3.5 w-3.5" />
+              )}
+              {copied === "snippet" ? "Copied" : "Copy"}
+            </button>
           </div>
+          <pre className="mt-3 max-h-80 overflow-auto rounded border border-slate-800 bg-[#0B101B] p-3 font-mono text-xs text-slate-200">
+            {snippet}
+          </pre>
+        </div>
+      </section>
 
-          <form onSubmit={(e) => void handleRunTest(e)} className="p-5 space-y-4">
-            <div className="space-y-3">
-              <div>
-                <label className="block text-xs text-slate-400 mb-1">Target Model / Combo</label>
-                <select
-                  value={testModel}
-                  onChange={(e) => setTestModel(e.target.value)}
-                  className="w-full rounded border border-slate-700 bg-[#0B101B] px-2.5 py-1.5 font-mono text-xs text-slate-100 focus:border-blue-500 focus:outline-none"
-                >
-                  {availableTargets.map((t) => (
-                    <option key={t.value} value={t.value}>
-                      {t.label}
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-                <button
-                  type="button"
-                  onClick={() => setEnableTestTool((v) => !v)}
-                  className={`inline-flex items-center justify-center gap-1.5 rounded border px-2.5 py-1.5 font-mono text-xs whitespace-nowrap cursor-pointer ${
-                    enableTestTool
-                      ? "border-cyan-500/40 bg-cyan-500/10 text-cyan-300"
-                      : "border-slate-700 bg-[#0B101B] text-slate-400"
-                  }`}
-                >
-                  <Wrench className="h-3 w-3" />
-                  Tools: {enableTestTool ? "ON" : "OFF"}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSimulateChallenge((v) => !v);
-                    setSimulateDomDrift(false);
-                  }}
-                  title="Force a Captcha challenge mid-stream to test 1-time /challenge/:token auto-resume"
-                  className={`inline-flex items-center justify-center gap-1.5 rounded border px-2.5 py-1.5 font-mono text-xs whitespace-nowrap cursor-pointer ${
-                    simulateChallenge
-                      ? "border-amber-500/40 bg-amber-500/15 text-amber-200"
-                      : "border-slate-700 bg-[#0B101B] text-slate-400"
-                  }`}
-                >
-                  <ShieldAlert className="h-3 w-3" />
-                  Sim Captcha: {simulateChallenge ? "ON" : "OFF"}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSimulateDomDrift((v) => !v);
-                    setSimulateChallenge(false);
-                  }}
-                  title="Simulate upstream DOM drift on a web provider to test Self-Healing Selector inspection & verification"
-                  className={`inline-flex items-center justify-center gap-1.5 rounded border px-2.5 py-1.5 font-mono text-xs whitespace-nowrap cursor-pointer ${
-                    simulateDomDrift
-                      ? "border-orange-500/45 bg-orange-500/15 text-orange-200"
-                      : "border-slate-700 bg-[#0B101B] text-slate-400"
-                  }`}
-                >
-                  <Wrench className="h-3 w-3" />
-                  Sim DOM Drift: {simulateDomDrift ? "ON" : "OFF"}
-                </button>
-              </div>
-            </div>
-
-            <div>
-              <label className="block text-xs text-slate-400 mb-1">
-                X-WMAdapter-Task Override (optional)
-              </label>
+      {/* Test */}
+      <details className="rounded-lg border border-slate-800 bg-[#111827]">
+        <summary className="flex cursor-pointer items-center gap-2 px-4 py-3 text-sm font-semibold text-slate-100">
+          <Terminal className="h-4 w-4 text-slate-400" />
+          Test the connection
+          <HelpTip title="Smoke test">
+            Sends one request through the same endpoint your client uses and shows the answer or the exact
+            error. Enable “tools” to check the tool-call bridge.
+          </HelpTip>
+        </summary>
+        <form onSubmit={(event) => void runTest(event)} className="space-y-3 border-t border-slate-800 p-4">
+          <div className="flex flex-wrap items-end gap-3">
+            <label className="text-xs text-slate-400">
+              Model
               <select
-                value={testTaskHeader}
-                onChange={(e) => setTestTaskHeader(e.target.value)}
-                className="w-full rounded border border-slate-700 bg-[#0B101B] px-2.5 py-1.5 font-mono text-xs text-slate-200 focus:border-blue-500 focus:outline-none"
+                value={testModel}
+                onChange={(event) => setTestModel(event.target.value)}
+                className="mt-1 block rounded border border-slate-700 bg-[#0B101B] px-3 py-1.5 text-xs text-slate-100"
               >
-                <option value="">Auto-Detect (&lt;1ms deterministic classifier)</option>
-                <option value="coding">coding</option>
-                <option value="reasoning">reasoning</option>
-                <option value="research">research</option>
-                <option value="fast">fast</option>
-                <option value="vision">vision</option>
+                {modelChoices.map((choice) => (
+                  <option key={choice.value} value={choice.value}>
+                    {choice.label}
+                  </option>
+                ))}
               </select>
-            </div>
-
-            <div>
-              <label className="block text-xs text-slate-400 mb-1">Prompt</label>
-              <textarea
-                rows={3}
-                value={testPrompt}
-                onChange={(e) => setTestPrompt(e.target.value)}
-                className="w-full rounded border border-slate-700 bg-[#0B101B] p-2.5 text-xs text-slate-100 focus:border-blue-500 focus:outline-none"
+            </label>
+            <label className="flex items-center gap-2 text-xs text-slate-300">
+              <input
+                type="checkbox"
+                checked={enableTool}
+                onChange={(event) => setEnableTool(event.target.checked)}
+                className="h-3.5 w-3.5 accent-blue-500"
               />
-            </div>
-
+              Include a test tool
+            </label>
+          </div>
+          <textarea
+            value={testPrompt}
+            onChange={(event) => setTestPrompt(event.target.value)}
+            rows={3}
+            className="w-full rounded border border-slate-700 bg-[#0B101B] p-3 text-xs text-slate-100"
+          />
+          <div className="flex items-center gap-2">
             <button
               type="submit"
-              disabled={testing}
-              className="w-full inline-flex items-center justify-center gap-1.5 rounded bg-blue-600 py-2 text-xs font-semibold text-white hover:bg-blue-500 disabled:opacity-50 cursor-pointer"
+              disabled={testing || !testPrompt.trim()}
+              className="inline-flex items-center gap-1.5 rounded bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-500 disabled:opacity-50"
             >
-              <Play className="h-3.5 w-3.5" />
-              {testing ? "Streaming Gateway Request..." : "Send Test Prompt"}
+              <Play className="h-3.5 w-3.5" /> {testing ? "Running…" : "Run test"}
             </button>
-
-            {challengeNotice && (
-              <div className="rounded-md border border-amber-500/50 bg-amber-950/35 p-3.5 space-y-2 text-xs">
-                <div className="flex items-center gap-2 font-semibold text-amber-200">
-                  <ShieldAlert className="h-4 w-4 text-amber-400 shrink-0" />
-                  Stream Held — Human Verification Required ({challengeNotice.providerName})
-                </div>
-                <p className="text-amber-100/90 leading-relaxed">
-                  SSE stream is open with keepalive heartbeats and waiting to auto-resume once verified. Open the one-time link in a new tab:
-                </p>
-                <a
-                  href={challengeNotice.challengeUrl}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="inline-flex items-center gap-1.5 rounded border border-amber-500/40 bg-amber-500/15 px-3 py-1.5 font-mono text-[11px] font-semibold text-amber-200 hover:bg-amber-500/25"
-                >
-                  <ExternalLink className="h-3.5 w-3.5" />
-                  Open Verification Link &amp; Auto-Resume
+          </div>
+          {testResult && (
+            <div className="rounded border border-emerald-500/40 bg-emerald-500/10 p-3 text-xs text-emerald-100">
+              {testResult}
+            </div>
+          )}
+          {testError && (
+            <div className="rounded border border-rose-500/40 bg-rose-500/10 p-3 text-xs text-rose-100">
+              {testError}
+              {challengeUrl && (
+                <a href={challengeUrl} className="ml-2 underline" target="_blank" rel="noreferrer">
+                  Open verification
                 </a>
-              </div>
-            )}
-
-            {testError && (
-              <div className="rounded border border-rose-500/40 bg-rose-950/35 p-3 font-mono text-xs text-rose-200">
-                {testError}
-              </div>
-            )}
-
-            {domDriftReport && (
-              <div className="rounded-md border border-orange-500/45 bg-orange-950/25 p-3.5 space-y-2.5 text-xs">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="font-semibold text-orange-200">
-                    Self-Healing DOM Drift Report ({domDriftReport.providerId})
-                  </span>
-                  <span
-                    className={`font-mono text-[11px] font-medium ${
-                      domDriftReport.applied ? "text-emerald-300" : "text-amber-300"
-                    }`}
-                  >
-                    {domDriftReport.applied
-                      ? `AUTO-APPLIED & RETRIED (${domDriftReport.usedModel})`
-                      : `QUEUED IN EVOLUTION CENTER (${domDriftReport.usedModel})`}
-                  </span>
-                </div>
-
-                <div className="space-y-1">
-                  {domDriftReport.verifications.map((v) => (
-                    <div
-                      key={v.slot}
-                      className="flex flex-wrap items-center justify-between gap-2 rounded border border-slate-800 bg-[#0B101B] px-2.5 py-1.5 font-mono text-[11px]"
-                    >
-                      <span className="flex items-center gap-1.5 text-slate-200 truncate">
-                        {v.passed ? (
-                          <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
-                        ) : (
-                          <XCircle className="h-3.5 w-3.5 text-rose-400 shrink-0" />
-                        )}
-                        <span className="text-cyan-300">{v.slot}</span> → {v.selector}
-                      </span>
-                      <span className={v.passed ? "text-emerald-400" : "text-rose-400"}>
-                        cnt={v.matchedCount} · {v.visible ? "vis" : "hid"} · {v.enabled ? "en" : "dis"} ·{" "}
-                        {v.passed ? "PASS" : "FAIL"}
-                      </span>
-                    </div>
-                  ))}
-                </div>
-
-                {onNavigate && (
-                  <div className="flex flex-wrap items-center gap-2">
-                    {!domDriftReport.applied && (
-                      <button
-                        type="button"
-                        onClick={() => onNavigate("evolution")}
-                        className="rounded border border-orange-500/45 bg-orange-500/15 px-2.5 py-1 font-mono text-[11px] font-semibold text-orange-200 hover:bg-orange-500/25 cursor-pointer"
-                      >
-                        Approve Patch in Evolution Center →
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      onClick={() => onNavigate("providers")}
-                      className="rounded border border-slate-700 bg-slate-900 px-2.5 py-1 font-mono text-[11px] text-slate-300 hover:bg-slate-800 cursor-pointer"
-                    >
-                      Inspect Selectors &amp; Health →
-                    </button>
-                  </div>
-                )}
-
-                <details className="rounded border border-slate-800 bg-[#0B101B]">
-                  <summary className="cursor-pointer px-2.5 py-1.5 font-mono text-[11px] text-slate-400 hover:text-slate-200">
-                    Compact Sanitized DOM Snapshot ({domDriftReport.snapshot.byteLength}B ·{" "}
-                    {domDriftReport.snapshot.nodes.length} nodes)
-                  </summary>
-                  <pre className="max-h-40 overflow-auto border-t border-slate-800 p-2.5 font-mono text-[10px] text-slate-300">
-                    {JSON.stringify(domDriftReport.snapshot.nodes, null, 2)}
-                  </pre>
-                </details>
-              </div>
-            )}
-
-            {testResult && (
-              <div className="space-y-3 border-t border-slate-800 pt-4 text-xs">
-                {/* Routing Trace */}
-                <div className="rounded border border-blue-500/30 bg-[#0B101B] p-3 space-y-1.5 font-mono text-[11px]">
-                  <div className="text-[10px] font-semibold uppercase tracking-wider text-blue-300">
-                    Routing Trace
-                  </div>
-                  <div className="flex flex-wrap items-center gap-1.5 text-slate-200">
-                    <span className="text-cyan-300">
-                      {testResult.classification?.category ?? "direct"}
-                    </span>
-                    <span className="text-slate-500">
-                      ({testResult.classification?.reason ?? "Direct model match"})
-                    </span>
-                    <span className="text-slate-600">→</span>
-                    <span className="text-amber-300">
-                      {testResult.distributionPolicy ?? "direct/combo"}
-                    </span>
-                    <span className="text-slate-600">→</span>
-                    <span className="text-emerald-400">
-                      {testResult.resolvedProvider} / {testResult.resolvedModel}
-                    </span>
-                    <span className="text-slate-600">→</span>
-                    <span className="text-slate-200 tabular-nums">{testResult.latencyMs}ms</span>
-                  </div>
-                </div>
-
-                {/* Fallback Hops */}
-                <div className="space-y-1">
-                  <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-                    Routing Hops
-                  </div>
-                  {testResult.fallbackHops.map((hop, i) => (
-                    <div
-                      key={`${hop.providerId}-${i}`}
-                      className="flex flex-col gap-0.5 rounded border border-slate-800 bg-[#0B101B] px-2.5 py-1.5 font-mono text-[11px]"
-                    >
-                      <div className="flex items-center justify-between">
-                        <span className="text-slate-200">
-                          {i + 1}. {hop.providerId} · {hop.modelId}
-                        </span>
-                        <span
-                          className={
-                            hop.outcome === "served" ? "text-emerald-400" : "text-amber-300"
-                          }
-                        >
-                          {hop.outcome} ({hop.latencyMs}ms)
-                        </span>
-                      </div>
-                      {hop.detail && <div className="text-[10px] text-slate-500">{hop.detail}</div>}
-                    </div>
-                  ))}
-                </div>
-
-                {/* Emitted Tool Calls */}
-                {testResult.toolCalls && testResult.toolCalls.length > 0 && (
-                  <div className="space-y-1">
-                    <div className="text-[11px] font-semibold uppercase tracking-wider text-cyan-400">
-                      Tool Calls Emitted
-                    </div>
-                    <pre className="overflow-x-auto rounded border border-cyan-500/30 bg-[#0B101B] p-2.5 font-mono text-[11px] text-cyan-200">
-                      {JSON.stringify(testResult.toolCalls, null, 2)}
-                    </pre>
-                  </div>
-                )}
-
-                {/* Response Text */}
-                {testResult.content && (
-                  <div className="rounded border border-slate-800 bg-[#0B101B] p-3 text-slate-200 leading-relaxed whitespace-pre-wrap">
-                    {testResult.content}
-                  </div>
-                )}
-
-                {/* Raw Metadata */}
-                <details className="rounded border border-slate-800 bg-[#0B101B]">
-                  <summary className="cursor-pointer px-3 py-2 font-mono text-[11px] text-slate-400 hover:text-slate-200">
-                    Raw OpenAI Response JSON
-                  </summary>
-                  <pre className="overflow-x-auto border-t border-slate-800 p-3 font-mono text-[11px] text-slate-300">
-                    {JSON.stringify(testResult.rawMetadata, null, 2)}
-                  </pre>
-                </details>
-              </div>
-            )}
-          </form>
-        </div>
-      </div>
+              )}
+            </div>
+          )}
+        </form>
+      </details>
     </div>
   );
 };

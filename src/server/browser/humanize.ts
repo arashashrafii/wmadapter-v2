@@ -254,9 +254,11 @@ export async function humanClick(
   box: { x: number; y: number; width: number; height: number },
   pacing: HumanizePacing = BASE_PACING,
   from?: Point,
+  shouldClick: () => boolean = () => true,
 ): Promise<Point> {
   const rng = pacing.random ?? systemRandom();
   const point = await humanMoveTo(page, box, from, pacing);
+  if (!shouldClick()) return point;
   await page.mouse.click(point.x, point.y, { delay: Math.round(rng.float(45, 140) * pacing.speed) });
   return point;
 }

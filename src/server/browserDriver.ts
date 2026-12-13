@@ -1,3 +1,10 @@
+import { HttpError } from "../validation";
+import {
+  attachExternalChrome,
+  stopAllExternalChrome,
+  stopExternalChrome,
+  type CdpBrowser,
+} from "./browser/externalChrome";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -39,6 +46,7 @@ import {
   AiStudioWebAdapter,
   buildGoogleHardenedLaunchArgs,
 } from "./providers/aiStudioWeb";
+import { buildHumanPrompt } from "./prompt/humanPrompt";
 import type {
   ModelCapability,
   SelectorSlotKey,
@@ -71,6 +79,8 @@ export interface InteractiveBrowserSession {
   driverMode: BrowserDriverMode;
   initialNavigationMessage?: string;
   click(x: number, y: number): Promise<void>;
+  drag?(fromX: number, fromY: number, x: number, y: number): Promise<void>;
+  pointer?(phase: "down" | "move" | "up" | "cancel", x: number, y: number): Promise<void>;
   scroll(deltaY: number): Promise<void>;
   typeText(text: string): Promise<void>;
   pressKey(key: string): Promise<void>;
@@ -87,7 +97,16 @@ export interface BrowserHealthResult {
   latencyMs: number;
 }
 
+export interface InteractiveStreamOptions {
+  /** Load cfg.encryptedStorageState into the profile before opening the provider page. */
+  restoreSession?: boolean;
+}
+
 export interface BrowserDriver {
+  /** Closes any warm browser session (graceful shutdown). */
+  shutdown?(): Promise<void>;
+  /** Closes a warm profile context before temporary profile storage is removed. */
+  closeProfile?(profileDir: string): Promise<void>;
   readonly mode: BrowserDriverMode;
   checkHealth(cfg: StoredWebProviderConfig): Promise<BrowserHealthResult>;
   discoverModels(cfg: StoredWebProviderConfig): Promise<DiscoveredModelCandidate[]>;
@@ -104,11 +123,13 @@ export interface BrowserDriver {
     structuredOutput: StructuredOutputSpec | null,
     requireLive?: boolean,
     keepTab?: boolean,
+    options?: { promptText?: string; conversationId?: string },
   ): Promise<ProviderResult>;
   generateImage(cfg: StoredWebProviderConfig, prompt: string): Promise<{ buffer: Buffer; mimeType: string }>;
   openInteractiveStream(
     cfg: StoredWebProviderConfig,
     onFrame: (frame: BrowserFrameEvent) => void,
+    options?: InteractiveStreamOptions,
   ): Promise<InteractiveBrowserSession>;
 }
 
@@ -133,11 +154,7 @@ function msgText(content: unknown): string {
 }
 
 function escapeXml(str: string): string {
-  return str
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
+  return str.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 }
 
 function synthesizeSchema(schema: Record<string, unknown> | undefined): unknown {
@@ -186,24 +203,48 @@ export class SimulatedBrowserDriver implements BrowserDriver {
     await new Promise((r) => setTimeout(r, 90));
     if (cfg.id === "deepseek_web") {
       return [
-        { id: "deepseek-chat", displayName: "DeepSeek V3 Chat (Web)", capabilities: ["coding", "research", "fast"] },
-        { id: "deepseek-reasoner", displayName: "DeepSeek R1 Reasoner (Web)", capabilities: ["reasoning", "coding"] },
+        {
+          id: "deepseek-chat",
+          displayName: "DeepSeek V3 Chat (Web)",
+          capabilities: ["coding", "research", "fast"],
+        },
+        {
+          id: "deepseek-reasoner",
+          displayName: "DeepSeek R1 Reasoner (Web)",
+          capabilities: ["reasoning", "coding"],
+        },
         { id: "deepseek-v3.2-coder", displayName: "DeepSeek V3.2 Coder (Web)", capabilities: ["coding"] },
       ];
     }
     if (cfg.id === "qwen_web") {
       return [
         { id: "qwen-chat", displayName: "Qwen Chat (Web)", capabilities: ["coding", "research", "fast"] },
-        { id: "qwen3.8-max", displayName: "Qwen 3.8 Max (Web)", capabilities: ["coding", "reasoning", "research"] },
-        { id: "qwen3.7-plus", displayName: "Qwen 3.7 Plus (Web)", capabilities: ["coding", "research", "fast"] },
+        {
+          id: "qwen3.8-max",
+          displayName: "Qwen 3.8 Max (Web)",
+          capabilities: ["coding", "reasoning", "research"],
+        },
+        {
+          id: "qwen3.7-plus",
+          displayName: "Qwen 3.7 Plus (Web)",
+          capabilities: ["coding", "research", "fast"],
+        },
         { id: "qwen3.8-coder", displayName: "Qwen 3.8 Coder (Web)", capabilities: ["coding"] },
-        { id: "qwen3.8-omni-flash", displayName: "Qwen 3.8 Omni Flash (Web)", capabilities: ["vision", "fast", "research"] },
+        {
+          id: "qwen3.8-omni-flash",
+          displayName: "Qwen 3.8 Omni Flash (Web)",
+          capabilities: ["vision", "fast", "research"],
+        },
         { id: "qwen-image-3.0", displayName: "Qwen Image 3.0 (Web)", capabilities: ["image_gen"] },
       ];
     }
     if (cfg.id === "z_ai_web") {
       return [
-        { id: "glm-5.3", displayName: "GLM-5.3 (Z.ai Web)", capabilities: ["coding", "reasoning", "research"] },
+        {
+          id: "glm-5.3",
+          displayName: "GLM-5.3 (Z.ai Web)",
+          capabilities: ["coding", "reasoning", "research"],
+        },
         { id: "glm-5.3-flash", displayName: "GLM-5.3 Flash (Z.ai Web)", capabilities: ["fast", "coding"] },
         { id: "glm-5.2", displayName: "GLM-5.2 (Z.ai Web)", capabilities: ["coding", "research"] },
       ];
@@ -233,7 +274,10 @@ export class SimulatedBrowserDriver implements BrowserDriver {
   ): Promise<ProviderResult> {
     await new Promise((r) => setTimeout(r, 180));
 
-    if (cfg.id === "ai_studio_web" && (!messages.some((m) => m.role === "system" && msgText(m.content).includes("<wmadapter_tools>")))) {
+    if (
+      cfg.id === "ai_studio_web" &&
+      !messages.some((m) => m.role === "system" && msgText(m.content).includes("<wmadapter_tools>"))
+    ) {
       return this.aiStudioAdapter.simulatePlaygroundResponse(cfg, model, messages, structuredOutput);
     }
 
@@ -454,6 +498,22 @@ export class SimulatedBrowserDriver implements BrowserDriver {
  * builds or sandboxes lacking native browser binaries. Supports persistent contexts,
  * HTTP/SOCKS5 proxies, CDP Page.screencast streaming, and challenge detection.
  */
+type SessionPage = PlaywrightLikePage & {
+  goto(url: string, options?: Record<string, unknown>): Promise<{ status(): number } | null>;
+  isClosed?(): boolean;
+  on?(event: "close", listener: () => void): void;
+};
+
+const EXTERNAL_VIEWPORT = { width: 1280, height: 800 };
+
+function originOf(url: string): string {
+  try {
+    return new URL(url).origin;
+  } catch {
+    return "";
+  }
+}
+
 export class PlaywrightDriver implements BrowserDriver {
   readonly mode: BrowserDriverMode = "playwright";
   /**
@@ -471,11 +531,81 @@ export class PlaywrightDriver implements BrowserDriver {
   private readonly fallback = new SimulatedBrowserDriver();
   private readonly aiStudioAdapter = new AiStudioWebAdapter();
   private readonly fingerprints = new Map<string, BrowserFingerprint>();
-  private readonly chatTestContexts = new Map<string, {
-    context: Record<string, unknown> & { close(): Promise<void> };
-    fingerprint: string;
-    ready: boolean;
-  }>();
+  /**
+   * Long-lived browser sessions, one per provider profile.
+   *
+   * The Python v1 adapter kept a single BrowserManager page per provider and
+   * reused it for every conversation. Launching a fresh Chromium and creating a
+   * new chat for every request (the first v2 implementation) produces a burst of
+   * cold page loads, new chat sessions and repeated navigation that a provider
+   * can distinguish from a person. Sessions now stay warm, are serialized per
+   * profile, and expire after an idle period.
+   */
+  private readonly sessions = new Map<
+    string,
+    {
+      context: Record<string, unknown> & { close(): Promise<void> };
+      page: SessionPage;
+      conversationPages: Map<string, SessionPage>;
+      fingerprint: string;
+      ready: boolean;
+      lastUsedMs: number;
+      idleTimer?: NodeJS.Timeout;
+    }
+  >();
+
+  private shutdownTask?: Promise<void>;
+
+  private sessionIdleMs(): number {
+    const raw = Number(process.env.WMADAPTER_SESSION_IDLE_MS ?? "");
+    return Number.isFinite(raw) && raw > 0 ? raw : 5 * 60_000;
+  }
+
+  private touchSession(
+    profileDir: string,
+    session: { lastUsedMs: number; idleTimer?: NodeJS.Timeout },
+  ): void {
+    session.lastUsedMs = Date.now();
+    if (session.idleTimer) clearTimeout(session.idleTimer);
+    session.idleTimer = setTimeout(() => {
+      const current = this.sessions.get(profileDir);
+      if (current !== session || this.shutdownTask) return;
+      if (this.chatTurns.has(profileDir)) {
+        this.touchSession(profileDir, session);
+        return;
+      }
+      void this.queueProfileOperation(profileDir, () => this.closeSession(profileDir)).catch(() => {});
+    }, this.sessionIdleMs());
+    session.idleTimer.unref?.();
+  }
+
+  /** Closes one warm session so a one-off browser task can take the profile. */
+  private async closeSession(profileDir: string): Promise<void> {
+    const session = this.sessions.get(profileDir);
+    if (!session) return;
+    this.sessions.delete(profileDir);
+    if (session.idleTimer) clearTimeout(session.idleTimer);
+    await session.context.close().catch(() => {});
+  }
+
+  /** Close a profile's browser before its temporary directory is removed. */
+  async closeProfile(profileDir: string): Promise<void> {
+    await this.closeSession(profileDir);
+    await stopExternalChrome(profileDir);
+  }
+
+  /** Closes every warm session (graceful shutdown / tests). */
+  shutdown(): Promise<void> {
+    return this.shutdownTask ??= this.drainSessions().finally(() => {
+      this.shutdownTask = undefined;
+    });
+  }
+
+  private async drainSessions(): Promise<void> {
+    await Promise.allSettled(this.chatTurns.values());
+    await Promise.all([...this.sessions.keys()].map((dir) => this.closeSession(dir)));
+    await stopAllExternalChrome();
+  }
 
   private async loadPlaywright(): Promise<{
     chromium: {
@@ -534,6 +664,36 @@ export class PlaywrightDriver implements BrowserDriver {
     return fingerprint;
   }
 
+  /**
+   * Qwen signs in and chats in one independently launched Chromium, reached over
+   * CDP. Other providers, and authenticated proxies (Chromium has no flag for
+   * proxy credentials), use a Playwright-owned persistent context.
+   */
+  private async openContext(pw: unknown, cfg: StoredWebProviderConfig): Promise<Record<string, unknown>> {
+    const { chromium } = pw as {
+      chromium: {
+        launchPersistentContext(dir: string, options: Record<string, unknown>): Promise<Record<string, unknown>>;
+        connectOverCDP?(endpoint: string): Promise<CdpBrowser>;
+        executablePath?(): string;
+      };
+    };
+    const proxy = cfg.proxy.enabled ? cfg.proxy.url.trim() : "";
+    const attach =
+      cfg.id === "qwen_web" &&
+      typeof chromium.connectOverCDP === "function" &&
+      !(proxy && cfg.proxy.username.trim()) &&
+      process.env.WMADAPTER_QWEN_CDP !== "false";
+    if (!attach) return chromium.launchPersistentContext(cfg.profileDir, this.buildContextOptions(cfg, true));
+    return attachExternalChrome({
+      profileDir: cfg.profileDir,
+      executablePath: process.env.WMADAPTER_BROWSER_EXECUTABLE?.trim() || chromium.executablePath!(),
+      headless: process.env.WMADAPTER_BROWSER_HEADLESS === "true",
+      viewport: EXTERNAL_VIEWPORT,
+      proxyServer: proxy || undefined,
+      connect: (endpoint) => chromium.connectOverCDP!(endpoint),
+    });
+  }
+
   private buildContextOptions(cfg: StoredWebProviderConfig, headless: boolean): Record<string, unknown> {
     if (process.env.WMADAPTER_BROWSER_HEADLESS === "false") headless = false;
     const fp = this.fingerprintFor(cfg);
@@ -581,7 +741,10 @@ export class PlaywrightDriver implements BrowserDriver {
     return { speed: Number.isFinite(speed) && speed >= 0 ? speed : 1 };
   }
 
-  private async installStealth(context: { addInitScript: (script: string) => Promise<void> }, cfg: StoredWebProviderConfig): Promise<void> {
+  private async installStealth(
+    context: { addInitScript: (script: string) => Promise<void> },
+    cfg: StoredWebProviderConfig,
+  ): Promise<void> {
     const fp = this.fingerprintFor(cfg);
     await context.addInitScript(buildStealthInitScript(fp)).catch(() => {});
     const major = majorVersion(fp.userAgent);
@@ -617,10 +780,15 @@ export class PlaywrightDriver implements BrowserDriver {
     cfg: StoredWebProviderConfig,
     context: {
       addCookies?: (cookies: unknown[]) => Promise<void>;
-      addInitScript: (script: (entry: { origin: string; value: string; revision: string }) => void, entry: { origin: string; value: string; revision: string }) => Promise<void>;
+      addInitScript: (
+        script: (entry: { origin: string; value: string; revision: string }) => void,
+        entry: { origin: string; value: string; revision: string },
+      ) => Promise<void>;
     },
   ): Promise<void> {
     if (!cfg.encryptedStorageState) return;
+    const claim = (context as { claimState?: (state: string) => boolean }).claimState;
+    if (claim && !claim(cfg.encryptedStorageState)) return;
     const state = JSON.parse(decryptSecret(cfg.encryptedStorageState)) as {
       cookies?: unknown[];
       origins?: Array<{ origin: string; localStorage?: Array<{ name: string; value: string }> }>;
@@ -643,16 +811,19 @@ export class PlaywrightDriver implements BrowserDriver {
       return;
     }
     const revision = crypto.createHash("sha256").update(token).digest("hex");
-    await context.addInitScript(({ origin, value, revision }) => {
-      if (location.origin !== origin || window !== window.top) return;
-      const marker = "wmadapter:imported-token-revision";
-      const applied = localStorage.getItem(marker);
-      if (applied === revision) return;
-      // Apply each explicitly imported credential once per profile. Keep the
-      // provider's subsequent token updates on ordinary navigation.
-      localStorage.setItem("userToken", value);
-      localStorage.setItem(marker, revision);
-    }, { origin, value: token, revision });
+    await context.addInitScript(
+      ({ origin, value, revision }) => {
+        if (location.origin !== origin || window !== window.top) return;
+        const marker = "wmadapter:imported-token-revision";
+        const applied = localStorage.getItem(marker);
+        if (applied === revision) return;
+        // Apply each explicitly imported credential once per profile. Keep the
+        // provider's subsequent token updates on ordinary navigation.
+        localStorage.setItem("userToken", value);
+        localStorage.setItem(marker, revision);
+      },
+      { origin, value: token, revision },
+    );
   }
 
   /**
@@ -687,19 +858,32 @@ export class PlaywrightDriver implements BrowserDriver {
               countOf('[role="textbox"]').length > 0,
             blocked: body.includes("request blocked") || body.includes("could not be satisfied"),
             captcha:
-              Boolean(document.querySelector('[class*="cf-turnstile"], iframe[src*="challenges.cloudflare.com"], [class*="captcha"]')) ||
-              body.includes("verify you are human"),
+              Boolean(
+                document.querySelector(
+                  '[class*="cf-turnstile"], iframe[src*="challenges.cloudflare.com"], [class*="captcha"]',
+                ),
+              ) || body.includes("verify you are human"),
             password: countOf('input[type="password"]').length > 0,
             composer: countOf("textarea").length > 0 || countOf('[contenteditable="true"]').length > 0,
             textbox: countOf('[role="textbox"]').length > 0,
             // AWS WAF / CloudFront interstitial (x-amzn-waf-action: challenge).
             waf:
-              Boolean(document.querySelector("#captcha-container, #challenge-container, [id*='waf-challenge']")) ||
+              Boolean(
+                document.querySelector("#captcha-container, #challenge-container, [id*='waf-challenge']"),
+              ) ||
               body.includes("verifying your connection") ||
               body.includes("checking your browser"),
           };
         })
-                .catch(() => ({ ready: false, blocked: false, captcha: false, password: false, composer: false, textbox: false, waf: false }));
+        .catch(() => ({
+          ready: false,
+          blocked: false,
+          captcha: false,
+          password: false,
+          composer: false,
+          textbox: false,
+          waf: false,
+        }));
       const url = page.url();
       const signature = `${url}|${snap.ready}|${snap.blocked}|${snap.captcha}`;
       if (signature !== lastSignature || url !== lastUrl) {
@@ -731,7 +915,10 @@ export class PlaywrightDriver implements BrowserDriver {
 
   /* -------------------------- Humanized interaction ------------------------- */
 
-  private challengeError(detail: string, type: "login_wall" | "captcha" | "cloudflare" = "login_wall"): Error {
+  private challengeError(
+    detail: string,
+    type: "login_wall" | "captcha" | "cloudflare" = "login_wall",
+  ): Error {
     return Object.assign(new Error(detail), { challengeType: type });
   }
 
@@ -744,7 +931,10 @@ export class PlaywrightDriver implements BrowserDriver {
     cfg: StoredWebProviderConfig,
     challengeSelectors: string[],
     keepTab: boolean,
-  ): Promise<{ ok: true } | { ok: false; detail: string }> {
+  ): Promise<
+    | { ok: true }
+    | { ok: false; detail: string; challengeType?: "login_wall" | "captcha" | "cloudflare" }
+  > {
     const budget = keepTab ? 15_000 : 8_000;
     const deadline = Date.now() + budget;
     let sawLogin = false;
@@ -756,7 +946,9 @@ export class PlaywrightDriver implements BrowserDriver {
             blocked:
               body.includes("request blocked") ||
               body.includes("could not be satisfied") ||
-              Boolean(document.querySelector('[class*="cf-turnstile"], iframe[src*="challenges.cloudflare.com"]')),
+              Boolean(
+                document.querySelector('[class*="cf-turnstile"], iframe[src*="challenges.cloudflare.com"]'),
+              ),
             composer:
               document.querySelectorAll('textarea, [contenteditable="true"], [role="textbox"]').length > 0,
             password: Boolean(document.querySelector('input[type="password"]')),
@@ -774,7 +966,11 @@ export class PlaywrightDriver implements BrowserDriver {
     try {
       await assertNoVisibleChallenge(page, cfg.id, "promptInput", challengeSelectors);
     } catch (error) {
-      return { ok: false, detail: error instanceof Error ? error.message : "Challenge detected" };
+      return {
+        ok: false,
+        detail: error instanceof Error ? error.message : "Challenge detected",
+        challengeType: (error as { challengeType?: "captcha" | "cloudflare" })?.challengeType ?? "captcha",
+      };
     }
     return { ok: false, detail: "Provider login required" };
   }
@@ -794,7 +990,10 @@ export class PlaywrightDriver implements BrowserDriver {
     const composer = await this.composerLocator(page, anchor.selector);
     if (!composer) throw this.challengeError("Provider login required");
     if (anchor.box) {
-      const start = { x: Math.round(anchor.box.x + anchor.box.width * 0.15), y: Math.round(anchor.box.y + anchor.box.height * 0.5) };
+      const start = {
+        x: Math.round(anchor.box.x + anchor.box.width * 0.15),
+        y: Math.round(anchor.box.y + anchor.box.height * 0.5),
+      };
       await humanClick(humanPage, anchor.box, pacing);
       // Read what was typed, then re-enter the composer to keep the caret live.
       await humanPause(pacing, 180, 520);
@@ -834,8 +1033,10 @@ export class PlaywrightDriver implements BrowserDriver {
         await this.typeTextSegments(page, planTyping(promptText, pacing));
       }
       const after = await readLength();
-      if (after >= 0 && after >= expectedLength - 2) return { keystrokes: promptText.length, usedFallback: false };
-      if (after >= 0 && before >= 0 && after > before) return { keystrokes: promptText.length, usedFallback: false };
+      if (after >= 0 && after >= expectedLength - 2)
+        return { keystrokes: promptText.length, usedFallback: false };
+      if (after >= 0 && before >= 0 && after > before)
+        return { keystrokes: promptText.length, usedFallback: false };
       throw new Error(`composer length ${after} < ${expectedLength}`);
     } catch {
       await composer.first().fill(promptText, { timeout: 15_000 });
@@ -849,7 +1050,10 @@ export class PlaywrightDriver implements BrowserDriver {
    * are batched into one `keyboard.type()` call; think-pauses flush the batch so
    * the DOM sees the same idle gaps a human produces.
    */
-  private async typeTextSegments(humanPage: HumanKeyboardPage, segments: ReturnType<typeof planTyping>): Promise<void> {
+  private async typeTextSegments(
+    humanPage: HumanKeyboardPage,
+    segments: ReturnType<typeof planTyping>,
+  ): Promise<void> {
     let batch = "";
     const flush = async () => {
       if (!batch) return;
@@ -880,7 +1084,12 @@ export class PlaywrightDriver implements BrowserDriver {
    */
   private async focusAndInsert(
     page: PlaywrightLikePage,
-    composer: { first: () => { click: (o?: Record<string, unknown>) => Promise<void>; press?: (k: string) => Promise<void> } },
+    composer: {
+      first: () => {
+        click: (o?: Record<string, unknown>) => Promise<void>;
+        press?: (k: string) => Promise<void>;
+      };
+    },
     tail: string,
   ): Promise<boolean> {
     if (!tail) return true;
@@ -932,42 +1141,68 @@ export class PlaywrightDriver implements BrowserDriver {
     challengeSelectors: string[],
     _keystrokes: number,
     pacing: HumanizePacing,
+    tap: ReturnType<typeof attachResponseInterceptor>,
+    promptSelector: string,
+    promptText: string,
   ): Promise<AnchorInfo | null> {
     const visible = await findVisibleAnchors(page, sendSelectors);
-    const sendAnchor = visible.length > 0
-      ? await findVisibleAnchor(page, providerId, "sendButton", visible, challengeSelectors, {
-          requireEnabled: false,
-          preferLast: true,
-          timeoutMs: 3_000,
-        }).catch(() => null)
-      : null;
+    const sendAnchor =
+      visible.length > 0
+        ? await findVisibleAnchor(page, providerId, "sendButton", visible, challengeSelectors, {
+            requireEnabled: false,
+            preferLast: true,
+            timeoutMs: 3_000,
+          }).catch(() => null)
+        : null;
     await humanPause(pacing, 120, 380);
     await humanPage.keyboard.press("Enter");
     await humanPause(pacing, 700, 1_400);
     if (await this.turnStarted(page, sendAnchor)) return sendAnchor;
-    // Enter did not submit (some builds require the button). Click it for real.
-    if (sendAnchor?.box) {
-      await humanClick(humanPage, sendAnchor.box, pacing);
+    // Click only with positive evidence that Enter did not submit: the exact
+    // prompt remains in the composer, Send is enabled, and no correlated
+    // provider request for this turn has started.
+    if (
+      sendAnchor?.box &&
+      !tap.hasSubmissionRequest() &&
+      await this.composerStillHasPrompt(page, promptSelector, promptText) &&
+      await this.sendControlEnabled(page, sendAnchor.selector) &&
+      !tap.hasSubmissionRequest()
+    ) {
+      await humanClick(humanPage, sendAnchor.box, pacing, undefined, () => !tap.hasSubmissionRequest());
       await humanPause(pacing, 700, 1_200);
       if (await this.turnStarted(page, sendAnchor)) return sendAnchor;
     }
-    const retry = await findVisibleAnchor(page, providerId, "sendButton", sendSelectors, challengeSelectors, {
-      preferLast: true,
-      timeoutMs: 4_000,
-    }).catch(() => null);
-    if (retry?.box) {
-      await humanClick(humanPage, retry.box, pacing);
-      await humanPause(pacing, 700, 1_200);
-      if (await this.turnStarted(page, retry)) return retry;
+    // Enter and its optional click fallback are one submission attempt. A
+    // second click could duplicate a request accepted without a visible state.
+    return sendAnchor;
+  }
+
+  private async composerStillHasPrompt(page: PlaywrightLikePage, selector: string, expected: string): Promise<boolean> {
+    try {
+      const locator = await this.composerLocator(page, selector);
+      if ((await locator.count()) !== 1) return false;
+      return await locator.first().evaluate((el: Element, prompt: string) => {
+        const value = typeof (el as HTMLTextAreaElement).value === "string"
+          ? (el as HTMLTextAreaElement).value
+          : ((el as HTMLElement).innerText ?? el.textContent ?? "");
+        return value.trim() === prompt.trim();
+      }, expected);
+    } catch {
+      return false;
     }
-    throw new Error("The chat composer did not accept the prompt.");
+  }
+
+  private async sendControlEnabled(page: PlaywrightLikePage, selector: string): Promise<boolean> {
+    try {
+      const locator = await this.composerLocator(page, selector);
+      return (await locator.count()) > 0 && await locator.first().isEnabled();
+    } catch {
+      return false;
+    }
   }
 
   /** Heuristic: the send control flips to a stop control, or the DOM starts streaming. */
-  private async turnStarted(
-    page: PlaywrightLikePage,
-    sendAnchor: AnchorInfo | null,
-  ): Promise<boolean> {
+  private async turnStarted(page: PlaywrightLikePage, sendAnchor: AnchorInfo | null): Promise<boolean> {
     try {
       // Turn "started" when a stop/generating control is visible or the send
       // control flipped to its disabled state; the composer is busy either way.
@@ -975,21 +1210,19 @@ export class PlaywrightDriver implements BrowserDriver {
         const nodes = Array.from(document.querySelectorAll('[role="button"], button'));
         const isBusy = nodes.some((b) => {
           const label = ((b.getAttribute("aria-label") ?? "") + " " + (b.textContent ?? "")).toLowerCase();
-          return (label.includes("stop") || label.includes("generating")) && (b as HTMLElement).offsetParent !== null;
+          return (
+            (label.includes("stop") || label.includes("generating")) &&
+            (b as HTMLElement).offsetParent !== null
+          );
         });
-        const sendDisabled = nodes.some((b) => {
-          const role = b.getAttribute("role");
-          const cls = b.getAttribute("class") ?? "";
-          return (role === "button" || b.tagName === "BUTTON") && /disabled/.test(cls);
-        });
-        return { stop: isBusy, sendDisabled };
+        return { stop: isBusy };
       });
       if (state.stop) return true;
       if (sendAnchor?.selector) {
         const loc = page.locator(sendAnchor.selector);
         if ((await loc.count().catch(() => 0)) === 0) return true; // button disappeared -> turn running
       }
-      return state.stop || state.sendDisabled;
+      return state.stop;
     } catch {
       return false;
     }
@@ -1033,7 +1266,10 @@ export class PlaywrightDriver implements BrowserDriver {
           const buttons = Array.from(document.querySelectorAll('[role="button"], button'));
           const stopShown = buttons.some((b) => {
             const label = ((b.getAttribute("aria-label") ?? "") + " " + (b.textContent ?? "")).toLowerCase();
-            return (label.includes("stop") || label.includes("generating")) && (b as HTMLElement).offsetParent !== null;
+            return (
+              (label.includes("stop") || label.includes("generating")) &&
+              (b as HTMLElement).offsetParent !== null
+            );
           });
           const bodyText = (document.body?.innerText || "").toLowerCase();
           return {
@@ -1114,19 +1350,22 @@ export class PlaywrightDriver implements BrowserDriver {
   }
 
   async checkHealth(cfg: StoredWebProviderConfig): Promise<BrowserHealthResult> {
+    return this.queueProfileOperation(cfg.profileDir, () => this.checkHealthOnProfile(cfg));
+  }
+
+  private async checkHealthOnProfile(cfg: StoredWebProviderConfig): Promise<BrowserHealthResult> {
     const start = Date.now();
     const pw = await this.loadPlaywright();
     if (!pw) {
       return this.fallback.checkHealth(cfg);
     }
+
+    await this.prepareProfileMaintenance(cfg.profileDir);
     try {
       if (!fs.existsSync(cfg.profileDir)) {
         fs.mkdirSync(cfg.profileDir, { recursive: true, mode: 0o700 });
       }
-      const context = (await pw.chromium.launchPersistentContext(
-        cfg.profileDir,
-        this.buildContextOptions(cfg, true),
-      )) as {
+      const context = (await this.openContext(pw, cfg)) as {
         newPage: () => Promise<Record<string, unknown>>;
         pages: () => Array<Record<string, unknown>>;
         addCookies?: (cookies: unknown[]) => Promise<void>;
@@ -1144,7 +1383,9 @@ export class PlaywrightDriver implements BrowserDriver {
         // DeepSeek's edge answers the bare navigation with a 202 loading shell and
         // only decides where to send the tab once React runs. Waiting only for
         // "commit" misreads that shell as a success, so settle on the real page.
-        const response = await page.goto(cfg.loginUrl, { waitUntil: "domcontentloaded", timeout: 30_000 }).catch(() => null);
+        const response = await page
+          .goto(cfg.loginUrl, { waitUntil: "domcontentloaded", timeout: 30_000 })
+          .catch(() => null);
         const status = response?.status();
         const settle = await this.settleProviderPage(page, cfg);
         const edgeBlocked = Boolean(
@@ -1154,7 +1395,9 @@ export class PlaywrightDriver implements BrowserDriver {
               return (
                 bodyText.includes("request blocked") ||
                 bodyText.includes("could not be satisfied") ||
-                Boolean(document.querySelector("#captcha-container, #challenge-container, [id*='waf-challenge']"))
+                Boolean(
+                  document.querySelector("#captcha-container, #challenge-container, [id*='waf-challenge']"),
+                )
               );
             })
             .catch(() => false),
@@ -1205,8 +1448,9 @@ export class PlaywrightDriver implements BrowserDriver {
           );
           return {
             hasTurnstile:
-              Boolean(document.querySelector('[class*="cf-turnstile"], iframe[src*="challenges.cloudflare.com"]')) ||
-              bodyText.includes("verify you are human"),
+              Boolean(
+                document.querySelector('[class*="cf-turnstile"], iframe[src*="challenges.cloudflare.com"]'),
+              ) || bodyText.includes("verify you are human"),
             hasCaptcha:
               Boolean(document.querySelector('[class*="captcha"], iframe[src*="captcha"]')) ||
               bodyText.includes("captcha"),
@@ -1233,7 +1477,9 @@ export class PlaywrightDriver implements BrowserDriver {
             ok: false,
             driverMode: "playwright",
             challengeType: probe.hasCaptcha ? "captcha" : "login_wall",
-            detail: probe.hasCaptcha ? "CAPTCHA verification detected in Playwright DOM" : "Provider login required",
+            detail: probe.hasCaptcha
+              ? "CAPTCHA verification detected in Playwright DOM"
+              : "Provider login required",
             latencyMs: Date.now() - start,
           };
         }
@@ -1262,18 +1508,21 @@ export class PlaywrightDriver implements BrowserDriver {
   }
 
   async discoverModels(cfg: StoredWebProviderConfig): Promise<DiscoveredModelCandidate[]> {
+    return this.queueProfileOperation(cfg.profileDir, () => this.discoverModelsOnProfile(cfg));
+  }
+
+  private async discoverModelsOnProfile(cfg: StoredWebProviderConfig): Promise<DiscoveredModelCandidate[]> {
     const pw = await this.loadPlaywright();
     if (!pw) {
       return this.fallback.discoverModels(cfg);
     }
+
+    await this.prepareProfileMaintenance(cfg.profileDir);
     try {
       if (!fs.existsSync(cfg.profileDir)) {
         fs.mkdirSync(cfg.profileDir, { recursive: true, mode: 0o700 });
       }
-      const context = (await pw.chromium.launchPersistentContext(
-        cfg.profileDir,
-        this.buildContextOptions(cfg, true),
-      )) as {
+      const context = (await this.openContext(pw, cfg)) as {
         newPage: () => Promise<Record<string, unknown>>;
         pages: () => Array<Record<string, unknown>>;
         addCookies?: (cookies: unknown[]) => Promise<void>;
@@ -1291,16 +1540,16 @@ export class PlaywrightDriver implements BrowserDriver {
           const collected = new Set<string>();
           const selectors =
             pid === "deepseek_web"
-              ? ['[data-model-id]', '[class*="model"]', 'button']
+              ? ["[data-model-id]", '[class*="model"]', "button"]
               : pid === "qwen_web"
-                ? ['[data-model]', '[class*="model-selector"] *', 'button']
+                ? ["[data-model]", '[class*="model-selector"] *', "button"]
                 : pid === "z_ai_web"
-                  ? ['[data-model-id]', '[class*="model-select"] *', 'button']
+                  ? ["[data-model-id]", '[class*="model-select"] *', "button"]
                   : [
-                      'ms-model-selector button',
+                      "ms-model-selector button",
                       '[data-test-id*="model"]',
-                      'mat-option',
-                      '[data-model-id]',
+                      "mat-option",
+                      "[data-model-id]",
                       '[aria-label*="Gemini"]',
                     ];
           for (const sel of selectors) {
@@ -1308,11 +1557,7 @@ export class PlaywrightDriver implements BrowserDriver {
               const attr = el.getAttribute("data-model-id") || el.getAttribute("data-model") || "";
               const txt = (el.textContent || "").trim();
               const candidate = attr || txt;
-              if (
-                candidate &&
-                candidate.length < 48 &&
-                /deepseek|qwen|gemini|glm/i.test(candidate)
-              ) {
+              if (candidate && candidate.length < 48 && /deepseek|qwen|gemini|glm/i.test(candidate)) {
                 collected.add(candidate.toLowerCase().replace(/\s+/g, "-"));
               }
             }
@@ -1330,10 +1575,20 @@ export class PlaywrightDriver implements BrowserDriver {
               const caps: ModelCapability[] = [];
               if (lower.includes("image")) caps.push("image_gen");
               else {
-                if (lower.includes("reason") || lower.includes("r1") || lower.includes("pro") || lower.includes("hydrogen")) {
+                if (
+                  lower.includes("reason") ||
+                  lower.includes("r1") ||
+                  lower.includes("pro") ||
+                  lower.includes("hydrogen")
+                ) {
                   caps.push("reasoning");
                 }
-                if (lower.includes("vl") || lower.includes("omni") || lower.includes("vision") || cfg.id === "ai_studio_web") {
+                if (
+                  lower.includes("vl") ||
+                  lower.includes("omni") ||
+                  lower.includes("vision") ||
+                  cfg.id === "ai_studio_web"
+                ) {
                   caps.push("vision");
                 }
                 if (lower.includes("flash") || lower.includes("lite")) caps.push("fast");
@@ -1354,16 +1609,19 @@ export class PlaywrightDriver implements BrowserDriver {
   }
 
   async extractInteractiveSnapshot(cfg: StoredWebProviderConfig): Promise<CompactDomSnapshot> {
+    return this.queueProfileOperation(cfg.profileDir, () => this.extractInteractiveSnapshotOnProfile(cfg));
+  }
+
+  private async extractInteractiveSnapshotOnProfile(cfg: StoredWebProviderConfig): Promise<CompactDomSnapshot> {
     const pw = await this.loadPlaywright();
     if (!pw) return this.fallback.extractInteractiveSnapshot(cfg);
+
+    await this.prepareProfileMaintenance(cfg.profileDir);
     try {
       if (!fs.existsSync(cfg.profileDir)) {
         fs.mkdirSync(cfg.profileDir, { recursive: true, mode: 0o700 });
       }
-      const context = (await pw.chromium.launchPersistentContext(
-        cfg.profileDir,
-        this.buildContextOptions(cfg, true),
-      )) as {
+      const context = (await this.openContext(pw, cfg)) as {
         newPage: () => Promise<Record<string, unknown>>;
         pages: () => Array<Record<string, unknown>>;
         addCookies?: (cookies: unknown[]) => Promise<void>;
@@ -1390,18 +1648,25 @@ export class PlaywrightDriver implements BrowserDriver {
     selectors: Record<SelectorSlotKey, string[]>,
     snapshotHint?: CompactDomSnapshot,
   ): Promise<SelectorVerificationSummary[]> {
+    return this.queueProfileOperation(cfg.profileDir, () => this.verifySelectorsOnProfile(cfg, selectors, snapshotHint));
+  }
+
+  private async verifySelectorsOnProfile(
+    cfg: StoredWebProviderConfig,
+    selectors: Record<SelectorSlotKey, string[]>,
+    snapshotHint?: CompactDomSnapshot,
+  ): Promise<SelectorVerificationSummary[]> {
     const pw = await this.loadPlaywright();
     if (!pw) {
       return this.fallback.verifySelectors(cfg, selectors, snapshotHint);
     }
+
+    await this.prepareProfileMaintenance(cfg.profileDir);
     try {
       if (!fs.existsSync(cfg.profileDir)) {
         fs.mkdirSync(cfg.profileDir, { recursive: true, mode: 0o700 });
       }
-      const context = (await pw.chromium.launchPersistentContext(
-        cfg.profileDir,
-        this.buildContextOptions(cfg, true),
-      )) as {
+      const context = (await this.openContext(pw, cfg)) as {
         newPage: () => Promise<Record<string, unknown>>;
         pages: () => Array<Record<string, unknown>>;
         addCookies?: (cookies: unknown[]) => Promise<void>;
@@ -1428,8 +1693,14 @@ export class PlaywrightDriver implements BrowserDriver {
               const loc = page.locator(sel);
               const count = await loc.count();
               if (count === 1) {
-                const visible = await loc.first().isVisible().catch(() => false);
-                const enabled = await loc.first().isEnabled().catch(() => false);
+                const visible = await loc
+                  .first()
+                  .isVisible()
+                  .catch(() => false);
+                const enabled = await loc
+                  .first()
+                  .isEnabled()
+                  .catch(() => false);
                 if (visible && enabled) {
                   verified = { slot, selector: sel, matchedCount: 1, visible, enabled, passed: true };
                   break;
@@ -1468,19 +1739,31 @@ export class PlaywrightDriver implements BrowserDriver {
     structuredOutput: StructuredOutputSpec | null,
     requireLive = false,
     keepTab = false,
+    options: { promptText?: string; conversationId?: string } = {},
   ): Promise<ProviderResult> {
     this.lastDomDrift = null;
     this.failedChallenge = null;
-    const previous = this.chatTurns.get(cfg.profileDir) ?? Promise.resolve();
-    const turn = previous.catch(() => {}).then(() => this.runChatTurn(
-      cfg, model, messages, structuredOutput, requireLive,
-      keepTab || this.chatTestContexts.has(cfg.profileDir),
-    ));
-    this.chatTurns.set(cfg.profileDir, turn);
+    return this.queueProfileOperation(cfg.profileDir, () =>
+      this.runChatTurn(cfg, model, messages, structuredOutput, requireLive, keepTab, options),
+    );
+  }
+
+  private async prepareProfileMaintenance(profileDir: string): Promise<void> {
+    if (this.sessions.get(profileDir)?.conversationPages.size) {
+      throw new HttpError(409, "This profile has active conversations. Close their tabs or wait for idle cleanup.");
+    }
+    await this.closeSession(profileDir);
+  }
+
+  private async queueProfileOperation<T>(profileDir: string, run: () => Promise<T>): Promise<T> {
+    if (this.shutdownTask) throw new Error("Browser driver is shutting down.");
+    const previous = this.chatTurns.get(profileDir) ?? Promise.resolve();
+    const turn = previous.catch(() => {}).then(run);
+    this.chatTurns.set(profileDir, turn);
     try {
       return await turn;
     } finally {
-      if (this.chatTurns.get(cfg.profileDir) === turn) this.chatTurns.delete(cfg.profileDir);
+      if (this.chatTurns.get(profileDir) === turn) this.chatTurns.delete(profileDir);
     }
   }
 
@@ -1491,148 +1774,224 @@ export class PlaywrightDriver implements BrowserDriver {
     structuredOutput: StructuredOutputSpec | null,
     requireLive = false,
     keepTab = false,
+    options: { promptText?: string; conversationId?: string } = {},
   ): Promise<ProviderResult> {
     const pw = await this.loadPlaywright();
     if (!pw) {
       if (requireLive) throw new Error("Chrome is unavailable.");
       return this.fallback.infer(cfg, model, messages, structuredOutput);
     }
-    if (!keepTab) {
-      const health = await this.checkHealth(cfg);
-      if (!health.ok && (requireLive || health.challengeType)) {
-        const err = new Error(health.detail) as Error & { challengeType?: string };
-        err.challengeType = health.challengeType ?? undefined;
-        throw err;
-      }
-    }
 
     try {
       const profileDir = cfg.profileDir;
       const fingerprint = JSON.stringify([cfg.encryptedStorageState, cfg.loginUrl, cfg.proxy]);
-      let cached = keepTab ? this.chatTestContexts.get(profileDir) : undefined;
-      if (cached && cached.fingerprint !== fingerprint) {
-        this.chatTestContexts.delete(profileDir);
-        await cached.context.close();
-        cached = undefined;
-      }
       fs.mkdirSync(profileDir, { recursive: true, mode: 0o700 });
-      const context = (cached?.context ?? await pw.chromium.launchPersistentContext(
-        profileDir, this.buildContextOptions(cfg, true),
-      )) as Record<string, unknown> & {
-        on: (event: "close", listener: () => void) => void;
-        newPage: () => Promise<Record<string, unknown>>;
-        pages: () => Array<Record<string, unknown>>;
-        addCookies?: (cookies: unknown[]) => Promise<void>;
-        addInitScript: Parameters<PlaywrightDriver["restoreSession"]>[1]["addInitScript"];
-        close: () => Promise<void>;
-      };
-      const newContext = !cached;
-      if (keepTab && newContext) {
-        cached = { context, fingerprint, ready: false };
-        this.chatTestContexts.set(profileDir, cached);
-        context.on("close", () => {
-          if (this.chatTestContexts.get(profileDir)?.context === context) this.chatTestContexts.delete(profileDir);
-        });
+
+      let session = this.sessions.get(profileDir);
+      if (session && session.fingerprint !== fingerprint) {
+        await this.closeSession(profileDir);
+        session = undefined;
       }
-      try {
-        if (newContext) await this.restoreSession(cfg, context);
-        const existingPage = context.pages()[0];
-        const page = (existingPage ?? (await context.newPage())) as unknown as PlaywrightLikePage & {
+      if (session && !options.conversationId && session.conversationPages.size === 0) {
+        const closed = (session.page as unknown as { isClosed?: () => boolean }).isClosed?.() ?? false;
+        if (closed) {
+          await this.closeSession(profileDir);
+          session = undefined;
+        }
+      }
+
+      const providerOrigin = new URL(cfg.loginUrl).origin;
+      if (!session) {
+        const context = (await this.openContext(pw, cfg)) as Record<string, unknown> & {
+          on: (event: "close", listener: () => void) => void;
+          newPage: () => Promise<Record<string, unknown>>;
+          pages: () => Array<Record<string, unknown>>;
+          addCookies?: (cookies: unknown[]) => Promise<void>;
+          addInitScript: Parameters<PlaywrightDriver["restoreSession"]>[1]["addInitScript"];
+          close: () => Promise<void>;
+        };
+        await this.restoreSession(cfg, context);
+        const page = (context.pages()[0] ?? (await context.newPage())) as unknown as PlaywrightLikePage & {
           goto: (url: string, opts?: Record<string, unknown>) => Promise<{ status(): number } | null>;
         };
-        if (!cached?.ready || !existingPage || new URL(page.url()).origin !== new URL(cfg.loginUrl).origin) {
-          const response = await page.goto(cfg.loginUrl, { waitUntil: "domcontentloaded", timeout: 25_000 });
-          const status = response?.status();
-          if (status && status >= 400) throw new Error(`Provider page returned HTTP ${status}.`);
-          if (cached) cached.ready = true;
-        }
+        session = {
+          context,
+          page,
+          conversationPages: new Map(),
+          fingerprint,
+          ready: false,
+          lastUsedMs: Date.now(),
+        };
+        this.sessions.set(profileDir, session);
+        context.on("close", () => {
+          if (this.sessions.get(profileDir)?.context === context) this.sessions.delete(profileDir);
+        });
+      }
+      const conversationId = options.conversationId;
+      let page = conversationId ? session.conversationPages.get(conversationId) : session.page;
+      if (!page || page.isClosed?.()) {
+        const context = session.context as typeof session.context & { newPage(): Promise<SessionPage> };
+        page = await context.newPage();
+        if (conversationId) {
+          const pages = session.conversationPages;
+          const ownedPage = page;
+          pages.set(conversationId, page);
+          page.on?.("close", () => {
+            if (pages.get(conversationId) === ownedPage) pages.delete(conversationId);
+          });
+        } else session.page = page;
+      }
+      let sameOrigin = false;
+      try {
+        sameOrigin = new URL(page.url()).origin === providerOrigin;
+      } catch {
+        // A page without a usable URL needs its initial navigation.
+      }
+      if (!session.ready || !sameOrigin) {
+        const response = await page.goto(cfg.loginUrl, {
+          waitUntil: "domcontentloaded",
+          timeout: 25_000,
+        });
+        const status = response?.status();
+        if (status && status >= 400) throw new Error(`Provider page returned HTTP ${status}.`);
+        session.ready = true;
+      }
+      this.touchSession(profileDir, session);
 
+      try {
         if (cfg.id === "ai_studio_web") {
           return await this.aiStudioAdapter.inferOnPlaywrightPage(page, cfg, model, messages);
         }
 
         const selectors = cfg.selectorProfile.selectors;
         const guard = await this.assertProviderReady(page, cfg, selectors.challengeIndicator, keepTab);
-        if (!guard.ok) throw this.challengeError(guard.detail);
+        if (!guard.ok) throw this.challengeError(guard.detail, guard.challengeType ?? "login_wall");
 
         // The prompt carries agent context (system/tool history). Long prompts are
         // typed humanly for a stretch and pasted for the remainder, like a person
         // working with a large clipboard payload.
-        const promptText = messages
-          .map((m) => `[${m.role.toUpperCase()}]\n${msgText(m.content)}`)
-          .join("\n\n")
-          .trim();
+        // Talk like a person: labels and tool protocol only appear when the turn
+        // actually needs them (see prompt/humanPrompt.ts).
+        const promptText = options.promptText?.trim() || buildHumanPrompt(messages).text;
         const pacing = this.pacingFor(cfg);
         const humanPage = page as unknown as PlaywrightLikePage & HumanPointerPage & HumanKeyboardPage;
 
-        const promptSelectors = cfg.id === "deepseek_web"
-          ? ["textarea#chat-input", ...selectors.promptInput]
-          : selectors.promptInput;
-        const sendSelectors = cfg.id === "deepseek_web"
-          ? [...selectors.sendButton, '[role="button"].ds-button--primary:not(.ds-button--disabled)']
-          : selectors.sendButton;
+        const promptSelectors =
+          cfg.id === "deepseek_web"
+            ? ["textarea#chat-input", ...selectors.promptInput]
+            : selectors.promptInput;
+        const sendSelectors =
+          cfg.id === "deepseek_web"
+            ? [...selectors.sendButton, '[role="button"].ds-button--primary:not(.ds-button--disabled)']
+            : selectors.sendButton;
         const anchorTimeout = keepTab ? 12_000 : 4_500;
 
         // DeepSeek streams state updates as well as text. Use its rendered answer.
         const deepseekAnswerSelector = ".ds-markdown";
-        const previousAnswers = cfg.id === "deepseek_web"
-          ? await page.locator(deepseekAnswerSelector).count().catch(() => 0)
-          : 0;
-        const previousText = cfg.id === "deepseek_web" && previousAnswers > 0
-          ? await this.lastAnswerText(page, deepseekAnswerSelector)
-          : "";
+        const previousAnswers =
+          cfg.id === "deepseek_web"
+            ? await page
+                .locator(deepseekAnswerSelector)
+                .count()
+                .catch(() => 0)
+            : 0;
+        const previousText =
+          cfg.id === "deepseek_web" && previousAnswers > 0
+            ? await this.lastAnswerText(page, deepseekAnswerSelector)
+            : "";
         const tap = attachResponseInterceptor(page, cfg.id);
         try {
           const promptAnchor = await findVisibleAnchor(
-            page, cfg.id, "promptInput", promptSelectors, selectors.challengeIndicator,
+            page,
+            cfg.id,
+            "promptInput",
+            promptSelectors,
+            selectors.challengeIndicator,
             { timeoutMs: anchorTimeout },
           );
-          const typed = await this.typePromptLikeHuman(humanPage, humanPage, promptAnchor, promptText, pacing);
+          const typed = await this.typePromptLikeHuman(
+            humanPage,
+            humanPage,
+            promptAnchor,
+            promptText,
+            pacing,
+          );
 
           // A person takes a breath before sending; DeepSeek disables the send
           // control until the composer's change handler has run.
           await humanPause(pacing, 320, 1250);
+          tap.markSubmission();
           const sendAnchor = await this.pressSendLikeHuman(
-            humanPage, cfg.id, humanPage, sendSelectors, selectors.challengeIndicator, typed.keystrokes, pacing,
+            humanPage,
+            cfg.id,
+            humanPage,
+            sendSelectors,
+            selectors.challengeIndicator,
+            typed.keystrokes,
+            pacing,
+            tap,
+            promptAnchor.selector,
+            promptText,
           );
 
           if (cfg.id === "deepseek_web") {
-            const answer = await this.waitForDeepSeekAnswer(
-              page, deepseekAnswerSelector, previousAnswers, previousText, sendAnchor, pacing,
-            );
-            const tapped = tap.getLatestText();
-            // The DOM renders the complete Markdown; the tap covers the case
-            // where the answer block is virtualized away before it is read.
-            const content = answer || tapped || "";
-            if (!content) throw new Error("DeepSeek did not render a new chat response.");
+            let answer = "";
+            try {
+              answer = await this.waitForDeepSeekAnswer(
+                page,
+                deepseekAnswerSelector,
+                previousAnswers,
+                previousText,
+                sendAnchor,
+                pacing,
+              );
+            } catch (error) {
+              if ((error as { challengeType?: string })?.challengeType) throw error;
+              const status = await tap.waitForSubmissionResponse(0);
+              if (status === 429) throw new Error("Provider rate limited this submission (HTTP 429).");
+              if (status === null || status < 200 || status >= 300) throw error;
+            }
+            // DOM changes can be caused by a late prior turn. Only the body
+            // from the exact request correlated by the response tap is trusted.
+            const status = await tap.waitForSubmissionResponse(answer ? 1_000 : 0);
+            if (status === 429) throw new Error("Provider rate limited this submission (HTTP 429).");
+            if (status === null || status < 200 || status >= 300) {
+              throw new Error("Provider submission acceptance could not be verified.");
+            }
+            const content = tap.getLatestText() ?? "";
+            if (!content) return { content: "", finish_reason: "stop", submissionConfirmed: true };
             await readingPause(content.length, pacing);
-            return { content, finish_reason: "stop" };
+            return { content, finish_reason: "stop", submissionConfirmed: true };
           }
           const tapped = await tap.waitForText(45_000);
           if (tapped && tapped.trim()) {
-            return { content: tapped.trim(), finish_reason: "stop" };
+            return { content: tapped.trim(), finish_reason: "stop", submissionConfirmed: true };
           }
-          for (const respSel of selectors.responseContainer) {
-            const loc = page.locator(respSel);
-            if ((await loc.count().catch(() => 0)) > 0) {
-              const txt = await loc.first().innerText().catch(() => "");
-              if (txt.trim()) return { content: txt.trim(), finish_reason: "stop" };
-            }
-          }
+          const status = await tap.waitForSubmissionResponse(0);
+          if (status === 429) throw new Error("Provider rate limited this submission (HTTP 429).");
+          return { content: "", finish_reason: "stop", submissionConfirmed: status !== null && status >= 200 && status < 300 };
         } finally {
           tap.detach();
         }
       } finally {
-        if (!keepTab) await context.close();
+        // The page stays warm for the next turn; idle eviction closes it.
+        this.touchSession(profileDir, session);
       }
     } catch (err) {
       if (err instanceof Error && err.name === "DomDriftError") {
         const slot = (err as unknown as { failedSlot?: SelectorSlotKey }).failedSlot;
         this.lastDomDrift = { slot: slot ?? "promptInput", reason: err.message };
       }
-      const challengeType = (err as { challengeType?: "cloudflare" | "captcha" | "login_wall" })?.challengeType;
+      const challengeType = (err as { challengeType?: "cloudflare" | "captcha" | "login_wall" })
+        ?.challengeType;
       if (challengeType) {
-        this.failedChallenge = { type: challengeType, detail: err instanceof Error ? err.message : "Challenge detected" };
+        this.failedChallenge = {
+          type: challengeType,
+          detail: err instanceof Error ? err.message : "Challenge detected",
+        };
+        // A challenge/login wall needs human interaction; free the profile so
+        // the remote login viewport can open it.
+        await this.closeSession(cfg.profileDir).catch(() => {});
       }
       if (requireLive) throw err;
       if (
@@ -1647,27 +2006,44 @@ export class PlaywrightDriver implements BrowserDriver {
     return this.fallback.infer(cfg, model, messages, structuredOutput);
   }
 
-  async generateImage(cfg: StoredWebProviderConfig, prompt: string): Promise<{ buffer: Buffer; mimeType: string }> {
-    return this.fallback.generateImage(cfg, prompt);
+  async generateImage(
+    cfg: StoredWebProviderConfig,
+    _prompt: string,
+  ): Promise<{ buffer: Buffer; mimeType: string }> {
+    // Never return a placeholder image from a live driver: a fake 1x1 PNG looks
+    // like a successful generation and hides the fact that no image flow ran.
+    throw new Error(
+      `${cfg.name} image generation is not available in this build. Enable a provider with a verified image flow or use the simulated driver for UI work.`,
+    );
   }
 
   async openInteractiveStream(
     cfg: StoredWebProviderConfig,
     onFrame: (frame: BrowserFrameEvent) => void,
+    options?: InteractiveStreamOptions,
+  ): Promise<InteractiveBrowserSession> {
+    return this.queueProfileOperation(cfg.profileDir, () =>
+      this.openInteractiveStreamOnProfile(cfg, onFrame, options),
+    );
+  }
+
+  private async openInteractiveStreamOnProfile(
+    cfg: StoredWebProviderConfig,
+    onFrame: (frame: BrowserFrameEvent) => void,
+    options?: InteractiveStreamOptions,
   ): Promise<InteractiveBrowserSession> {
     const pw = await this.loadPlaywright();
     if (!pw) {
       throw new Error("Playwright is unavailable for live sign-in.");
     }
+
+    await this.prepareProfileMaintenance(cfg.profileDir);
     let closeContext: (() => Promise<void>) | undefined;
     try {
       if (!fs.existsSync(cfg.profileDir)) {
         fs.mkdirSync(cfg.profileDir, { recursive: true, mode: 0o700 });
       }
-      const context = (await pw.chromium.launchPersistentContext(
-        cfg.profileDir,
-        this.buildContextOptions(cfg, true),
-      )) as {
+      const context = (await this.openContext(pw, cfg)) as {
         newPage: () => Promise<Record<string, unknown>>;
         pages: () => Array<Record<string, unknown>>;
         newCDPSession: (page: unknown) => Promise<{
@@ -1679,46 +2055,86 @@ export class PlaywrightDriver implements BrowserDriver {
       };
 
       closeContext = () => context.close();
+      if (options?.restoreSession) {
+        await this.restoreSession(cfg, context as unknown as Parameters<PlaywrightDriver["restoreSession"]>[1]);
+      }
       const page = (context.pages()[0] ?? (await context.newPage())) as {
         goto: (url: string, opts?: Record<string, unknown>) => Promise<{ status(): number } | null>;
         url: () => string;
         title: () => Promise<string>;
-        mouse: { click: (x: number, y: number) => Promise<void>; wheel: (dx: number, dy: number) => Promise<void> };
+        mouse: {
+          click: (x: number, y: number) => Promise<void>;
+          wheel: (dx: number, dy: number) => Promise<void>;
+          move: (x: number, y: number, options?: { steps: number }) => Promise<void>;
+          down: () => Promise<void>;
+          up: () => Promise<void>;
+        };
         keyboard: { type: (t: string) => Promise<void>; press: (k: string) => Promise<void> };
       };
 
+      const external = (context as { external?: boolean }).external === true;
+      if (external) {
+        const tab = page as typeof page & {
+          setViewportSize(size: { width: number; height: number }): Promise<void>;
+          bringToFront(): Promise<void>;
+        };
+        await tab.setViewportSize(EXTERNAL_VIEWPORT);
+        await tab.bringToFront();
+      }
+      const viewport = (page as typeof page & {
+        viewportSize(): { width: number; height: number } | null;
+      }).viewportSize();
       const cdp = await context.newCDPSession(page);
-      cdp.on("Page.screencastFrame", async (payload) => {
-        const sessionId = payload.sessionId as number;
-        const data = String(payload.data ?? "");
+      let frameSent = false;
+      const publishFrame = async (data: string) => {
         const title = await page.title().catch(() => cfg.name);
+        frameSent = true;
         onFrame({
           type: "frame",
           driverMode: "playwright",
           mime: "image/jpeg",
           dataBase64: data,
-          width: 1024,
-          height: 640,
+          width: viewport?.width ?? 1024,
+          height: viewport?.height ?? 640,
           url: page.url(),
           title,
           challengeCleared: false,
         });
+      };
+      cdp.on("Page.screencastFrame", async (payload) => {
+        const sessionId = payload.sessionId as number;
+        await publishFrame(String(payload.data ?? ""));
         await cdp.send("Page.screencastFrameAck", { sessionId }).catch(() => {});
       });
 
       await cdp.send("Page.startScreencast", {
         format: "jpeg",
         quality: 65,
-        maxWidth: 1024,
-        maxHeight: 640,
+        maxWidth: viewport?.width ?? 1024,
+        maxHeight: viewport?.height ?? 640,
       });
       let initialNavigationMessage: string | undefined;
+      // Reopening the panel must not reload the page the user is signing in on.
+      const keepPage =
+        external && !options?.restoreSession && originOf(page.url()) === originOf(cfg.loginUrl);
       try {
-        const response = await page.goto(cfg.loginUrl, { waitUntil: "domcontentloaded", timeout: 25_000 });
+        const response = keepPage
+          ? null
+          : await page.goto(cfg.loginUrl, { waitUntil: "domcontentloaded", timeout: 25_000 });
         const status = response?.status();
         if (status && status >= 400) initialNavigationMessage = `Provider page returned HTTP ${status}.`;
       } catch {
-        initialNavigationMessage = "The provider page could not finish loading. Check the connection and try Go again.";
+        initialNavigationMessage =
+          "The provider page could not finish loading. Check the connection and try Go again.";
+      }
+
+      // An existing, unchanged tab may not emit a new screencast frame after reconnect.
+      if (!frameSent) {
+        const snapshot: unknown = await cdp.send("Page.captureScreenshot", {
+          format: "jpeg", quality: 65,
+        }).catch(() => undefined);
+        const data = (snapshot as { data?: string } | undefined)?.data;
+        if (data && !frameSent) await publishFrame(data);
       }
 
       return {
@@ -1726,6 +2142,47 @@ export class PlaywrightDriver implements BrowserDriver {
         initialNavigationMessage,
         async click(x: number, y: number) {
           await page.mouse.click(x, y);
+        },
+        async pointer(phase, x, y) {
+          if (phase === "cancel") {
+            await page.mouse.up();
+            return;
+          }
+          await page.mouse.move(x, y);
+          if (phase === "down") await page.mouse.down();
+          if (phase === "up") {
+            await page.mouse.up();
+            if (cfg.id === "qwen_web" && process.env.WMADAPTER_QWEN_DOM_DEBUG === "true") {
+              for (const delay of [150, 900, 2000]) {
+                setTimeout(() => {
+                  void cdp.send("Runtime.evaluate", {
+                    expression: `(() => {
+                      const text = document.body?.innerText ?? "";
+                      return {
+                        verificationVisible: /access verification/i.test(text),
+                        rejectionVisible: /verification failed|please try again/i.test(text),
+                        iframeCount: document.querySelectorAll("iframe").length
+                      };
+                    })()`,
+                    returnByValue: true,
+                  }).then((response: unknown) => {
+                    const { result } = (response ?? {}) as { result?: { value?: unknown } };
+                    const value = (result as { value?: unknown } | undefined)?.value;
+                    if (value) console.info("[qwen-dom] after pointer release", delay, value);
+                  }).catch(() => {});
+                }, delay).unref();
+              }
+            }
+          }
+        },
+        async drag(fromX: number, fromY: number, x: number, y: number) {
+          await page.mouse.move(fromX, fromY);
+          await page.mouse.down();
+          try {
+            await page.mouse.move(x, y, { steps: 12 });
+          } finally {
+            await page.mouse.up();
+          }
         },
         async scroll(deltaY: number) {
           await page.mouse.wheel(0, deltaY);

@@ -118,8 +118,20 @@ migrated once and kept as `store.json.pre-sqlite.bak`.
 
 ## Browser sessions
 
-`PlaywrightDriver` launches a persistent Chromium profile per provider. Each
-turn is humanized (`browser/humanize.ts`):
+Human-behavior rules (pacing, warm sessions, prompt shaping, tool-text
+protocol) belong exclusively to the browser path. API-key providers — Gemini,
+Z.ai and custom OpenAI-compatible APIs — are management plus plain HTTP
+egress: they never load Playwright, never pace turns and never receive the
+tool-text bridge, because their clients use native `tool_calls`.
+
+`PlaywrightDriver` keeps one warm persistent Chromium session per provider
+profile and reuses the current chat page across turns; re-navigating to the
+provider root on every request creates a new chat and is a strong automation
+signal. Sessions expire after an idle period and are closed before one-off tasks
+(health check, discovery, remote login) so those can own the profile. Each turn
+is humanized (`browser/humanize.ts`) and the prompt is built by
+`prompt/humanPrompt.ts`, which sends a single plain message verbatim and only
+falls back to labelled text when tools or tool results are involved:
 
 - stable per-profile fingerprint (UA, Client Hints, locale, timezone, viewport)
 - stealth init script (`navigator.webdriver`, plugins, permissions)

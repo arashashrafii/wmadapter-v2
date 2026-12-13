@@ -12,7 +12,7 @@ tokens, cookies or personal data.
 ```bash
 git clone https://github.com/arashashrafii/wmadapter-v2.git
 cd wmadapter-v2
-npm ci
+npm install
 cp .env.example .env
 npm run build
 npm run start:test        # http://127.0.0.1:11556, isolated .test-state/
