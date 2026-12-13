@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Automatic routes try healthy official free API models (Gemini and Z.ai pools)
+  before other candidates, under every category policy, and skip pool keys whose
+  configured `rpmLimit` / `rpdLimit` is used up. Explicit models and combos are unchanged.
+
+### Fixed
+
+- API pool key usage counters now reset after 60 seconds and 24 hours. Before, they
+  only grew.
+
 ### Removed
 
 - OpenClaw-specific plugin, setup snippets, context-budget configuration, and evolution rules.
