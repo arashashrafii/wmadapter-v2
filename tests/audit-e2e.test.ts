@@ -70,6 +70,7 @@ test("WMAdapter v2 full end-to-end audit suite", { timeout: 60_000 }, async (t) 
       WMADAPTER_MASTER_KEY: "",
       WMADAPTER_SESSION_SECRET: "",
       WMADAPTER_PUBLIC_BASE_URL: "",
+      WMADAPTER_BROWSER_EXECUTABLE: path.join(tmpRoot, "no-browser"),
     },
     stdio: ["ignore", "pipe", "pipe"],
   });
@@ -537,6 +538,53 @@ test("WMAdapter v2 full end-to-end audit suite", { timeout: 60_000 }, async (t) 
       "Challenge link notice should appear in reasoning_content",
     );
     assert.ok(fullSse.includes("data: [DONE]"), "Held SSE stream should resume and finish with [DONE]");
+  });
+
+  await t.test("Qwen Test chat issues a verification link and resumes the same stream", async () => {
+    const response = await fetch(`${baseUrl}/admin/playground/chat/stream`, {
+      method: "POST",
+      headers: adminHeaders(),
+      body: JSON.stringify({ qwenTest: true, simulateChallenge: true }),
+      signal: AbortSignal.timeout(15_000),
+    });
+    assert.equal(response.status, 200);
+    assert.match(response.headers.get("content-type") ?? "", /text\/event-stream/);
+
+    const reader = response.body!.pipeThrough(new TextDecoderStream()).getReader();
+    let stream = "";
+    let verified = false;
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        stream += value;
+        const challengeFrame = stream.match(/event: challenge_link\ndata: ([^\n]+)\n\n/);
+        if (verified || !challengeFrame) continue;
+        assert.doesNotMatch(stream, /event: result/);
+        const challenge = JSON.parse(challengeFrame[1]);
+        assert.equal(challenge.providerId, "qwen_web");
+        const link = new URL(challenge.challengeUrl);
+        assert.equal(link.origin, baseUrl);
+        assert.match(link.pathname, /^\/challenge\//);
+        const confirm = await fetch(`${baseUrl}/api${link.pathname}/verify`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ confirmSolved: true }),
+        });
+        assert.equal(confirm.status, 200);
+        verified = true;
+      }
+    } finally {
+      await reader.cancel();
+    }
+    assert.equal(verified, true);
+    assert.doesNotMatch(stream, /event: error/);
+    const resultFrame = stream.match(/event: result\ndata: ([^\n]+)\n\n/);
+    assert.ok(resultFrame);
+    const result = JSON.parse(resultFrame[1]);
+    assert.equal(result.resolvedProvider, "qwen_web");
+    assert.ok(result.content.trim());
+    assert.match(stream, /event: done/);
   });
 
   await t.test("7. Simulated DOM_DRIFT -> SelectorHealer -> Evolution Approve & Rollback", async () => {

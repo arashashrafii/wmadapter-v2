@@ -582,6 +582,7 @@ export const App: React.FC = () => {
 
           {activeTab === "providers" && (
             <ProvidersPage
+              onOpenRemoteAuth={setRemoteAuthProvider}
               providers={providers}
               driverMode={driverMode}
               busyProviderId={busyProviderId}

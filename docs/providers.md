@@ -106,6 +106,18 @@ Qwen it sends a short live chat from a temporary Chrome profile. Both checks
 leave the saved session unchanged. **Save session** stores the supplied
 credential encrypted. **Save and test chat** saves the validated DeepSeek value in the form before testing it. **Test chat** sends a short prompt using the saved session and verifies a live response from the provider’s default chat mode. When a credential is saved, the test keeps its Chrome tab open between runs. The login form shows that a session is saved without displaying its credential.
 
+### Qwen remote sign-in
+
+**Login** starts a Chromium process with the Qwen profile and shows it in the
+panel. Playwright attaches over CDP. Sign in, then select **Save session**.
+Closing the panel only disconnects: the browser stays running and chat requests
+use it. It stops when the gateway stops. It runs headed; without `DISPLAY` the
+gateway starts Xvfb, which must be installed (`apt install xvfb`).
+
+The CDP port is chosen at random and listens on `127.0.0.1` only. Any local user
+on the server can reach it, so do not share the host with untrusted users. A
+proxy with a username falls back to a Playwright-owned browser.
+
 ### Manual Chrome sign-in in the local test environment
 
 Start Chrome with `bash scripts/test-provider-login.sh deepseek` or

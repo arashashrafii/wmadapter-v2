@@ -82,6 +82,7 @@ const SELECTOR_SLOTS: Array<{ key: SelectorSlotKey; label: string }> = [
 ];
 
 interface ProvidersPageProps {
+  onOpenRemoteAuth: (provider: AdminProvider) => void;
   providers: AdminProvider[];
   driverMode: BrowserDriverMode;
   busyProviderId: string | null;
@@ -98,6 +99,7 @@ interface ProvidersPageProps {
 }
 
 export const ProvidersPage: React.FC<ProvidersPageProps> = ({
+  onOpenRemoteAuth,
   providers,
   driverMode,
   busyProviderId,
@@ -165,6 +167,8 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
   // StorageState Import/Export Modal
   const [stateProvider, setStateProvider] = useState<AdminProvider | null>(null);
   const [importCookies, setImportCookies] = useState(true);
+  const [testChallengeUrl, setTestChallengeUrl] = useState<string | null>(null);
+  const [cookieValidationAttempt, setCookieValidationAttempt] = useState<string | null>(null);
   const [stateImportNote, setStateImportNote] = useState("");
   const [stateImportTone, setStateImportTone] = useState<"info" | "ok" | "err">("info");
   const [stateImportPending, setStateImportPending] = useState(false);
@@ -520,6 +524,7 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
     setImportCookies(false);
     setStateImportNote("");
     setStateImportTone("info");
+    setTestChallengeUrl(null);
     try {
       const res = await wmadapterClient.getStorageState(p.id);
       setStateJson(res.storageStateJson);
@@ -544,6 +549,30 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
             : { cookieHeader: stateJson, checkOnly }
           : { storageStateJson: stateJson },
       );
+      if (checkOnly && result.pending && result.attemptId) {
+        const attemptId = result.attemptId;
+        setCookieValidationAttempt(attemptId);
+        setTestChallengeUrl(result.challengeUrl ?? null);
+        setStateImportNote(result.verificationNote ?? "Waiting for human verification to resume validation…");
+        for (;;) {
+          await new Promise((resolve) => window.setTimeout(resolve, 1000));
+          const status = await wmadapterClient.getCookieValidationStatus(attemptId);
+          if (status.challengeUrl) setTestChallengeUrl(status.challengeUrl);
+          if (status.status === "succeeded") {
+            setTestChallengeUrl(null);
+            setCookieValidationAttempt(null);
+            setStateImportTone("ok");
+            setStateImportNote(status.result || "Provider session validated. Nothing was saved.");
+            return;
+          }
+          // "validating" and "finishing" mean the user is still completing the challenge.
+          if (["failed", "cancelled", "expired"].includes(status.status)) {
+            setTestChallengeUrl(null);
+            setCookieValidationAttempt(null);
+            throw new Error(`${status.result || `Cookie validation ${status.status}.`} No session was saved.`);
+          }
+        }
+      }
       if (result.verificationNote) {
         if (stateProvider.id === "deepseek_web") setTokenValidated(true);
         // A pasted DeepSeek token is validated and then stored in one action:
@@ -584,6 +613,7 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
       await onRefresh();
     } catch (err) {
       setStateImportTone("err");
+      setTestChallengeUrl((err as Error & { challengeUrl?: string }).challengeUrl ?? null);
       setStateImportNote(err instanceof Error ? err.message : "Failed to import session.");
     } finally {
       setStateImportPending(false);
@@ -594,6 +624,7 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
     if (!stateProvider || stateImportPending) return;
     setStateImportPending(true);
     setStateImportTone("info");
+    setTestChallengeUrl(null);
     const draft = stateProvider.id === "deepseek_web" ? stateJson.trim() : "";
     setStateImportNote(
       draft ? "Saving the validated token and testing chat…" : "Testing chat with the saved session…",
@@ -605,7 +636,25 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
         setStateJson("");
         void onRefresh();
       }
-      const { reply } = await wmadapterClient.testProviderChat(stateProvider.id);
+      let reply = "";
+      if (stateProvider.id === "qwen_web") {
+        let streamError: string | undefined;
+        await wmadapterClient.streamPlaygroundChat(
+          { model: "qwen_web/qwen-chat", prompt: "Reply with OK.", enableTestTool: false, qwenTest: true },
+          {
+            onChallengeLink: ({ challengeUrl }) => {
+              setTestChallengeUrl(challengeUrl);
+              setStateImportNote("Waiting for human verification. This test will resume after you confirm.");
+            },
+            onResult: ({ content }) => { reply = content ?? ""; },
+            onError: ({ message }) => { streamError = message; },
+          },
+        );
+        if (streamError) throw new Error(streamError);
+        if (!reply.trim()) throw new Error("Qwen did not return a live chat response.");
+      } else {
+        ({ reply } = await wmadapterClient.testProviderChat(stateProvider.id));
+      }
       setStateImportTone("ok");
       setStateImportNote(`Live chat replied: ${reply}`);
     } catch (err) {
@@ -617,6 +666,7 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
           : message,
       );
     } finally {
+      setTestChallengeUrl(null);
       setStateImportPending(false);
     }
   };
@@ -1103,6 +1153,10 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
                 <button
                   type="button"
                   onClick={() => {
+                    if (provider.id === "qwen_web" && driverMode === "playwright") {
+                      onOpenRemoteAuth(provider);
+                      return;
+                    }
                     setStateJson("");
                     setImportCookies(true);
                     setTokenValidated(false);
@@ -1114,6 +1168,22 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
                 >
                   Login
                 </button>
+                {provider.id === "qwen_web" && driverMode === "playwright" && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setStateJson("");
+                      setImportCookies(true);
+                      setTokenValidated(false);
+                      setStateImportNote("");
+                      setStateImportTone("info");
+                      setStateProvider(provider);
+                    }}
+                    className="rounded border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-200 hover:bg-slate-800"
+                  >
+                    Import cookies
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => void openStorageStateModal(provider)}
@@ -1310,7 +1380,10 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
               </div>
               <button
                 type="button"
-                onClick={() => setKeyDrawerProviderId(null)}
+                onClick={() => {
+                  setKeyDrawerProviderId(null);
+                  setKeyDrawerSnapshot(null);
+                }}
                 className="rounded p-1.5 text-slate-400 hover:bg-slate-800 cursor-pointer"
               >
                 <X className="h-4 w-4" />
@@ -2145,6 +2218,21 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
                     }`}
                   >
                     {stateImportNote}
+                    {testChallengeUrl && (
+                      <a href={testChallengeUrl} className="ml-2 underline" target="_blank" rel="noreferrer">
+                        Open human verification
+                      </a>
+                    )}
+                    {cookieValidationAttempt && (
+                      <button className="ml-3 underline" onClick={() => {
+                        void wmadapterClient.cancelCookieValidation(cookieValidationAttempt);
+                        setCookieValidationAttempt(null);
+                        setTestChallengeUrl(null);
+                        setStateImportPending(false);
+                        setStateImportTone("err");
+                        setStateImportNote("Cookie validation cancelled. No session was saved.");
+                      }}>Cancel validation</button>
+                    )}
                   </p>
                 )}
 

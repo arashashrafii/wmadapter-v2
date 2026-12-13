@@ -21,7 +21,7 @@
     "format": "prettier --write .",
     "format:check": "prettier --check .",
     "test": "npm run test:unit",
-    "test:unit": "node --import tsx --test tests/audit-e2e.test.ts tests/humanized-browser.test.ts tests/store-sqlite.test.ts tests/api-keys.test.ts tests/human-prompt.test.ts tests/web-protocol.test.ts tests/router-web-budget.test.ts tests/web-repair.test.ts"
+    "test:unit": "node --import tsx --test tests/audit-e2e.test.ts tests/humanized-browser.test.ts tests/conversation-tabs.test.ts tests/store-sqlite.test.ts tests/api-keys.test.ts tests/human-prompt.test.ts tests/web-protocol.test.ts tests/router-web-budget.test.ts tests/web-repair.test.ts tests/challenge-validation.test.ts tests/remote-pointer.test.ts tests/cookie-validation-flow.test.ts tests/shared-browser.test.ts"
   },
   "repository": {
     "type": "git",
@@ -47,9 +47,9 @@
   },
   "homepage": "https://github.com/arashashrafii/wmadapter-v2#readme",
   "devDependencies": {
-    "@types/node": "^26.4.1",
-    "playwright": "^1.65.1",
-    "prettier": "^3.10.1"
+    "@types/node": "^26.6.12",
+    "playwright": "^1.66.0",
+    "prettier": "^3.10.2"
   },
   "dependencies": {
     "@tailwindcss/vite": "^4.3.5",

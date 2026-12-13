@@ -19,6 +19,18 @@ The dashboard is served at `http://127.0.0.1:11556` in test mode and
 `http://127.0.0.1:11555` in product mode. `npm run dev` starts the Vite dev
 server on `:3000` for UI work.
 
+### Provider environment profile
+
+Copy `.env.example` to `.env`; provider settings and credentials are loaded from
+that file when starting with the CLI or `npm run dev`. `WMADAPTER_PROVIDER_CONFIG_SOURCE=env`
+makes the environment authoritative for Gemini and Z.ai API pools, custom
+OpenAI-compatible APIs, and DeepSeek, Qwen, AI Studio and Z.ai web sessions.
+Empty credentials disable access to those providers instead of falling back to
+credentials saved in the store. API key pools and custom APIs are JSON arrays;
+web credentials are Playwright `storageState` JSON. Keep `.env` private; it is
+gitignored. Set the source to `database` to return to persisted provider
+configuration after the temporary environment-backed phase.
+
 ## Commands
 
 | Command | What it does |

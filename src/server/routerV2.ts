@@ -515,9 +515,11 @@ export class SmartGatewayRouter {
     chat: ChatRequest;
     structuredOutput: StructuredOutputSpec | null;
     conversationId: string;
+    tabConversationId?: string;
     taskHeader?: string | null;
     requestOriginUrl?: string;
     simulateChallenge?: boolean;
+    requireLiveWeb?: boolean;
     simulateDomDrift?: boolean;
     onDomDrift?: (report: HealSelectorsResult) => void;
     onChallengeLink?: (info: {
@@ -898,35 +900,35 @@ export class SmartGatewayRouter {
       // default 1,500-character history quote truncation.
       const webPromptText = budgetedWeb.promptText;
 
-      const runWebTurn = async (allowRepair = true): Promise<ProviderResult> => {
+      const runWebTurn = async (allowRepair = true, cfg = webCfg): Promise<ProviderResult> => {
         jobRec.status = "queued";
         const queueStart = Date.now();
         return buildWebProviderInferenceWrapper(
-          webCfg,
+          cfg,
           this.store,
           this.resilience,
           async () => {
             jobRec.queueWaitMs = Date.now() - queueStart;
             jobRec.status = params.chat.stream ? "streaming_heartbeat" : "running";
             return this.driver.infer(
-              webCfg,
+              cfg,
               step.modelId,
               bridgedChat.messages,
               params.structuredOutput,
-              false,
-              false,
-              { promptText: webPromptText },
+              params.requireLiveWeb ?? false,
+              Boolean(params.requireLiveWeb && cfg.encryptedStorageState),
+              { promptText: webPromptText, conversationId: params.tabConversationId },
             );
           },
           callableTools as unknown as Array<{ function?: { name?: string } }>,
           allowRepair ? async () => this.driver.infer(
-            webCfg,
+            cfg,
             step.modelId,
             bridgedChat.messages,
             params.structuredOutput,
-            false,
-            false,
-            { promptText: `${webPromptText}\n\nYour previous response was empty or did not follow the required response protocol. Give a valid user-facing text response now. Do not call tools or repeat any action.` },
+            params.requireLiveWeb ?? false,
+            Boolean(params.requireLiveWeb && cfg.encryptedStorageState),
+            { conversationId: params.tabConversationId, promptText: `${webPromptText}\n\nYour previous response was empty or did not follow the required response protocol. Give a valid user-facing text response now. Do not call tools or repeat any action.` },
           ) : undefined,
           params.chat.messages.slice(Math.max(0, params.chat.messages.map((message) => message.role).lastIndexOf("user"))).some((message) => message.role === "tool"),
         );
@@ -1032,6 +1034,7 @@ export class SmartGatewayRouter {
               async () =>
                 this.driver.infer(refreshedCfg, step.modelId, bridgedChat.messages, params.structuredOutput, false, false, {
                   promptText: webPromptText,
+                  conversationId: params.tabConversationId,
                 }),
               callableTools as unknown as Array<{ function?: { name?: string } }>,
             );
@@ -1160,7 +1163,7 @@ export class SmartGatewayRouter {
 
           if (holdOutcome === "resolved") {
             this.resilience.resumeProvider(webCfg.id);
-            const resumedResult = await runWebTurn();
+            const resumedResult = await runWebTurn(true, this.store.get().webProviders[webCfg.id]);
             const resumedLatency = Date.now() - hopStart;
             hops.push({
               providerId: webCfg.id,
