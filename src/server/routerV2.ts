@@ -515,6 +515,7 @@ export class SmartGatewayRouter {
     chat: ChatRequest;
     structuredOutput: StructuredOutputSpec | null;
     conversationId: string;
+    tabConversationId?: string;
     taskHeader?: string | null;
     requestOriginUrl?: string;
     simulateChallenge?: boolean;
@@ -916,7 +917,7 @@ export class SmartGatewayRouter {
               params.structuredOutput,
               params.requireLiveWeb ?? false,
               Boolean(params.requireLiveWeb && cfg.encryptedStorageState),
-              { promptText: webPromptText },
+              { promptText: webPromptText, conversationId: params.tabConversationId },
             );
           },
           callableTools as unknown as Array<{ function?: { name?: string } }>,
@@ -927,7 +928,7 @@ export class SmartGatewayRouter {
             params.structuredOutput,
             params.requireLiveWeb ?? false,
             Boolean(params.requireLiveWeb && cfg.encryptedStorageState),
-            { promptText: `${webPromptText}\n\nYour previous response was empty or did not follow the required response protocol. Give a valid user-facing text response now. Do not call tools or repeat any action.` },
+            { conversationId: params.tabConversationId, promptText: `${webPromptText}\n\nYour previous response was empty or did not follow the required response protocol. Give a valid user-facing text response now. Do not call tools or repeat any action.` },
           ) : undefined,
           params.chat.messages.slice(Math.max(0, params.chat.messages.map((message) => message.role).lastIndexOf("user"))).some((message) => message.role === "tool"),
         );
@@ -1033,6 +1034,7 @@ export class SmartGatewayRouter {
               async () =>
                 this.driver.infer(refreshedCfg, step.modelId, bridgedChat.messages, params.structuredOutput, false, false, {
                   promptText: webPromptText,
+                  conversationId: params.tabConversationId,
                 }),
               callableTools as unknown as Array<{ function?: { name?: string } }>,
             );
