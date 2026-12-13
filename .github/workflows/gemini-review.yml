@@ -109,8 +109,8 @@ jobs:
                 ]
               }
             }
-          extensions: |
-            [
-              "https://github.com/gemini-cli-extensions/code-review"
-            ]
-          prompt: '/pr-code-review'
+          prompt: >-
+            Review pull request #${{ github.event.pull_request.number }} in ${{ github.repository }}.
+            Inspect the changes and relevant surrounding code. Report concrete bugs and risks
+            through the configured GitHub pull request review tools. If there are no findings,
+            submit an approval review with a concise summary.
