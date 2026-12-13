@@ -1,0 +1,872 @@
+[
+ {
+  "id": "iso-explicit",
+  "area": "conversation",
+  "title": "separate conversation_id values never share a provider session",
+  "replies": [
+   {
+    "content": "done"
+   }
+  ],
+  "observe": [
+   "calls",
+   "sessions"
+  ],
+  "steps": [
+   {
+    "path": "/v1/chat/completions",
+    "body": {
+     "model": "deepseek-chat",
+     "messages": [
+      {
+       "role": "user",
+       "content": "hello"
+      }
+     ],
+     "conversation_id": "conv-a"
+    },
+    "headers": {}
+   },
+   {
+    "path": "/v1/chat/completions",
+    "body": {
+     "model": "deepseek-chat",
+     "messages": [
+      {
+       "role": "user",
+       "content": "hello"
+      }
+     ],
+     "conversation_id": "conv-b"
+    },
+    "headers": {}
+   }
+  ]
+ },
+ {
+  "id": "iso-implicit",
+  "area": "conversation",
+  "title": "different first user messages never share a provider session",
+  "replies": [
+   {
+    "content": "done"
+   }
+  ],
+  "observe": [
+   "calls",
+   "sessions"
+  ],
+  "steps": [
+   {
+    "path": "/v1/chat/completions",
+    "body": {
+     "model": "deepseek-chat",
+     "messages": [
+      {
+       "role": "user",
+       "content": "alpha question"
+      }
+     ]
+    },
+    "headers": {}
+   },
+   {
+    "path": "/v1/chat/completions",
+    "body": {
+     "model": "deepseek-chat",
+     "messages": [
+      {
+       "role": "user",
+       "content": "beta question"
+      }
+     ]
+    },
+    "headers": {}
+   }
+  ]
+ },
+ {
+  "id": "iso-prompt",
+  "area": "conversation",
+  "title": "a prompt carries no text from another conversation",
+  "replies": [
+   {
+    "content": "done"
+   }
+  ],
+  "observe": [
+   "calls",
+   "leak"
+  ],
+  "steps": [
+   {
+    "path": "/v1/chat/completions",
+    "body": {
+     "model": "deepseek-chat",
+     "messages": [
+      {
+       "role": "user",
+       "content": "SECRET-ALPHA"
+      }
+     ],
+     "conversation_id": "conv-a"
+    },
+    "headers": {}
+   },
+   {
+    "path": "/v1/chat/completions",
+    "body": {
+     "model": "deepseek-chat",
+     "messages": [
+      {
+       "role": "user",
+       "content": "beta"
+      }
+     ],
+     "conversation_id": "conv-b"
+    },
+    "headers": {}
+   }
+  ]
+ },
+ {
+  "id": "resp-unknown",
+  "area": "conversation",
+  "title": "unknown previous_response_id is rejected",
+  "replies": [
+   {
+    "content": "done"
+   }
+  ],
+  "observe": [
+   "calls"
+  ],
+  "steps": [
+   {
+    "path": "/v1/responses",
+    "body": {
+     "model": "deepseek-chat",
+     "input": "hi",
+     "previous_response_id": "resp_missing"
+    },
+    "headers": {}
+   }
+  ]
+ },
+ {
+  "id": "so-valid",
+  "area": "structured",
+  "title": "schema-valid output is returned",
+  "replies": [
+   {
+    "content": "{\"answer\":\"ok\"}"
+   }
+  ],
+  "observe": [
+   "calls"
+  ],
+  "steps": [
+   {
+    "path": "/v1/chat/completions",
+    "body": {
+     "model": "deepseek-chat",
+     "messages": [
+      {
+       "role": "user",
+       "content": "hello"
+      }
+     ],
+     "response_format": {
+      "type": "json_schema",
+      "json_schema": {
+       "name": "answer",
+       "schema": {
+        "type": "object",
+        "required": [
+         "answer"
+        ],
+        "properties": {
+         "answer": {
+          "type": "string"
+         }
+        }
+       }
+      }
+     }
+    },
+    "headers": {}
+   }
+  ]
+ },
+ {
+  "id": "so-instruction",
+  "area": "structured",
+  "title": "the provider prompt asks for JSON matching the schema",
+  "replies": [
+   {
+    "content": "{\"answer\":\"ok\"}"
+   }
+  ],
+  "observe": [
+   "calls",
+   "asksJson"
+  ],
+  "steps": [
+   {
+    "path": "/v1/chat/completions",
+    "body": {
+     "model": "deepseek-chat",
+     "messages": [
+      {
+       "role": "user",
+       "content": "hello"
+      }
+     ],
+     "response_format": {
+      "type": "json_schema",
+      "json_schema": {
+       "name": "answer",
+       "schema": {
+        "type": "object",
+        "required": [
+         "answer"
+        ],
+        "properties": {
+         "answer": {
+          "type": "string"
+         }
+        }
+       }
+      }
+     }
+    },
+    "headers": {}
+   }
+  ]
+ },
+ {
+  "id": "so-repair",
+  "area": "structured",
+  "title": "invalid output gets one repair",
+  "replies": [
+   {
+    "content": "not json"
+   },
+   {
+    "content": "{\"answer\":\"repaired\"}"
+   }
+  ],
+  "observe": [
+   "calls"
+  ],
+  "steps": [
+   {
+    "path": "/v1/chat/completions",
+    "body": {
+     "model": "deepseek-chat",
+     "messages": [
+      {
+       "role": "user",
+       "content": "hello"
+      }
+     ],
+     "response_format": {
+      "type": "json_schema",
+      "json_schema": {
+       "name": "answer",
+       "schema": {
+        "type": "object",
+        "required": [
+         "answer"
+        ],
+        "properties": {
+         "answer": {
+          "type": "string"
+         }
+        }
+       }
+      }
+     }
+    },
+    "headers": {}
+   }
+  ]
+ },
+ {
+  "id": "so-invalid",
+  "area": "structured",
+  "title": "output invalid twice returns 502",
+  "replies": [
+   {
+    "content": "not json"
+   },
+   {
+    "content": "still not json"
+   }
+  ],
+  "observe": [
+   "calls"
+  ],
+  "steps": [
+   {
+    "path": "/v1/chat/completions",
+    "body": {
+     "model": "deepseek-chat",
+     "messages": [
+      {
+       "role": "user",
+       "content": "hello"
+      }
+     ],
+     "response_format": {
+      "type": "json_schema",
+      "json_schema": {
+       "name": "answer",
+       "schema": {
+        "type": "object",
+        "required": [
+         "answer"
+        ],
+        "properties": {
+         "answer": {
+          "type": "string"
+         }
+        }
+       }
+      }
+     }
+    },
+    "headers": {}
+   }
+  ]
+ },
+ {
+  "id": "so-tools",
+  "area": "structured",
+  "title": "structured output with tools is rejected",
+  "replies": [
+   {
+    "content": "done"
+   }
+  ],
+  "observe": [
+   "calls"
+  ],
+  "steps": [
+   {
+    "path": "/v1/chat/completions",
+    "body": {
+     "model": "deepseek-chat",
+     "messages": [
+      {
+       "role": "user",
+       "content": "hello"
+      }
+     ],
+     "response_format": {
+      "type": "json_schema",
+      "json_schema": {
+       "name": "answer",
+       "schema": {
+        "type": "object",
+        "required": [
+         "answer"
+        ],
+        "properties": {
+         "answer": {
+          "type": "string"
+         }
+        }
+       }
+      }
+     },
+     "tools": [
+      {
+       "type": "function",
+       "function": {
+        "name": "lookup",
+        "parameters": {
+         "type": "object"
+        }
+       }
+      }
+     ]
+    },
+    "headers": {}
+   }
+  ]
+ },
+ {
+  "id": "so-badtype",
+  "area": "structured",
+  "title": "unsupported response_format is rejected",
+  "replies": [
+   {
+    "content": "done"
+   }
+  ],
+  "observe": [
+   "calls"
+  ],
+  "steps": [
+   {
+    "path": "/v1/chat/completions",
+    "body": {
+     "model": "deepseek-chat",
+     "messages": [
+      {
+       "role": "user",
+       "content": "hello"
+      }
+     ],
+     "response_format": {
+      "type": "yaml"
+     }
+    },
+    "headers": {}
+   }
+  ]
+ },
+ {
+  "id": "idem-replay",
+  "area": "jobs",
+  "title": "same key and body submits once",
+  "replies": [
+   {
+    "content": "done"
+   }
+  ],
+  "observe": [
+   "calls",
+   "sameId"
+  ],
+  "steps": [
+   {
+    "path": "/v1/chat/completions",
+    "body": {
+     "model": "deepseek-chat",
+     "messages": [
+      {
+       "role": "user",
+       "content": "hello"
+      }
+     ]
+    },
+    "headers": {
+     "Idempotency-Key": "k-replay"
+    }
+   },
+   {
+    "path": "/v1/chat/completions",
+    "body": {
+     "model": "deepseek-chat",
+     "messages": [
+      {
+       "role": "user",
+       "content": "hello"
+      }
+     ]
+    },
+    "headers": {
+     "Idempotency-Key": "k-replay"
+    }
+   }
+  ]
+ },
+ {
+  "id": "idem-conflict",
+  "area": "jobs",
+  "title": "same key with a different body returns 409",
+  "replies": [
+   {
+    "content": "done"
+   }
+  ],
+  "observe": [
+   "calls"
+  ],
+  "steps": [
+   {
+    "path": "/v1/chat/completions",
+    "body": {
+     "model": "deepseek-chat",
+     "messages": [
+      {
+       "role": "user",
+       "content": "one"
+      }
+     ]
+    },
+    "headers": {
+     "Idempotency-Key": "k-conflict"
+    }
+   },
+   {
+    "path": "/v1/chat/completions",
+    "body": {
+     "model": "deepseek-chat",
+     "messages": [
+      {
+       "role": "user",
+       "content": "two"
+      }
+     ]
+    },
+    "headers": {
+     "Idempotency-Key": "k-conflict"
+    }
+   }
+  ]
+ },
+ {
+  "id": "idem-order",
+  "area": "jobs",
+  "title": "JSON key order does not change the request identity",
+  "replies": [
+   {
+    "content": "done"
+   }
+  ],
+  "observe": [
+   "calls",
+   "sameId"
+  ],
+  "steps": [
+   {
+    "path": "/v1/chat/completions",
+    "body": {
+     "model": "deepseek-chat",
+     "messages": [
+      {
+       "role": "user",
+       "content": "hello"
+      }
+     ]
+    },
+    "headers": {
+     "Idempotency-Key": "k-order"
+    }
+   },
+   {
+    "path": "/v1/chat/completions",
+    "body": {
+     "messages": [
+      {
+       "role": "user",
+       "content": "hello"
+      }
+     ],
+     "model": "deepseek-chat"
+    },
+    "headers": {
+     "Idempotency-Key": "k-order"
+    }
+   }
+  ]
+ },
+ {
+  "id": "idem-legacy",
+  "area": "jobs",
+  "title": "/v1/completions honours Idempotency-Key",
+  "replies": [
+   {
+    "content": "done"
+   }
+  ],
+  "observe": [
+   "calls"
+  ],
+  "steps": [
+   {
+    "path": "/v1/completions",
+    "body": {
+     "model": "deepseek-chat",
+     "prompt": "hello"
+    },
+    "headers": {
+     "Idempotency-Key": "k-legacy"
+    }
+   },
+   {
+    "path": "/v1/completions",
+    "body": {
+     "model": "deepseek-chat",
+     "prompt": "hello"
+    },
+    "headers": {
+     "Idempotency-Key": "k-legacy"
+    }
+   }
+  ]
+ },
+ {
+  "id": "job-async",
+  "area": "jobs",
+  "title": "async request returns 202 and can be polled",
+  "replies": [
+   {
+    "content": "done",
+    "delayMs": 300
+   }
+  ],
+  "observe": [
+   "calls"
+  ],
+  "steps": [
+   {
+    "path": "/v1/chat/completions",
+    "body": {
+     "model": "deepseek-chat",
+     "messages": [
+      {
+       "role": "user",
+       "content": "hello"
+      }
+     ]
+    },
+    "headers": {
+     "X-WMAdapter-Async": "true"
+    }
+   },
+   {
+    "method": "GET",
+    "path": "/v1/chat/completions/{id}",
+    "delayMs": 900,
+    "headers": {}
+   }
+  ]
+ },
+ {
+  "id": "job-failed-poll",
+  "area": "jobs",
+  "title": "polling a rate-limited job returns 429",
+  "replies": [
+   {
+    "error": "rate_limit",
+    "delayMs": 300
+   }
+  ],
+  "observe": [
+   "calls"
+  ],
+  "steps": [
+   {
+    "path": "/v1/chat/completions",
+    "body": {
+     "model": "deepseek-chat",
+     "messages": [
+      {
+       "role": "user",
+       "content": "hello"
+      }
+     ]
+    },
+    "headers": {
+     "X-WMAdapter-Async": "true"
+    }
+   },
+   {
+    "method": "GET",
+    "path": "/v1/chat/completions/{id}",
+    "delayMs": 900,
+    "headers": {}
+   }
+  ]
+ },
+ {
+  "id": "job-unknown",
+  "area": "jobs",
+  "title": "unknown job id returns 404",
+  "replies": [
+   {
+    "content": "done"
+   }
+  ],
+  "observe": [
+   "calls"
+  ],
+  "steps": [
+   {
+    "method": "GET",
+    "path": "/v1/chat/completions/chatcmpl-missing",
+    "headers": {}
+   }
+  ]
+ },
+ {
+  "id": "sse-ok",
+  "area": "streaming",
+  "title": "stream ends with finish_reason and [DONE]",
+  "replies": [
+   {
+    "content": "done"
+   }
+  ],
+  "observe": [
+   "calls"
+  ],
+  "steps": [
+   {
+    "path": "/v1/chat/completions",
+    "body": {
+     "model": "deepseek-chat",
+     "messages": [
+      {
+       "role": "user",
+       "content": "hello"
+      }
+     ],
+     "stream": true
+    },
+    "headers": {}
+   }
+  ]
+ },
+ {
+  "id": "sse-error",
+  "area": "streaming",
+  "title": "a failed stream sends an error event and [DONE]",
+  "replies": [
+   {
+    "error": "crash",
+    "delayMs": 300
+   }
+  ],
+  "observe": [
+   "calls"
+  ],
+  "steps": [
+   {
+    "path": "/v1/chat/completions",
+    "body": {
+     "model": "deepseek-chat",
+     "messages": [
+      {
+       "role": "user",
+       "content": "hello"
+      }
+     ],
+     "stream": true
+    },
+    "headers": {}
+   }
+  ]
+ },
+ {
+  "id": "sse-usage",
+  "area": "streaming",
+  "title": "include_usage returns a usage object",
+  "replies": [
+   {
+    "content": "done"
+   }
+  ],
+  "observe": [
+   "calls"
+  ],
+  "steps": [
+   {
+    "path": "/v1/chat/completions",
+    "body": {
+     "model": "deepseek-chat",
+     "messages": [
+      {
+       "role": "user",
+       "content": "hello"
+      }
+     ],
+     "stream": true,
+     "stream_options": {
+      "include_usage": true
+     }
+    },
+    "headers": {}
+   }
+  ]
+ },
+ {
+  "id": "err-rate",
+  "area": "errors",
+  "title": "provider rate limit returns 429",
+  "replies": [
+   {
+    "error": "rate_limit"
+   }
+  ],
+  "observe": [
+   "calls"
+  ],
+  "steps": [
+   {
+    "path": "/v1/chat/completions",
+    "body": {
+     "model": "deepseek-chat",
+     "messages": [
+      {
+       "role": "user",
+       "content": "hello"
+      }
+     ]
+    },
+    "headers": {}
+   }
+  ]
+ },
+ {
+  "id": "err-timeout",
+  "area": "errors",
+  "title": "provider timeout returns 504",
+  "replies": [
+   {
+    "error": "timeout"
+   }
+  ],
+  "observe": [
+   "calls"
+  ],
+  "steps": [
+   {
+    "path": "/v1/chat/completions",
+    "body": {
+     "model": "deepseek-chat",
+     "messages": [
+      {
+       "role": "user",
+       "content": "hello"
+      }
+     ]
+    },
+    "headers": {}
+   }
+  ]
+ },
+ {
+  "id": "err-crash",
+  "area": "errors",
+  "title": "unexpected provider failure returns 502 without internal detail",
+  "replies": [
+   {
+    "error": "crash"
+   }
+  ],
+  "observe": [
+   "calls",
+   "leak"
+  ],
+  "steps": [
+   {
+    "path": "/v1/chat/completions",
+    "body": {
+     "model": "deepseek-chat",
+     "messages": [
+      {
+       "role": "user",
+       "content": "hello"
+      }
+     ]
+    },
+    "headers": {}
+   }
+  ]
+ }
+]

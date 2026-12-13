@@ -1,0 +1,13 @@
+{
+  "iso-explicit": "missing: the browser driver gets no conversation id, so conversations share one tab",
+  "iso-implicit": "missing: the browser driver gets no conversation id, so conversations share one tab",
+  "so-instruction": "missing: the web prompt never asks for JSON or includes the schema",
+  "so-repair": "missing: no repair turn for invalid structured output",
+  "so-invalid": "missing: invalid structured output returns 503, not 502",
+  "idem-order": "missing: reordered JSON keys cause a 409 conflict",
+  "idem-legacy": "missing: /v1/completions ignores Idempotency-Key and submits again",
+  "job-failed-poll": "missing: polling a failed job returns 500",
+  "err-rate": "missing: provider rate limit returns 503, not 429",
+  "err-timeout": "missing: provider timeout returns 503, not 504",
+  "err-crash": "missing: unexpected provider failure returns 503, not 502"
+}
