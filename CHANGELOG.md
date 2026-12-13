@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+
+- Qwen Login and chat now share one independently launched Chromium, reached over CDP. It runs headed (on Xvfb when there is no display) and stays running after the sign-in panel closes.
 ### Fixed
 - Chat requests with an explicit conversation ID use separate browser tabs per conversation.
 - Profile maintenance returns HTTP 409 while conversation tabs are active, so maintenance cannot close them.

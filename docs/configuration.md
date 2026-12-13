@@ -24,7 +24,8 @@ WMAdapter v2 combines three configuration layers:
 | `WMADAPTER_API_KEY` | *(auto-generated `wm_live_...`)* | Initial or override Bearer key for `/v1/*` gateway requests |
 | `WMADAPTER_PUBLIC_BASE_URL` | `""` | Public HTTPS origin (e.g. `https://ai.yourdomain.com`) used when building `/challenge/:token` links |
 | `WMADAPTER_BROWSER_EXECUTABLE` | *(Playwright bundled Chromium)* | Path to an existing Chrome/Chromium binary (e.g. `/usr/bin/google-chrome`) |
-| `WMADAPTER_BROWSER_HEADLESS` | `true` | Set to `false` to launch visible Chrome windows for local debugging |
+| `WMADAPTER_BROWSER_HEADLESS` | *(see note)* | Unset: Playwright-owned browsers run headless and the shared Qwen browser runs headed (on `DISPLAY`, or a private Xvfb). `true` makes Qwen headless; `false` makes all browsers headed |
+| `WMADAPTER_QWEN_CDP` | `true` | Set to `false` to use a Playwright-owned browser for Qwen instead of the shared Chromium reached over CDP |
 | `WMADAPTER_HUMANIZE_SPEED` | `1` | Multiplier for typing and pointer delays (`0` disables delays in automated tests) |
 | `WMADAPTER_PAGE_SETTLE_MS` | `25000` | Max milliseconds to wait for a web provider SPA/challenge page to settle |
 | `WMADAPTER_PROVIDER_TIMEOUT_MS` | `180000` | Max milliseconds to wait for a web provider response |

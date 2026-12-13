@@ -215,6 +215,7 @@ test(
     t.after(async () => {
       for (const socket of sockets) socket.close();
       server.close();
+      await driver.shutdown();
       await rm(profileDir, { recursive: true, force: true, maxRetries: 5 });
     });
     if (manual) {
