@@ -7,6 +7,7 @@ import {
   X,
 } from "lucide-react";
 import type { InferenceJobRecord, JobStatus } from "../api/wmadapterClient";
+import { HelpTip } from "./ui/HelpTip";
 import { JobStatusBadge, formatDurationMs, formatTimestamp } from "./StatusBadge";
 
 interface LiveQueuePageProps {
@@ -67,9 +68,16 @@ export const LiveQueuePage: React.FC<LiveQueuePageProps> = ({
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h1 className="text-xl font-semibold tracking-tight text-slate-100">
-            Live Queue &amp; Jobs
-          </h1>
+          <div className="flex items-center gap-2">
+            <h1 className="text-xl font-semibold tracking-tight text-slate-100">
+              Live Queue &amp; Jobs
+            </h1>
+            <HelpTip title="Watching requests">
+              Every request gets an id, a resolved model and a status. <strong>Queued</strong> and
+              <strong>running</strong> are in flight; <strong>failed</strong> shows the exact provider
+              error. Use this page when a client appears stuck.
+            </HelpTip>
+          </div>
           <p className="mt-1 text-sm text-slate-400">
             Real-time <code className="font-mono text-slate-300">inference_jobs</code> scheduler ·{" "}
             <span className="font-mono text-cyan-300 tabular-nums">{activeCount} running</span> ·{" "}

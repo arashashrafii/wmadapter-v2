@@ -42,10 +42,10 @@ The endpoint is served at both paths:
 | Path | Used by |
 | ---- | ------- |
 | `POST /v1/images` | WM Adapter's own documented path |
-| `POST /v1/images/generations` | OpenAI-SDK clients (OpenClaw's `image_generate` tool, Pi, compatible agents) |
+| `POST /v1/images/generations` | OpenAI-SDK clients (Pi and compatible agents) |
 
 Serving the canonical OpenAI path is what makes a native OpenAI-compatible
-client work with no client-side plugin. No OpenClaw/OpenCode code is required
+client work with no client-side plugin. No client-specific code is required
 in this repository: a client is pointed at the gateway with
 `baseUrl: http://127.0.0.1:11555/v1` and selects the model.
 
@@ -110,7 +110,7 @@ Two provider behaviours are handled explicitly:
 ### Pixel dimensions versus presets
 
 OpenAI-compatible clients request concrete pixel dimensions, not presets.
-OpenClaw, for example, translates `--aspect-ratio 16:9` into
+Some compatible clients translate `--aspect-ratio 16:9` into
 `size: "2048x1152"` before sending the request. The Web flow, however, has no
 pixel-dimension input: it can only select one of the five preset shapes.
 

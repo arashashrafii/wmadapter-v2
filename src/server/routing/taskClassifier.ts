@@ -141,7 +141,7 @@ export function classifyTask(input: {
   const totalChars = allText.length;
 
   // 6. Coding agent headers or code signals
-  const codingClients = new Set(["OpenCode", "OpenClaw", "DSH", "Hermes", "Pi", "OMP"]);
+  const codingClients = new Set(["OpenCode", "DSH", "Hermes", "Pi", "OMP"]);
   const hasCodeFence = /```[a-z0-9_-]*\n/i.test(allText) || allText.includes("```");
   const hasFilePathOrTrace =
     /(?:^|[\s'"(])(?:src|app|lib|server|tests?)\/[^\s'"]+|\b[\w-]+\.(?:ts|tsx|js|jsx|py|go|rs|java|cpp|sql|yaml|yml|json|sh)\b/i.test(

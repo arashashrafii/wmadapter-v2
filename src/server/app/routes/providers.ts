@@ -1,6 +1,6 @@
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
+import os from "node:os";
 
 import type { Express } from "express";
 
@@ -12,13 +12,18 @@ import { sanitizeSelectorMap } from "../../browser/selectorHealer";
 import { ZAI_FREE_MODELS } from "../../providersV2";
 import { InvalidDeepSeekTokenError, normalizeDeepSeekUserToken } from "../../deepseekToken";
 import { PlaywrightDriver } from "../../browserDriver";
+import { validateApiKey } from "../../apiKeys";
+import { defaultOutboundClient, parseProxyUrl } from "../../outbound";
 import {
   type AiStudioPlaygroundConfig,
   buildMaskedKeyRecord,
+  emptyProxyConfig,
+  type StoredApiPool,
   createDefaultAiStudioPlaygroundConfig,
   createDefaultSelectorProfile,
   type SelectorSlotKey,
   type StoredAntiBotConfig,
+  type StoredProxyConfig,
   type WebProviderId,
   WEB_PROVIDER_IDS,
 } from "../../store";
@@ -44,6 +49,10 @@ export function registerProviderRoutes(app: Express, ctx: AppContext): void {
       providers.reduce((s, p) => s + Number(p.avgLatencyMs || 0), 0) / Math.max(1, providers.length),
     );
     const jobSnap = gatewayRouter.listJobs();
+    const traffic = data.hourlyTraffic;
+    const requestsSent = traffic.reduce((sum, point) => sum + point.requests, 0);
+    const requestsCompleted = traffic.reduce((sum, point) => sum + point.completed, 0);
+    const requestsNoResponse = traffic.reduce((sum, point) => sum + point.noResponse, 0);
 
     res.json({
       gatewayHealth: "ok",
@@ -61,6 +70,11 @@ export function registerProviderRoutes(app: Express, ctx: AppContext): void {
         avgLatencyMs,
         activeQueueDepth: jobSnap.queuedCount,
         activeRequests: jobSnap.activeCount,
+        requestsSent,
+        requestsCompleted,
+        requestsNoResponse,
+        successRatePct: requestsSent > 0 ? Math.round((requestsCompleted / requestsSent) * 100) : 100,
+        windowHours: traffic.length,
       },
       providers,
       hourlyTraffic: data.hourlyTraffic,
@@ -87,8 +101,28 @@ export function registerProviderRoutes(app: Express, ctx: AppContext): void {
       const rawKey = String(payload.apiKey ?? "").trim();
       if (!rawKey) throw new HttpError(400, "API key is required");
       const isZai = providerId === "z_ai_api";
+      const proxyInput = payload.proxy as
+        | { enabled?: boolean; url?: string; username?: string; password?: string }
+        | undefined;
+      if (proxyInput?.enabled && proxyInput.url?.trim()) {
+        try {
+          parseProxyUrl(proxyInput.url);
+        } catch (error) {
+          throw new HttpError(400, error instanceof Error ? error.message : "Invalid proxy URL");
+        }
+      }
       store.update((draft) => {
         const targetPool = isZai ? draft.zaiPool : draft.geminiPool;
+        if (proxyInput) {
+          targetPool.proxy = {
+            enabled: Boolean(proxyInput.enabled && proxyInput.url?.trim()),
+            url: proxyInput.enabled ? String(proxyInput.url ?? "").trim() : "",
+            username: String(proxyInput.username ?? "").trim(),
+            encryptedPassword: proxyInput.password?.trim()
+              ? encryptSecret(proxyInput.password.trim())
+              : (targetPool.proxy?.encryptedPassword ?? ""),
+          };
+        }
         targetPool.keys.push(
           buildMaskedKeyRecord(
             String(payload.projectLabel ?? (isZai ? "zai-free-project" : "gemini-project")),
@@ -111,6 +145,39 @@ export function registerProviderRoutes(app: Express, ctx: AppContext): void {
         message: `${isZai ? "Z.ai" : "Gemini"} API key added to pool (encrypted at rest)`,
         discoveredCount: discovery?.discovered.length ?? 0,
       });
+    }
+
+    if (action === "update_api_key" && payload.keyId) {
+      const isZai = providerId === "z_ai_api";
+      const rawKey = String(payload.apiKey ?? "").trim();
+      let changed = false;
+      store.update((draft) => {
+        const pool = isZai ? draft.zaiPool : draft.geminiPool;
+        const target = pool.keys.find((key) => key.id === payload.keyId);
+        if (!target) return;
+        changed = true;
+        if (typeof payload.projectLabel === "string" && payload.projectLabel.trim()) {
+          target.projectLabel = payload.projectLabel.trim();
+        }
+        if (rawKey) {
+          target.encryptedKey = encryptSecret(rawKey);
+          target.maskedKey = maskSecret(rawKey);
+          target.status = "ACTIVE";
+          target.cooldownUntilMs = 0;
+        }
+        if (typeof payload.rpmLimit === "number" && payload.rpmLimit >= 0) target.rpmLimit = payload.rpmLimit;
+        if (typeof payload.rpdLimit === "number" && payload.rpdLimit >= 0) target.rpdLimit = payload.rpdLimit;
+        if (Array.isArray(payload.assignedModels)) {
+          target.assignedModels = (payload.assignedModels as string[]).filter(Boolean);
+        }
+        if (payload.status === "ACTIVE" || payload.status === "DISABLED") {
+          target.status = payload.status;
+          if (payload.status === "ACTIVE") target.cooldownUntilMs = 0;
+        }
+      });
+      if (!changed) throw new HttpError(404, "Unknown API key id.");
+      store.appendLog("info", providerId, "api_key_updated", `Updated details for key ${String(payload.keyId)}`);
+      return res.json({ ok: true, message: "API key updated" });
     }
 
     if (action === "remove_api_key" && payload.keyId) {
@@ -367,6 +434,17 @@ export function registerProviderRoutes(app: Express, ctx: AppContext): void {
     res.json({ storageStateJson: stateJson });
   });
 
+  app.get("/admin/cookie-validation/:attemptId", (req, res) => {
+    const status = gatewayRouter.challengeLinks.cookieValidationStatus(req.params.attemptId);
+    if (!status) throw new HttpError(404, "Cookie validation attempt not found or expired.");
+    res.json(status);
+  });
+
+  app.delete("/admin/cookie-validation/:attemptId", async (req, res) => {
+    const cancelled = await gatewayRouter.challengeLinks.cancelCookieValidation(req.params.attemptId);
+    res.json({ ok: true, cancelled });
+  });
+
   app.post("/admin/providers/:id/storage-state", async (req, res) => {
     const providerId = req.params.id as WebProviderId;
     const wp = store.get().webProviders[providerId];
@@ -480,10 +558,11 @@ export function registerProviderRoutes(app: Express, ctx: AppContext): void {
       const driver = gatewayRouter.getBrowserDriver();
       if (driver.mode !== "playwright")
         throw new HttpError(503, "Live checking requires Chrome. No session was saved.");
-      const profileDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "wmadapter-session-check-"));
+      const validationProfileDir = fs.mkdtempSync(path.join(os.tmpdir(), "wmadapter-validation-"));
+      const validationProvider = { ...wp, encryptedStorageState, profileDir: validationProfileDir };
       try {
         await driver.infer(
-          { ...wp, profileDir, encryptedStorageState },
+          validationProvider,
           wp.models[0] ?? wp.id,
           [{ role: "user", content: "Reply with OK." }],
           null,
@@ -493,8 +572,41 @@ export function registerProviderRoutes(app: Express, ctx: AppContext): void {
           ok: true,
           verificationNote: "The provider returned a live chat response. The session has not been saved.",
         });
+        await driver.closeProfile?.(validationProfileDir);
+        fs.rmSync(validationProfileDir, { recursive: true, force: true });
       } catch (error) {
         const message = error instanceof Error ? error.message : "";
+        const challengeType = (error as { challengeType?: string } | null)?.challengeType;
+        const failedChallenge = challengeType
+          ? { type: challengeType, detail: message }
+          : null;
+        if (failedChallenge) {
+          const challenge = gatewayRouter.challengeLinks.createChallengeSession({
+            providerId,
+            providerName: wp.name,
+            jobId: `cookie-check-${Date.now()}`,
+            challengeType: failedChallenge.type,
+            driverMode: driver.mode,
+            originBaseUrl: `${req.protocol}://${req.get("host")}`,
+            purpose: "cookie_validation",
+            validationCandidate: encryptedStorageState,
+            validationProfileDir,
+          });
+          gatewayRouter.challengeLinks.bindCookieValidationCleanup(challenge.token, async () => {
+            await driver.closeProfile?.(validationProfileDir);
+            fs.rmSync(validationProfileDir, { recursive: true, force: true });
+          });
+          res.status(202).json({
+            ok: true,
+            pending: true,
+            attemptId: challenge.jti,
+            challengeUrl: challenge.challengeUrl,
+            verificationNote: `${failedChallenge.detail} Complete human verification to resume this cookie validation.`,
+          });
+          return;
+        }
+        await driver.closeProfile?.(validationProfileDir);
+        fs.rmSync(validationProfileDir, { recursive: true, force: true });
         const detail =
           /^(Provider page returned HTTP \d+\.|Provider login required|The provider page timed out in Chrome\.|Could not open the provider page in Chrome\.)$/.test(
             message,
@@ -502,8 +614,6 @@ export function registerProviderRoutes(app: Express, ctx: AppContext): void {
             ? message
             : "The provider did not complete the live chat test.";
         throw new HttpError(409, `${detail} No session was saved.`);
-      } finally {
-        await fs.promises.rm(profileDir, { recursive: true, force: true }).catch(() => {});
       }
       return;
     }
@@ -711,4 +821,156 @@ export function registerProviderRoutes(app: Express, ctx: AppContext): void {
     );
     res.json({ ok: true, playgroundConfig: saved });
   });
+  /** Pool/custom-API proxy management (the key providers accept their own egress). */
+  app.get("/admin/api-proxy/:providerId", (req, res) => {
+    const providerId = String(req.params.providerId ?? "").trim();
+    res.json({ ok: true, providerId, proxy: publicProxy(readApiProxy(store.get(), providerId)) });
+  });
+
+  app.put("/admin/api-proxy/:providerId", (req, res) => {
+    const providerId = String(req.params.providerId ?? "").trim();
+    const body = (req.body ?? {}) as {
+      enabled?: boolean;
+      url?: string;
+      username?: string;
+      password?: string;
+    };
+    const enabled = Boolean(body.enabled);
+    const url = String(body.url ?? "").trim();
+    if (enabled) {
+      try {
+        parseProxyUrl(url);
+      } catch (error) {
+        throw new HttpError(400, error instanceof Error ? error.message : "Invalid proxy URL");
+      }
+    }
+    store.update((draft) => {
+      const target = ensureApiProxyTarget(draft, providerId);
+      target.enabled = enabled;
+      target.url = enabled ? url : "";
+      target.username = String(body.username ?? "").trim();
+      if (typeof body.password === "string" && body.password.trim()) {
+        target.encryptedPassword = encryptSecret(body.password.trim());
+      } else if (!enabled) {
+        target.encryptedPassword = "";
+      }
+    });
+    store.appendLog(
+      "info",
+      providerId,
+      "api_proxy_updated",
+      enabled ? `API egress proxy enabled (${url})` : "API egress proxy disabled (direct)",
+    );
+    res.json({ ok: true, proxy: publicProxy(readApiProxy(store.get(), providerId)) });
+  });
+
+  /** Validates a stored or pasted key with one authenticated provider call. */
+  app.post("/admin/api-keys/validate", async (req, res) => {
+    const body = (req.body ?? {}) as {
+      providerId?: string;
+      keyId?: string;
+      apiKey?: string;
+      customApiId?: string;
+      baseUrl?: string;
+      proxy?: { enabled?: boolean; url?: string; username?: string; password?: string } | null;
+    };
+    const providerId = String(body.providerId ?? "").trim();
+    const data = store.get();
+
+    let apiKey = String(body.apiKey ?? "").trim();
+    let maskedKey = "";
+    let proxy: StoredProxyConfig | undefined;
+    let baseUrl: string | undefined;
+
+    const draftProxy = body.proxy
+      ? {
+          enabled: Boolean(body.proxy.enabled),
+          url: String(body.proxy.url ?? ""),
+          username: String(body.proxy.username ?? ""),
+          encryptedPassword: body.proxy.password ? encryptSecret(String(body.proxy.password)) : "",
+        }
+      : undefined;
+
+    if (providerId === "gemini_api" || providerId === "z_ai_api") {
+      const pool: StoredApiPool = providerId === "z_ai_api" ? data.zaiPool : data.geminiPool;
+      proxy = draftProxy ?? pool.proxy;
+      if (!apiKey && body.keyId) {
+        const stored = pool.keys.find((k) => k.id === body.keyId);
+        if (!stored) throw new HttpError(404, "Unknown key id for this pool.");
+        apiKey = decryptSecret(stored.encryptedKey);
+        maskedKey = stored.maskedKey;
+      }
+    } else if (providerId === "custom_openai_api") {
+      const customId = String(body.customApiId ?? body.keyId ?? "").trim();
+      const custom = customId ? data.customApis.find((c) => c.id === customId) : undefined;
+      baseUrl = custom?.baseUrl ?? String(body.baseUrl ?? "").trim();
+      if (!baseUrl) throw new HttpError(400, "Provide a base URL (or customApiId) to validate.");
+      // A draft proxy (with plaintext password) is accepted for pre-save tests.
+      proxy = draftProxy ?? custom?.proxy;
+      if (!apiKey && custom) {
+        apiKey = custom.encryptedApiKey ? decryptSecret(custom.encryptedApiKey) : "";
+        maskedKey = custom.maskedKey;
+      }
+    } else {
+      throw new HttpError(400, "Provide providerId gemini_api, z_ai_api or custom_openai_api.");
+    }
+
+    // Custom OpenAI-compatible endpoints (e.g. a local Ollama) may not need a key.
+    if (!apiKey && providerId !== "custom_openai_api") {
+      throw new HttpError(400, "Provide an API key to validate.");
+    }
+
+    const result = await validateApiKey({
+      providerId,
+      apiKey,
+      maskedKey: maskedKey || (apiKey ? maskSecret(apiKey) : "(none)"),
+      keyId: body.keyId,
+      baseUrl,
+      proxy,
+      fetchProxy: proxy ?? null,
+      outbound: defaultOutboundClient,
+    });
+    store.appendLog(
+      result.ok ? "info" : "warning",
+      providerId,
+      result.ok ? "api_key_validated" : "api_key_validation_failed",
+      `Key ${result.maskedKey ?? ""} ${result.ok ? "validated" : `failed: ${result.message}`} via ${result.proxy}`,
+    );
+    // Always 200: the dashboard renders `ok`/`reason` and a failed key is a
+    // normal validation outcome, not an HTTP error for the admin client.
+    res.json(result);
+  });
+}
+
+/** Proxy view for the dashboard: never returns the encrypted password. */
+function publicProxy(
+  proxy: StoredProxyConfig | undefined,
+): StoredProxyConfig | (Omit<StoredProxyConfig, "encryptedPassword"> & { hasPassword: boolean }) {
+  const value = proxy ?? emptyProxyConfig();
+  const { encryptedPassword, ...rest } = value;
+  return { ...rest, hasPassword: Boolean(encryptedPassword) };
+}
+
+function readApiProxy(data: ReturnType<AppContext["store"]["get"]>, providerId: string) {
+  if (providerId === "gemini_api") return data.geminiPool.proxy;
+  if (providerId === "z_ai_api") return data.zaiPool.proxy;
+  return data.customApis.find((c) => c.id === providerId)?.proxy;
+}
+
+function ensureApiProxyTarget(
+  draft: ReturnType<AppContext["store"]["get"]>,
+  providerId: string,
+): StoredProxyConfig {
+  if (providerId === "gemini_api") {
+    draft.geminiPool.proxy = draft.geminiPool.proxy ?? emptyProxyConfig();
+    return draft.geminiPool.proxy;
+  }
+  if (providerId === "z_ai_api") {
+    draft.zaiPool.proxy = draft.zaiPool.proxy ?? emptyProxyConfig();
+    return draft.zaiPool.proxy;
+  }
+  const custom = draft.customApis.find((c) => c.id === providerId);
+  if (!custom) throw new HttpError(404, `Unknown API provider: ${providerId}`);
+  custom.proxy = custom.proxy ?? emptyProxyConfig();
+  return custom.proxy;
 }

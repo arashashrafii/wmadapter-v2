@@ -7,7 +7,55 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Qwen Login and chat now share one independently launched Chromium, reached over CDP. It runs headed (on Xvfb when there is no display) and stays running after the sign-in panel closes.
+### Fixed
+- Chat requests with an explicit conversation ID use separate browser tabs per conversation.
+- Profile maintenance returns HTTP 409 while conversation tabs are active, so maintenance cannot close them.
+
+- Browser idle cleanup and shutdown wait for queued chat, health, discovery, and selector operations.
+
+- Remote browser previews show an initial image when reconnecting to an unchanged tab that has not sent a fresh frame.
+
+- Remote sign-in now maps pointer movement and release to the displayed image area, excluding the canvas border and clipping to the viewport.
+
+- The remote sign-in viewport forwards manual drag gestures. The test server runs Chromium headless by default, matching VPS operation.
+
+### Removed
+
+- OpenClaw-specific plugin, setup snippets, context-budget configuration, and evolution rules.
+- Unused local benchmark exports, trajectory captures, Bun lockfile, and metadata file.
+
 ### Added
+
+- Qwen Login opens the interactive Chromium session when Playwright is available. Sign in there and select Save session to capture the session without copying cookies.
+
+- Cookie validation challenges now resume against the isolated candidate session, report the result in the original form, and support cancellation/expiry without replacing saved credentials. Reloading the verification link keeps the attempt usable until it expires.
+
+- Temporary environment-backed provider profiles: `.env` can configure Gemini/Z.ai key pools, custom OpenAI-compatible APIs, all four web providers, their models and proxies. Environment mode clears provider credentials loaded from the store when a variable is empty; `.env.example` lists the complete profile.
+
+- Provider cookie validation reuses the persistent browser profile so it shares the provider tab with chat tests. Human verification links open a separate browser tab, and Qwen CAPTCHA checks retain their correct challenge type.
+
+- Qwen Test chat streams a human verification link and resumes the same test after confirmation. The verification viewport accepts manual drag gestures.
+
+- Web browser responses receive at most one safe repair after a confirmed
+  submission when a post-tool answer is empty or the tool protocol is invalid.
+  Challenges, login walls, rate limits, cancellations and uncertain submissions
+  are not retried; a second invalid response returns an explicit error.
+  A request that starts during the Send fallback checks suppresses the click.
+
+- Web tool calls are preserved through JSON and SSE: multiple calls keep their
+  declared order with unique generated IDs, correlated tool results are
+  validated against pending call IDs, and surrounding text is preserved in
+  `message.content` and SSE deltas. Qwen XML wrappers preserve all declared
+  invocations in source order without exposing the wrapper as content.
+  Only declared tools with valid JSON object
+  arguments are accepted; missing/null arguments and prose-inferred calls are
+  rejected. The web prompt includes tool call IDs on calls and results.
+
+- Web prompt budgeting now drops whole history blocks instead of slicing
+  characters; required directives, the final request and complete tool schemas
+  are preserved, and requests are rejected before browser submission when those
+  required blocks alone exceed the browser budget.
 
 - SQLite persistence (`data/wmadapter.db`) with WAL, `synchronous=FULL`,
   a one-time `store.json` migration and a JSON rollback switch.
@@ -25,8 +73,51 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   traffic; `tests/humanized-browser.test.ts` and `tests/store-sqlite.test.ts`.
 - Project governance: MIT license, Contributor Covenant, CI matrix, Prettier,
   EditorConfig, development and architecture guides.
+- Per-provider egress proxies for API-key providers (Gemini pool, Z.ai pool and
+  each custom OpenAI-compatible API) with encrypted proxy passwords and HTTP
+  CONNECT/SOCKS-aware outbound client.
+- API key validation from the dashboard: `POST /admin/api-keys/validate` performs
+  an authenticated model-list call through the provider's proxy and reports
+  status, latency, egress and actionable failure reasons without echoing keys.
+- Simplified control plane: the Overview is one request-outcome chart (sent,
+  completed, no response) plus provider health; Routing shows one endpoint with
+  one default model and a policy per task; Clients exposes an "all combos or one
+  model" switch that updates every client config at once.
+- Contextual help: a `HelpTip` question-mark control on every page and on the
+  non-obvious sections (outcomes, access mode, proxies, backup, combo steps).
+- API key editing: label, RPM/RPD, assigned models, replacement key and status
+  are editable in place from the key drawer (`update_api_key`).
+- Saving an API key now also saves the surrounding egress proxy atomically;
+  testing a key uses the proxy currently shown in the form, even before saving.
+
+### Added
+
+- `src/server/providers/webProtocol.ts`: a full port of the Python v1 tool-text
+  protocol — `<tool_call>`, DeepSeek tool tokens, DSML invocations, Qwen
+  `<invoke>` XML, LangChain `Action:/Action Input:`, fenced/bare JSON calls,
+  conservative unescaped-quote recovery for `write`/`exec`, schema-guided
+  argument repair, renderer toolbar cleanup and tab-table to Markdown
+  normalization. Used by every browser turn and covered by
+  `tests/web-protocol.test.ts` (16 cases).
 
 ### Changed
+
+- Browser turns receive a human prompt instead of a labelled transcript:
+  a single plain message is sent verbatim, plain history becomes a short quoted
+  conversation ("You said/You replied"), and role labels plus the tool protocol
+  appear only when tools or tool results are actually present. The tool
+  instruction is one sentence with a compact command list, and native-only tools
+  (image/video generators) are stripped from web turns.
+- Web prompts are capped at `settings.contextBudgets.web` (12 000 chars,
+  `WMADAPTER_WEB_CONTEXT_BUDGET_CHARS`), a hard limit before typing as well as a
+  context trim, so long agent instructions cannot be pasted into a chat box.
+
+- Browser providers keep one warm Playwright session per profile and reuse the
+  current chat page across turns (idle timeout 5 min, `WMADAPTER_SESSION_IDLE_MS`),
+  matching the Python v1 runtime. Previously every request launched a new
+  Chromium, navigated to the provider root (creating a new chat) and closed it,
+  and an extra health check launched a second browser first. Challenge/login
+  turns close the warm session so the remote viewport can take the profile.
 
 - `server.ts` is now a thin entrypoint. HTTP features live in
   `src/server/app/routes/*` behind an explicit `AppContext`; WebSocket and
@@ -42,6 +133,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and saves in one action.
 - DeepSeek health checks could report an AWS WAF / CloudFront interstitial as a
   healthy page, then fail the turn after a wasted click cycle.
+- The provider drawer no longer unmounts during a background refresh, which had
+  discarded an enabled proxy and made it look like the setting reverted.
+- A slow initial proxy load can no longer overwrite a proxy saved moments later.
+- Image generation no longer returns a placeholder 1×1 PNG from a live driver;
+  when no verified image flow exists the endpoint returns a clear 503 instead of
+  a fake success.
 
 ## [2.0.0] - 2026-12-02
 

@@ -1,4 +1,5 @@
 import type { BrowserDriver } from "../browserDriver";
+import { defaultOutboundClient, type OutboundClient } from "../outbound";
 import { isValidOutboundEndpoint, decryptSecret } from "../crypto";
 import { GEMINI_FREE_MODELS, ZAI_FREE_MODELS } from "../providersV2";
 import {
@@ -18,7 +19,10 @@ export interface DiscoveryResult {
   newlyAddedCount: number;
 }
 
-const GEMINI_DISPLAY_NAMES: Record<string, { displayName: string; capabilities: ModelCapability[]; latency: number }> = {
+const GEMINI_DISPLAY_NAMES: Record<
+  string,
+  { displayName: string; capabilities: ModelCapability[]; latency: number }
+> = {
   "gemini-4-hydrogen": {
     displayName: "Gemini 4 Hydrogen (Free API)",
     capabilities: ["coding", "reasoning", "research", "vision"],
@@ -41,7 +45,10 @@ const GEMINI_DISPLAY_NAMES: Record<string, { displayName: string; capabilities: 
   },
 };
 
-const ZAI_DISPLAY_NAMES: Record<string, { displayName: string; capabilities: ModelCapability[]; latency: number }> = {
+const ZAI_DISPLAY_NAMES: Record<
+  string,
+  { displayName: string; capabilities: ModelCapability[]; latency: number }
+> = {
   "glm-4.7-flash": {
     displayName: "GLM-4.7 Flash (Z.ai Free API)",
     capabilities: ["fast", "coding"],
@@ -63,7 +70,11 @@ export class ModelDiscoveryService {
   private readonly store: StoreRepository;
   private readonly getDriver: () => BrowserDriver;
 
-  constructor(store: StoreRepository, getDriver: () => BrowserDriver) {
+  constructor(
+    store: StoreRepository,
+    getDriver: () => BrowserDriver,
+    private readonly outbound: OutboundClient = defaultOutboundClient,
+  ) {
     this.store = store;
     this.getDriver = getDriver;
   }
@@ -88,11 +99,15 @@ export class ModelDiscoveryService {
     if (!plaintext) return fallback;
 
     try {
-      const res = await fetch("https://generativelanguage.googleapis.com/v1beta/openai/models", {
-        method: "GET",
-        headers: { Authorization: `Bearer ${plaintext}` },
-        signal: AbortSignal.timeout(5000),
-      });
+      const res = await this.outbound.fetch(
+        "https://generativelanguage.googleapis.com/v1beta/openai/models",
+        {
+          method: "GET",
+          headers: { Authorization: `Bearer ${plaintext}` },
+          signal: AbortSignal.timeout(5000),
+        },
+        data.geminiPool.proxy,
+      );
       if (!res.ok) return fallback;
       const body = (await res.json()) as { data?: Array<{ id?: string }> };
       if (!Array.isArray(body.data) || body.data.length === 0) return fallback;
@@ -102,7 +117,9 @@ export class ModelDiscoveryService {
         { id: string; displayName: string; capabilities: ModelCapability[]; latency: number }
       >(fallback.map((m) => [m.id, m]));
       for (const item of body.data) {
-        const rawId = String(item.id ?? "").replace(/^models\//, "").trim();
+        const rawId = String(item.id ?? "")
+          .replace(/^models\//, "")
+          .trim();
         if (!rawId || !rawId.includes("gemini")) continue;
         if (!merged.has(rawId)) {
           merged.set(rawId, {
@@ -137,11 +154,15 @@ export class ModelDiscoveryService {
     if (!plaintext) return fallback;
 
     try {
-      const res = await fetch("https://api.z.ai/api/paas/v4/models", {
-        method: "GET",
-        headers: { Authorization: `Bearer ${plaintext}` },
-        signal: AbortSignal.timeout(5000),
-      });
+      const res = await this.outbound.fetch(
+        "https://api.z.ai/api/paas/v4/models",
+        {
+          method: "GET",
+          headers: { Authorization: `Bearer ${plaintext}` },
+          signal: AbortSignal.timeout(5000),
+        },
+        data.zaiPool.proxy,
+      );
       if (!res.ok) return fallback;
       const body = (await res.json()) as { data?: Array<{ id?: string }> };
       if (!Array.isArray(body.data) || body.data.length === 0) return fallback;
@@ -170,9 +191,7 @@ export class ModelDiscoveryService {
 
   private async fetchCustomApiModels(
     providerId: string,
-  ): Promise<
-    Array<{ id: string; displayName: string; capabilities: ModelCapability[]; latency: number }>
-  > {
+  ): Promise<Array<{ id: string; displayName: string; capabilities: ModelCapability[]; latency: number }>> {
     const custom = this.store.get().customApis.find((c) => c.id === providerId);
     if (!custom) {
       throw new Error(`Unknown provider: ${providerId}`);
@@ -194,11 +213,15 @@ export class ModelDiscoveryService {
     if (isValidOutboundEndpoint(custom.baseUrl)) {
       try {
         const apiKey = decryptSecret(custom.encryptedApiKey);
-        const res = await fetch(`${custom.baseUrl.replace(/\/$/, "")}/models`, {
-          method: "GET",
-          headers: apiKey ? { Authorization: `Bearer ${apiKey}` } : {},
-          signal: AbortSignal.timeout(5000),
-        });
+        const res = await this.outbound.fetch(
+          `${custom.baseUrl.replace(/\/$/, "")}/models`,
+          {
+            method: "GET",
+            headers: apiKey ? { Authorization: `Bearer ${apiKey}` } : {},
+            signal: AbortSignal.timeout(5000),
+          },
+          custom.proxy,
+        );
         if (res.ok) {
           const body = (await res.json()) as { data?: Array<{ id?: string }> };
           if (Array.isArray(body.data)) {
@@ -260,9 +283,7 @@ export class ModelDiscoveryService {
 
     this.store.update((draft) => {
       for (const cand of candidates) {
-        const existing = draft.discoveredModels.find(
-          (m) => m.providerId === providerId && m.id === cand.id,
-        );
+        const existing = draft.discoveredModels.find((m) => m.providerId === providerId && m.id === cand.id);
         const existedBefore = Boolean(existing);
 
         if (existing) {
@@ -325,18 +346,14 @@ export class ModelDiscoveryService {
       `Discovered ${candidates.length} models on ${providerId} (${newlyAddedCount} new)`,
     );
 
-    const updated = this.store
-      .get()
-      .discoveredModels.filter((m) => m.providerId === providerId);
+    const updated = this.store.get().discoveredModels.filter((m) => m.providerId === providerId);
     return { providerId, discovered: updated, newlyAddedCount };
   }
 
   toggleModelEnabled(providerId: string, modelId: string): DiscoveredModelRecord {
     let target: DiscoveredModelRecord | undefined;
     this.store.update((draft) => {
-      target = draft.discoveredModels.find(
-        (m) => m.providerId === providerId && m.id === modelId,
-      );
+      target = draft.discoveredModels.find((m) => m.providerId === providerId && m.id === modelId);
       if (target) {
         target.isEnabled = !target.isEnabled;
       }

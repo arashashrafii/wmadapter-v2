@@ -1,3 +1,6 @@
+# Note: `bin/wmadapter.mjs serve` reads `server.host` and `server.port` from this
+# file and passes them as HOST / PORT. When running `npm run dev` or `npm start`
+# directly, use the HOST and PORT environment variables (default 0.0.0.0:3000).
 server:
   host: 127.0.0.1
   port: 11555
@@ -6,6 +9,9 @@ server:
   # Keep completed long-running requests pollable after a client reconnect.
   async_job_retention_ms: 3600000
 
+# Legacy v1 keys kept for reference only; v2 manages browser profiles,
+# headless flags, and logs via environment variables and the Control Plane DB.
+# See docs/configuration.md for active options.
 browser:
   # managed uses Web Model Adapter's persistent profile; use cdp to attach to CDP.
   mode: managed

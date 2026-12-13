@@ -30,14 +30,14 @@
 
 Free-tier developer APIs (Google AI Studio, Z.ai, NVIDIA NIM, Groq, OpenRouter) give generous quotas with strict RPM/RPD limits, while browser-only AI playgrounds (DeepSeek Web, Qwen Web, Z.ai Web, Google AI Studio Playground) offer powerful capabilities without standard OpenAI endpoints.
 
-**WMAdapter v2** bridges both worlds behind a single, self-hosted **OpenAI-compatible gateway (`/v1/*`)** and a **100% browser-driven Control Plane UI** on port `3000`. Coding agents such as **OpenCode**, **OpenClaw**, **dsh**, **Hermes**, **Pi**, and **OMP** connect once using standard OpenAI base URLs and Bearer keys, while WMAdapter handles task classification, API key rotation, fallback routing, anti-bot resilience, remote Captcha resolution, and DOM self-healing automatically.
+**WMAdapter v2** bridges both worlds behind a single, self-hosted **OpenAI-compatible gateway (`/v1/*`)** and a **100% browser-driven Control Plane UI** on port `3000`. Coding agents such as **OpenCode**, **dsh**, **Hermes**, **Pi**, and **OMP** connect once using standard OpenAI base URLs and Bearer keys, while WMAdapter handles task classification, API key rotation, fallback routing, anti-bot resilience, remote Captcha resolution, and DOM self-healing automatically.
 
 ---
 
 ## Key Features
 
 - **100% Web UI Control Plane & Password-Protected Vault**
-  Set your Admin dashboard password on first run, then configure your Gateway Bearer key (`wm_live_...`), API pools, browser logins, routing policies, and backups directly in the React Control Plane — **zero manual YAML editing** required. All secrets are encrypted at rest with **AES-256-GCM** in `data/store.json`.
+  Set your Admin dashboard password on first run, then configure your Gateway Bearer key (`wm_live_...`), API pools, browser logins, routing policies, and backups directly in the React Control Plane — **zero manual YAML editing** required. All secrets are encrypted at rest with **AES-256-GCM** in `data/wmadapter.db` (or `data/store.json` when `WMADAPTER_STORE=json`).
 - **Multi-Provider Pool (`tos: safe` + `tos: experimental/web`)**
   - **Official & OpenAI-Compatible APIs (`tos: safe`):**
     - **Google Gemini Free API Pool (`gemini_api`):** `gemini-4-hydrogen`, `gemini-3.8-flash`, `gemini-3.6-flash`, `gemini-3.5-flash-lite` with multi-key RPM/RPD rotation.
@@ -54,6 +54,18 @@ Free-tier developer APIs (Google AI Studio, Z.ai, NVIDIA NIM, Groq, OpenRouter) 
   Per-provider circuit breakers (`CLOSED` -> `OPEN` -> `HALF_OPEN`), exponential `429` cooldowns + per-model lockouts, consecutive turn-streak caps, serialized concurrency=1 humanized turn jitter, and an instant **Emergency Pause All Web Providers** switch.
 - **Anti-Detect Humanized Browser Turns**
   Every web turn is driven the way a person drives a chat console: a coherent per-profile Chrome fingerprint (UA + Client Hints + locale + timezone + viewport, persisted in `profiles/<provider>/.wmadapter-fingerprint.json`), an init script that removes `navigator.webdriver`, headless plugin gaps and permission quirks, curved pointer paths with hover dwell, key-by-key typing with realistic cadence (`Shift` for shifted keys, `Shift+Enter` for newlines, think-pauses between words), a verified composer write, and `Enter` on a focused composer before any button fallback. Long agent prompts are typed for a stretch and pasted for the remainder. See [Humanized browser turns](#humanized-browser-turns).
+- **Simple by Default, Detailed on Demand**
+  The Overview answers "is it healthy, how many requests came back, what broke?"
+  in one chart. Routing presents a single endpoint with one default model and a
+  policy per task, with combo editing collapsed. Clients switches every client
+  between *all combos* and *one model* with one control. Question-mark help is
+  available on every page and section.
+- **API Key Validation & Per-Provider Egress Proxies**
+  Every API-key provider (Gemini pool, Z.ai pool, custom OpenAI-compatible) can route
+  through its own HTTP/SOCKS egress proxy, with encrypted proxy passwords. **Test key**
+  performs one authenticated model-list call through the same proxy path used for chat
+  and reports status, latency, egress and an actionable failure reason — without ever
+  echoing the key.
 - **Human-in-the-Loop Challenge Link Pause & Auto-Resume**
   When a browser session hits a Captcha, Cloudflare Turnstile, or login wall mid-stream, WMAdapter freezes that provider's queue, emits a signed one-time **`/challenge/:token`** URL into the open SSE stream, keeps the HTTP connection alive with keepalive heartbeats, and auto-resumes the exact request once you solve the challenge in the remote WebSocket viewport.
 - **Self-Healing DOM Selector Engine (`DOM_DRIFT` + Network Stream Tap)**
@@ -67,7 +79,7 @@ Free-tier developer APIs (Google AI Studio, Z.ai, NVIDIA NIM, Groq, OpenRouter) 
 
 ```mermaid
 flowchart LR
-  Clients["Coding Clients & SDKs\n(OpenCode · OpenClaw · dsh · Hermes · Pi · OMP)"] -->|"/v1/chat/completions · /v1/responses · /v1/images"| Gateway
+  Clients["Coding Clients & SDKs\n(OpenCode · dsh · Hermes · Pi · OMP)"] -->|"/v1/chat/completions · /v1/responses · /v1/images"| Gateway
 
   subgraph Gateway["WMAdapter v2 Server (Express + WS :3000)"]
     Classifier["Task Classifier (<1ms)\n& Context Budget Trimmer"]
@@ -91,7 +103,9 @@ Deep dive: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 ```
 server.ts                     thin entrypoint
 src/
-  app/                        React control plane
+  App.tsx                     React control plane root
+  api/                        Control plane API client
+  components/                 dashboard pages and shared UI
   server/
     app/
       routes/                 one module per HTTP feature
@@ -107,7 +121,6 @@ src/
     sqliteStore.ts            SQLite backend + migration
     store.ts                  store model + JSON backend
   contract.ts                 OpenAI DTOs and canonical messages
-  components/                 dashboard pages and shared UI
 tests/                        node:test suites (gateway, browser, store)
 scripts/diagnostics/          mock console and browser diagnostics
 docs/                         architecture, development, ADRs, providers
@@ -132,6 +145,11 @@ and links `wmadapter-v2` into `~/.local/bin`. It prints the initial setup comman
 Use `./install.sh --with-browser` to install Playwright Chromium. To use
 an existing Chrome installation, set `WMADAPTER_BROWSER_EXECUTABLE` to its
 executable path before starting the gateway.
+
+If no browser is found, web providers can return simulated replies. For web
+providers, verify that `/health` reports `"driverMode":"playwright"`. For an
+official API provider, verify a request to an explicit model using a configured key.
+See [startup verification](docs/STARTUP_VERIFICATION.md).
 
 ### Manage from the shell
 
@@ -222,7 +240,7 @@ Full reverse proxy (Tailscale Serve / Caddy / Nginx SSE & WebSocket) and proxy s
 ### First-Run Setup
 
 1. Navigate to **`http://localhost:3000`** (or your HTTPS domain).
-2. **Set Admin Dashboard Password:** On first launch, only set and confirm an administrator password (at least 8 characters) to lock the Control Plane and initialize `data/store.json`.
+2. **Set Admin Dashboard Password:** On first launch, only set and confirm an administrator password (at least 8 characters) to lock the Control Plane and initialize `data/wmadapter.db`.
 3. **Configure Everything Inside the Dashboard:** Once logged in, configure your API keys (`gemini_api`, `z_ai_api`, NVIDIA NIM, Groq, OpenRouter), browser logins (`DeepSeek Web`, `Qwen Web`, `Z.ai Web`, `AI Studio Web`), Gateway Bearer key (`wm_live_...`), and routing policies from **Providers & Auth**, **Clients & Snippets**, and **Logs & Settings**.
 
 ---
@@ -249,7 +267,7 @@ Full reverse proxy (Tailscale Serve / Caddy / Nginx SSE & WebSocket) and proxy s
 - **`X-WMAdapter-Async: true`** — Returns `202 Accepted` immediately with `poll_url` (`/v1/jobs/:request_id`).
 - **`Idempotency-Key` / `X-WMAdapter-Request-Key`** — Safe retry deduplication across unstable networks.
 - **`X-WMAdapter-Task`** — Explicit category override (`coding`, `reasoning`, `research`, `fast`, `vision`, `image_gen`).
-- **`X-WMAdapter-Client`** — Client identifier override (`opencode`, `openclaw`, `dsh`, `hermes`, `pi`, `omp`) for context budget compaction.
+- **`X-WMAdapter-Client`** — Client identifier override (`opencode`, `dsh`, `hermes`, `pi`, `omp`) for context budget compaction.
 - **`X-WMAdapter-Simulate-Challenge: true`** — Triggers a simulated Captcha hold to test `/challenge/:token` auto-resume.
 
 ### Supported Coding Clients
@@ -257,7 +275,6 @@ Full reverse proxy (Tailscale Serve / Caddy / Nginx SSE & WebSocket) and proxy s
 Pre-populated snippets with your live Gateway API key are generated automatically inside the **Clients & Snippets** tab. See **[docs/clients.md](docs/clients.md)** for full configs and SDK examples for:
 
 - **OpenCode** (`~/.config/opencode/opencode.json`)
-- **OpenClaw** (`~/.openclaw/openclaw.json`)
 - **DeepSeek Harness (`dsh`)** (`~/.config/dsh/config.yaml`)
 - **Hermes** (`~/.hermes/providers.yaml`)
 - **Pi** (`~/.pi/agent/models.json`)
@@ -289,9 +306,12 @@ The dashboard header shows gateway availability and active requests. Check `GET 
 | [AGENTS.md](AGENTS.md) | Machine-readable architecture map and boundaries for coding agents |
 | [docs/vps-deployment.md](docs/vps-deployment.md) | VPS sizing (2–4 GB RAM), Docker Compose, Tailscale Serve, Caddy & Nginx SSE/WS configs, Proxies |
 | [docs/providers.md](docs/providers.md) | `tos: safe` API pools, Custom OpenAI presets, DeepSeek/Qwen/Z.ai/AI Studio Web, Remote Login, Combos |
-| [docs/clients.md](docs/clients.md) | Client snippets (OpenCode, OpenClaw, dsh, Hermes, Pi, OMP), SDKs, Async jobs, Timeout settings |
+| [docs/clients.md](docs/clients.md) | Client snippets (OpenCode, dsh, Hermes, Pi, OMP), SDKs, Async jobs, Timeout settings |
 | [docs/evolution-and-self-healing.md](docs/evolution-and-self-healing.md) | Fitness Constitution, Tier 1 vs Tier 2 proposals, Rollback snapshots, `DOM_DRIFT` & Selector Healer |
 | [docs/security-and-tos.md](docs/security-and-tos.md) | AES-256-GCM encryption, `scrypt` & Cookie auth, SSRF guardrails, ToS isolation policies |
+| [docs/api-and-cli.md](docs/api-and-cli.md) | Complete `/admin/*`, WebSocket, and `wmadapter-v2` CLI reference |
+| [docs/configuration.md](docs/configuration.md) | Full environment variable (`WMADAPTER_*`) and `config.yaml` reference |
+| [docs/TESTING.md](docs/TESTING.md) | Unit, audit, SQLite, and humanized-browser test suites |
 
 ---
 

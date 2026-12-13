@@ -1,10 +1,7 @@
 import { HttpError } from "../validation";
 import crypto from "node:crypto";
 import type { ChatRequest, ProviderResult, StructuredOutputSpec } from "../contract";
-import {
-  type HealSelectorsResult,
-  SelectorHealerService,
-} from "./browser/selectorHealer";
+import { type HealSelectorsResult, SelectorHealerService } from "./browser/selectorHealer";
 import { type BrowserDriver, PlaywrightDriver } from "./browserDriver";
 import { ModelDiscoveryService } from "./discovery/modelDiscovery";
 import { EvolutionProposalEngine } from "./evolution/proposalEngine";
@@ -18,9 +15,11 @@ import {
   GEMINI_FREE_MODELS,
   GeminiApiPoolService,
   injectWebToolBridge,
+  stripNativeOnlyTools,
   ZAI_FREE_MODELS,
   ZAiApiPoolService,
 } from "./providersV2";
+import { applyWebPromptBudget } from "./prompt/humanPrompt";
 import {
   BreakerOpenError,
   ChallengeFrozenError,
@@ -28,16 +27,9 @@ import {
   type ProviderResilienceSnapshot,
   ResilienceManager,
 } from "./resilience";
-import {
-  ChallengeHoldExpiredError,
-  ChallengeLinkManager,
-} from "./resilience/challengeLinks";
+import { ChallengeHoldExpiredError, ChallengeLinkManager } from "./resilience/challengeLinks";
 import { LoadDistributor } from "./routing/loadDistributor";
-import {
-  AUTO_CATEGORY_MODELS,
-  type ClassificationResult,
-  classifyTask,
-} from "./routing/taskClassifier";
+import { AUTO_CATEGORY_MODELS, type ClassificationResult, classifyTask } from "./routing/taskClassifier";
 import {
   type DistributionPolicy,
   type StoreRepository,
@@ -171,8 +163,7 @@ export class SmartGatewayRouter {
   getAllProviderViews() {
     const data = this.store.get();
     const views: Array<Record<string, unknown>> = [];
-    const modelsFor = (pid: string) =>
-      data.discoveredModels.filter((m) => m.providerId === pid);
+    const modelsFor = (pid: string) => data.discoveredModels.filter((m) => m.providerId === pid);
 
     // 1. Google Gemini Official Free-Tier API Pool
     const geminiRes: ProviderResilienceSnapshot = this.resilience.getSnapshot(
@@ -190,11 +181,8 @@ export class SmartGatewayRouter {
       driverMode: "http_fetch",
       enabled: data.geminiPool.enabled,
       state:
-        data.geminiPool.keys.length === 0 && geminiRes.state === "HEALTHY"
-          ? "NEEDS_AUTH"
-          : geminiRes.state,
-      reasonCode:
-        data.geminiPool.keys.length === 0 ? "no_api_keys_configured" : geminiRes.reasonCode,
+        data.geminiPool.keys.length === 0 && geminiRes.state === "HEALTHY" ? "NEEDS_AUTH" : geminiRes.state,
+      reasonCode: data.geminiPool.keys.length === 0 ? "no_api_keys_configured" : geminiRes.reasonCode,
       models: geminiDiscovered.length > 0 ? geminiDiscovered.map((m) => m.id) : [...GEMINI_FREE_MODELS],
       discoveredModels: geminiDiscovered,
       activeRequests: geminiRes.activeRequests,
@@ -213,8 +201,7 @@ export class SmartGatewayRouter {
         rpmLimit: k.rpmLimit,
         rpdUsed: k.rpdUsed,
         rpdLimit: k.rpdLimit,
-        cooldownRemainingSeconds:
-          k.cooldownUntilMs > now ? Math.ceil((k.cooldownUntilMs - now) / 1000) : 0,
+        cooldownRemainingSeconds: k.cooldownUntilMs > now ? Math.ceil((k.cooldownUntilMs - now) / 1000) : 0,
         assignedModels: k.assignedModels,
         lastUsedAt: k.lastUsedAt,
       })),
@@ -235,12 +222,8 @@ export class SmartGatewayRouter {
       driverMode: "http_fetch",
       enabled: data.zaiPool.enabled,
       baseUrl: "https://api.z.ai/api/paas/v4",
-      state:
-        data.zaiPool.keys.length === 0 && zaiRes.state === "HEALTHY"
-          ? "NEEDS_AUTH"
-          : zaiRes.state,
-      reasonCode:
-        data.zaiPool.keys.length === 0 ? "no_api_keys_configured" : zaiRes.reasonCode,
+      state: data.zaiPool.keys.length === 0 && zaiRes.state === "HEALTHY" ? "NEEDS_AUTH" : zaiRes.state,
+      reasonCode: data.zaiPool.keys.length === 0 ? "no_api_keys_configured" : zaiRes.reasonCode,
       models: zaiDiscovered.length > 0 ? zaiDiscovered.map((m) => m.id) : [...ZAI_FREE_MODELS],
       discoveredModels: zaiDiscovered,
       activeRequests: zaiRes.activeRequests,
@@ -259,8 +242,7 @@ export class SmartGatewayRouter {
         rpmLimit: k.rpmLimit,
         rpdUsed: k.rpdUsed,
         rpdLimit: k.rpdLimit,
-        cooldownRemainingSeconds:
-          k.cooldownUntilMs > now ? Math.ceil((k.cooldownUntilMs - now) / 1000) : 0,
+        cooldownRemainingSeconds: k.cooldownUntilMs > now ? Math.ceil((k.cooldownUntilMs - now) / 1000) : 0,
         assignedModels: k.assignedModels,
         lastUsedAt: k.lastUsedAt,
       })),
@@ -446,9 +428,7 @@ export class SmartGatewayRouter {
     requestedModel: string,
   ): Array<{ providerId: string; modelId: string; tosClass: "safe" | "experimental/web" }> {
     const data = this.store.get();
-    const cleanModel = requestedModel.includes(":")
-      ? requestedModel.split(":", 2)[1]
-      : requestedModel;
+    const cleanModel = requestedModel.includes(":") ? requestedModel.split(":", 2)[1] : requestedModel;
 
     // Explicit prefix match (e.g. gemini_api/gemini-4-hydrogen)
     if (requestedModel.includes("/")) {
@@ -535,9 +515,11 @@ export class SmartGatewayRouter {
     chat: ChatRequest;
     structuredOutput: StructuredOutputSpec | null;
     conversationId: string;
+    tabConversationId?: string;
     taskHeader?: string | null;
     requestOriginUrl?: string;
     simulateChallenge?: boolean;
+    requireLiveWeb?: boolean;
     simulateDomDrift?: boolean;
     onDomDrift?: (report: HealSelectorsResult) => void;
     onChallengeLink?: (info: {
@@ -565,9 +547,7 @@ export class SmartGatewayRouter {
 
     const combo = classification.isAutoRoute
       ? undefined
-      : data.combos.find(
-          (c) => c.enabled && (c.alias === params.chat.model || c.id === params.chat.model),
-        );
+      : data.combos.find((c) => c.enabled && (c.alias === params.chat.model || c.id === params.chat.model));
 
     let distributionPolicy: DistributionPolicy | null = null;
     let candidates: Array<{
@@ -610,13 +590,13 @@ export class SmartGatewayRouter {
           "Simulation requires at least one enabled browser-backed web provider. Select a web provider model or hybrid route (e.g. auto/smart, auto/research, or ai_studio_web).",
         );
       }
-      candidates = [
-        ...allowedWeb,
-        ...candidates.filter((c) => c.tosClass !== "experimental/web"),
-      ];
+      candidates = [...allowedWeb, ...candidates.filter((c) => c.tosClass !== "experimental/web")];
     }
 
     const budgeted = applyClientContextBudget(params.chat.messages, params.client, this.store);
+    // A browser chat box usually rejects very long prompts, so web turns are
+    // trimmed much earlier than an API client's own context window allows.
+    const webBudget = this.store.get().settings.contextBudgets.web;
     const lastUser = [...budgeted.messages].reverse().find((m) => m.role === "user");
     const preview =
       typeof lastUser?.content === "string"
@@ -718,7 +698,8 @@ export class SmartGatewayRouter {
         } catch (err) {
           const latencyMs = Date.now() - hopStart;
           this.loadDistributor.recordModelExecution(step.providerId, step.modelId, latencyMs, false);
-          const is429 = err instanceof Error && (err.message.includes("429") || err.message.includes("cooldown"));
+          const is429 =
+            err instanceof Error && (err.message.includes("429") || err.message.includes("cooldown"));
           this.telemetry.record({
             outcome: is429 ? "rate_limit_429" : "error",
             clientName: params.client,
@@ -794,7 +775,8 @@ export class SmartGatewayRouter {
         } catch (err) {
           const latencyMs = Date.now() - hopStart;
           this.loadDistributor.recordModelExecution(step.providerId, step.modelId, latencyMs, false);
-          const is429 = err instanceof Error && (err.message.includes("429") || err.message.includes("cooldown"));
+          const is429 =
+            err instanceof Error && (err.message.includes("429") || err.message.includes("cooldown"));
           this.telemetry.record({
             outcome: is429 ? "rate_limit_429" : "error",
             clientName: params.client,
@@ -888,23 +870,68 @@ export class SmartGatewayRouter {
       const webCfg = data.webProviders[step.providerId as WebProviderId];
       if (!webCfg) continue;
 
+      // Web consoles get a human prompt. The machine-readable tool protocol is
+      // added only when the client actually declared usable tools; a plain chat
+      // turn is then indistinguishable from a person typing.
+      const callableTools =
+        Array.isArray(params.chat.tools) && params.chat.tool_choice !== "none"
+          ? stripNativeOnlyTools(params.chat.tools)
+          : [];
+      // Whole-block budgeting: drop whole history messages before the browser
+      // turn instead of slicing the rendered prompt. Required blocks (system
+      // directives, complete tool schemas, final request) are never truncated;
+      // if they alone exceed the budget, reject before browser submission.
+      const budgetedWeb = applyWebPromptBudget(params.chat.messages, {
+        tools: callableTools,
+        tool_choice: params.chat.tool_choice,
+        budgetChars: webBudget,
+        promptSuffix: data.settings.webToolBridgePromptSuffix,
+      });
+      const webMessages = budgetedWeb.messages;
+      budgeted.promptChars = budgetedWeb.promptChars;
+      budgeted.truncatedChars = budgetedWeb.truncatedChars;
+      budgeted.budgetChars = budgetedWeb.budgetChars;
       const bridgedChat = injectWebToolBridge(
-        {
-          ...params.chat,
-          model: step.modelId,
-          messages: budgeted.messages,
-        },
+        { ...params.chat, model: step.modelId, messages: webMessages, tools: callableTools },
         data.settings.webToolBridgePromptSuffix,
       );
+      // The budgeting pass returns the exact rendered prompt with truncation
+      // disabled. Rebuilding via buildHumanPrompt here would reintroduce its
+      // default 1,500-character history quote truncation.
+      const webPromptText = budgetedWeb.promptText;
 
-      const runWebTurn = async (): Promise<ProviderResult> => {
+      const runWebTurn = async (allowRepair = true, cfg = webCfg): Promise<ProviderResult> => {
         jobRec.status = "queued";
         const queueStart = Date.now();
-        return buildWebProviderInferenceWrapper(webCfg, this.store, this.resilience, async () => {
-          jobRec.queueWaitMs = Date.now() - queueStart;
-          jobRec.status = params.chat.stream ? "streaming_heartbeat" : "running";
-          return this.driver.infer(webCfg, step.modelId, bridgedChat.messages, params.structuredOutput);
-        });
+        return buildWebProviderInferenceWrapper(
+          cfg,
+          this.store,
+          this.resilience,
+          async () => {
+            jobRec.queueWaitMs = Date.now() - queueStart;
+            jobRec.status = params.chat.stream ? "streaming_heartbeat" : "running";
+            return this.driver.infer(
+              cfg,
+              step.modelId,
+              bridgedChat.messages,
+              params.structuredOutput,
+              params.requireLiveWeb ?? false,
+              Boolean(params.requireLiveWeb && cfg.encryptedStorageState),
+              { promptText: webPromptText, conversationId: params.tabConversationId },
+            );
+          },
+          callableTools as unknown as Array<{ function?: { name?: string } }>,
+          allowRepair ? async () => this.driver.infer(
+            cfg,
+            step.modelId,
+            bridgedChat.messages,
+            params.structuredOutput,
+            params.requireLiveWeb ?? false,
+            Boolean(params.requireLiveWeb && cfg.encryptedStorageState),
+            { conversationId: params.tabConversationId, promptText: `${webPromptText}\n\nYour previous response was empty or did not follow the required response protocol. Give a valid user-facing text response now. Do not call tools or repeat any action.` },
+          ) : undefined,
+          params.chat.messages.slice(Math.max(0, params.chat.messages.map((message) => message.role).lastIndexOf("user"))).some((message) => message.role === "tool"),
+        );
       };
 
       let simulatedDriftTriggered = false;
@@ -980,6 +1007,8 @@ export class SmartGatewayRouter {
         const latencyMs = Date.now() - hopStart;
         this.loadDistributor.recordModelExecution(webCfg.id, step.modelId, latencyMs, false);
 
+        if (err instanceof HttpError) throw err;
+
         if (err instanceof DomDriftError) {
           this.telemetry.record({
             outcome: "dom_drift",
@@ -1002,7 +1031,12 @@ export class SmartGatewayRouter {
               refreshedCfg,
               this.store,
               this.resilience,
-              async () => this.driver.infer(refreshedCfg, step.modelId, bridgedChat.messages, params.structuredOutput),
+              async () =>
+                this.driver.infer(refreshedCfg, step.modelId, bridgedChat.messages, params.structuredOutput, false, false, {
+                  promptText: webPromptText,
+                  conversationId: params.tabConversationId,
+                }),
+              callableTools as unknown as Array<{ function?: { name?: string } }>,
             );
             hops.push({
               providerId: webCfg.id,
@@ -1129,7 +1163,7 @@ export class SmartGatewayRouter {
 
           if (holdOutcome === "resolved") {
             this.resilience.resumeProvider(webCfg.id);
-            const resumedResult = await runWebTurn();
+            const resumedResult = await runWebTurn(true, this.store.get().webProviders[webCfg.id]);
             const resumedLatency = Date.now() - hopStart;
             hops.push({
               providerId: webCfg.id,
@@ -1194,7 +1228,8 @@ export class SmartGatewayRouter {
           (err as { challengeType?: string }).challengeType &&
           !(err instanceof DomDriftError)
         ) {
-          const type = (err as { challengeType?: "cloudflare" | "captcha" | "login_wall" }).challengeType ?? "captcha";
+          const type =
+            (err as { challengeType?: "cloudflare" | "captcha" | "login_wall" }).challengeType ?? "captcha";
           this.resilience.freezeOnChallenge(webCfg.id, type, err.message);
           hops.push({
             providerId: webCfg.id,
@@ -1237,9 +1272,40 @@ export class SmartGatewayRouter {
     }
 
     const summary = hops.map((h) => `${h.providerId}:${h.outcome}`).join(", ");
+    const contacted = hops.some((hop) =>
+      [
+        "failed_error",
+        "failed_dom_drift",
+        "failed_429",
+        "needs_auth",
+        "challenge_paused",
+        "dom_drift",
+      ].includes(hop.outcome),
+    );
     jobRec.status = "failed";
     jobRec.elapsedMs = Date.now() - startedAtMs;
     jobRec.errorMessage = `No healthy provider available (${summary})`;
+    this.store.update((draft) => {
+      const hourLabel = new Date().toISOString().slice(11, 13) + ":00";
+      let point = draft.hourlyTraffic.find((p) => p.hourLabel === hourLabel);
+      if (!point) {
+        point = {
+          hourLabel,
+          requests: 0,
+          completed: 0,
+          noResponse: 0,
+          avgLatencyMs: 0,
+          errors: 0,
+        };
+        draft.hourlyTraffic.push(point);
+        if (draft.hourlyTraffic.length > 12) draft.hourlyTraffic.shift();
+      }
+      point.errors += 1;
+      if (contacted) {
+        point.requests += 1;
+        point.noResponse += 1;
+      }
+    });
     throw new Error(jobRec.errorMessage);
   }
 
@@ -1262,8 +1328,7 @@ export class SmartGatewayRouter {
     jobRec.elapsedMs = totalLatency;
     jobRec.resolvedModel = modelId;
     if (jobRec.ttfbMs === null) jobRec.ttfbMs = totalLatency;
-    jobRec.responsePreview =
-      result.content ?? (result.tool_calls ? JSON.stringify(result.tool_calls) : "");
+    jobRec.responsePreview = result.content ?? (result.tool_calls ? JSON.stringify(result.tool_calls) : "");
 
     this.loadDistributor.recordModelExecution(
       providerId,
@@ -1286,9 +1351,17 @@ export class SmartGatewayRouter {
       const existingPt = draft.hourlyTraffic.find((p) => p.hourLabel === hourLabel);
       if (existingPt) {
         existingPt.requests += 1;
+        existingPt.completed += 1;
         existingPt.avgLatencyMs = Math.round(existingPt.avgLatencyMs * 0.8 + totalLatency * 0.2);
       } else {
-        draft.hourlyTraffic.push({ hourLabel, requests: 1, avgLatencyMs: totalLatency, errors: 0 });
+        draft.hourlyTraffic.push({
+          hourLabel,
+          requests: 1,
+          completed: 1,
+          noResponse: 0,
+          avgLatencyMs: totalLatency,
+          errors: 0,
+        });
         if (draft.hourlyTraffic.length > 12) draft.hourlyTraffic.shift();
       }
     });
@@ -1376,7 +1449,10 @@ export class SmartGatewayRouter {
     }
     const snapshot = await this.driver.extractInteractiveSnapshot(wp);
     if (manual && snapshot.nodes.length === 0) {
-      throw new HttpError(409, "No interactive elements were found. Check that the provider chat opens before testing selectors.");
+      throw new HttpError(
+        409,
+        "No interactive elements were found. Check that the provider chat opens before testing selectors.",
+      );
     }
     return this.selectorHealer.healProviderSelectors({
       providerId,
@@ -1420,9 +1496,7 @@ export class SmartGatewayRouter {
     }));
     const activeCount = mapped.filter(
       (j) =>
-        j.status === "running" ||
-        j.status === "streaming_heartbeat" ||
-        j.status === "awaiting_verification",
+        j.status === "running" || j.status === "streaming_heartbeat" || j.status === "awaiting_verification",
     ).length;
     const queuedCount = mapped.filter((j) => j.status === "queued").length;
     return { jobs: mapped, activeCount, queuedCount };
@@ -1439,4 +1513,3 @@ export class SmartGatewayRouter {
     return job;
   }
 }
-

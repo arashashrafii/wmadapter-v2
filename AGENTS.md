@@ -24,7 +24,7 @@ control plane (`/admin/*`). Requests are served either by official API pools
 ## Commands
 
 ```bash
-npm ci                 # install exact dependencies
+npm install            # install dependencies
 npm run typecheck      # server + client strict typecheck (CI gate)
 npm run build          # Vite client + tsc server
 npm test               # node:test suites (CI gate)
