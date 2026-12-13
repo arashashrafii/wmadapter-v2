@@ -7,12 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Remote sign-in now maps pointer movement and release to the displayed image area, excluding the canvas border and clipping to the viewport.
+
+- The remote sign-in viewport forwards manual drag gestures. The test server runs Chromium headless by default, matching VPS operation.
+
 ### Removed
 
 - OpenClaw-specific plugin, setup snippets, context-budget configuration, and evolution rules.
 - Unused local benchmark exports, trajectory captures, Bun lockfile, and metadata file.
 
 ### Added
+
+- Qwen Login opens the interactive Chromium session when Playwright is available. Sign in there and select Save session to capture the session without copying cookies.
+
+- Cookie validation challenges now resume against the isolated candidate session, report the result in the original form, and support cancellation/expiry without replacing saved credentials.
 
 - Temporary environment-backed provider profiles: `.env` can configure Gemini/Z.ai key pools, custom OpenAI-compatible APIs, all four web providers, their models and proxies. Environment mode clears provider credentials loaded from the store when a variable is empty; `.env.example` lists the complete profile.
 

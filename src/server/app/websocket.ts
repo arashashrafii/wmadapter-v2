@@ -1,4 +1,7 @@
 import http from "node:http";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import type { WebSocketServer as WebSocketServerType, WebSocket } from "ws";
 import { WebSocketServer } from "ws";
 
@@ -97,20 +100,43 @@ export function attachWebSockets(server: http.Server, ctx: AppContext): WebSocke
 
     const session = await openBrowserAuthSession(ws, wp);
     if (!session) return;
+    let pointerQueue = Promise.resolve();
+    let pointerDown = false;
 
     ws.on("message", async (raw: Buffer | ArrayBuffer | Buffer[]) => {
       try {
         const msg = JSON.parse(raw.toString("utf8")) as {
           type: string;
+          phase?: string;
           x?: number;
           y?: number;
+          fromX?: number;
+          fromY?: number;
           deltaY?: number;
           text?: string;
           key?: string;
           url?: string;
         };
-        if (msg.type === "click" && typeof msg.x === "number" && typeof msg.y === "number") {
+        const { phase, x, y } = msg;
+        if (msg.type === "pointer" && typeof x === "number" && typeof y === "number" &&
+          Number.isFinite(x) && Number.isFinite(y) &&
+          (phase === "down" || phase === "move" || phase === "up" || phase === "cancel")) {
+          const next = pointerQueue.then(async () => {
+            if (ws.readyState !== ws.OPEN || (phase === "down") === pointerDown) return;
+            await session.pointer?.(phase, x, y);
+            pointerDown = phase === "down" || phase === "move";
+          });
+          pointerQueue = next.catch(() => {});
+          await next;
+        } else if (msg.type === "click" && typeof msg.x === "number" && typeof msg.y === "number") {
           await session.click(msg.x, msg.y);
+        } else if (
+          msg.type === "drag" &&
+          typeof msg.fromX === "number" && typeof msg.fromY === "number" &&
+          typeof msg.x === "number" && typeof msg.y === "number" &&
+          [msg.fromX, msg.fromY, msg.x, msg.y].every(Number.isFinite)
+        ) {
+          await session.drag?.(msg.fromX, msg.fromY, msg.x, msg.y);
         } else if (msg.type === "scroll" && typeof msg.deltaY === "number") {
           await session.scroll(msg.deltaY);
         } else if (msg.type === "type" && typeof msg.text === "string") {
@@ -172,8 +198,44 @@ export function attachWebSockets(server: http.Server, ctx: AppContext): WebSocke
         return;
       }
 
-      const session = await openBrowserAuthSession(ws, wp);
-      if (!session) return;
+      const isCookieValidation = gatewayRouter.challengeLinks.isCookieValidationToken(challengeToken);
+      const candidate = isCookieValidation ? gatewayRouter.challengeLinks.claimCookieValidation(challengeToken) : null;
+      if (isCookieValidation && candidate === null) {
+        ws.send(JSON.stringify({ type: "error", message: "Validation attempt is expired, cancelled, or already in progress" }));
+        ws.close();
+        return;
+      }
+      const isolatedProfile = candidate ? gatewayRouter.challengeLinks.getCookieValidationProfileDir(challengeToken) : null;
+      const challengeProvider = candidate
+        ? { ...wp, encryptedStorageState: candidate, profileDir: isolatedProfile! }
+        : wp;
+      let session: Awaited<ReturnType<typeof openBrowserAuthSession>>;
+      try {
+        session = await openBrowserAuthSession(ws, challengeProvider);
+      } catch (error) {
+        if (isolatedProfile) await fs.rm(isolatedProfile, { recursive: true, force: true });
+        throw error;
+      }
+      if (!session) {
+        if (isolatedProfile) await fs.rm(isolatedProfile, { recursive: true, force: true });
+        return;
+      }
+      let cleaned = false;
+      const cleanup = async () => {
+        if (cleaned) return;
+        cleaned = true;
+        await session!.close();
+        if (isolatedProfile) {
+          await gatewayRouter.getBrowserDriver().closeProfile?.(isolatedProfile);
+        }
+        if (isolatedProfile) await fs.rm(isolatedProfile, { recursive: true, force: true });
+      };
+      if (candidate && !gatewayRouter.challengeLinks.bindCookieValidationCleanup(challengeToken, cleanup)) {
+        await cleanup();
+        ws.send(JSON.stringify({ type: "error", message: "Validation attempt expired or cancelled while opening browser" }));
+        ws.close();
+        return;
+      }
 
       ws.on("message", async (raw: Buffer | ArrayBuffer | Buffer[]) => {
         try {
@@ -208,7 +270,32 @@ export function attachWebSockets(server: http.Server, ctx: AppContext): WebSocke
               ws.send(JSON.stringify({ type: "error", message: "Invalid verification PIN" }));
               return;
             }
+            if (candidate && !gatewayRouter.challengeLinks.beginCookieValidationFinish(challengeToken)) {
+              ws.send(JSON.stringify({ type: "error", message: "Validation attempt is already finishing or no longer active" }));
+              return;
+            }
             const exported = await session.exportStorageState();
+            if (candidate) {
+              await session.close();
+              const checked = await gatewayRouter.getBrowserDriver().infer(
+                { ...challengeProvider, encryptedStorageState: encryptSecret(exported) },
+                wp.models[0] ?? wp.id,
+                [{ role: "user", content: "Reply with OK." }],
+                null,
+                true,
+              );
+              await cleanup();
+              const resolved = gatewayRouter.challengeLinks.completeCookieValidation(
+                challengeToken,
+                checked.content ?? "",
+              );
+              if (!resolved) {
+                ws.send(JSON.stringify({ type: "error", message: "Validation attempt expired or was already completed" }));
+                return;
+              }
+              ws.send(JSON.stringify({ type: "saved", ok: true, providerId, validation: true }));
+              return;
+            }
             store.update((draft) => {
               draft.webProviders[providerId as WebProviderId].encryptedStorageState = encryptSecret(exported);
             });
@@ -222,6 +309,13 @@ export function attachWebSockets(server: http.Server, ctx: AppContext): WebSocke
             ws.send(JSON.stringify({ type: "saved", ok: true, providerId }));
           }
         } catch (err) {
+          if (candidate) {
+            await gatewayRouter.challengeLinks.failCookieValidation(
+              challengeToken,
+              err instanceof Error ? `Validation failed: ${err.message}` : "Validation failed.",
+            );
+            await cleanup();
+          }
           ws.send(
             JSON.stringify({
               type: "error",
@@ -232,7 +326,7 @@ export function attachWebSockets(server: http.Server, ctx: AppContext): WebSocke
       });
 
       ws.on("close", () => {
-        void session.close();
+        void cleanup();
       });
     },
   );

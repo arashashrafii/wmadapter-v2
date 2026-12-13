@@ -82,6 +82,7 @@ const SELECTOR_SLOTS: Array<{ key: SelectorSlotKey; label: string }> = [
 ];
 
 interface ProvidersPageProps {
+  onOpenRemoteAuth: (provider: AdminProvider) => void;
   providers: AdminProvider[];
   driverMode: BrowserDriverMode;
   busyProviderId: string | null;
@@ -98,6 +99,7 @@ interface ProvidersPageProps {
 }
 
 export const ProvidersPage: React.FC<ProvidersPageProps> = ({
+  onOpenRemoteAuth,
   providers,
   driverMode,
   busyProviderId,
@@ -166,6 +168,7 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
   const [stateProvider, setStateProvider] = useState<AdminProvider | null>(null);
   const [importCookies, setImportCookies] = useState(true);
   const [testChallengeUrl, setTestChallengeUrl] = useState<string | null>(null);
+  const [cookieValidationAttempt, setCookieValidationAttempt] = useState<string | null>(null);
   const [stateImportNote, setStateImportNote] = useState("");
   const [stateImportTone, setStateImportTone] = useState<"info" | "ok" | "err">("info");
   const [stateImportPending, setStateImportPending] = useState(false);
@@ -546,6 +549,29 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
             : { cookieHeader: stateJson, checkOnly }
           : { storageStateJson: stateJson },
       );
+      if (checkOnly && result.pending && result.attemptId) {
+        const attemptId = result.attemptId;
+        setCookieValidationAttempt(attemptId);
+        setTestChallengeUrl(result.challengeUrl ?? null);
+        setStateImportNote(result.verificationNote ?? "Waiting for human verification to resume validation…");
+        for (;;) {
+          await new Promise((resolve) => window.setTimeout(resolve, 1000));
+          const status = await wmadapterClient.getCookieValidationStatus(attemptId);
+          if (status.challengeUrl) setTestChallengeUrl(status.challengeUrl);
+          if (status.status === "succeeded") {
+            setTestChallengeUrl(null);
+            setCookieValidationAttempt(null);
+            setStateImportTone("ok");
+            setStateImportNote(status.result || "Provider session validated. Nothing was saved.");
+            return;
+          }
+          if (status.status !== "pending") {
+            setTestChallengeUrl(null);
+            setCookieValidationAttempt(null);
+            throw new Error(`Cookie validation ${status.status}. No session was saved.`);
+          }
+        }
+      }
       if (result.verificationNote) {
         if (stateProvider.id === "deepseek_web") setTokenValidated(true);
         // A pasted DeepSeek token is validated and then stored in one action:
@@ -1126,6 +1152,10 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
                 <button
                   type="button"
                   onClick={() => {
+                    if (provider.id === "qwen_web" && driverMode === "playwright") {
+                      onOpenRemoteAuth(provider);
+                      return;
+                    }
                     setStateJson("");
                     setImportCookies(true);
                     setTokenValidated(false);
@@ -1137,6 +1167,22 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
                 >
                   Login
                 </button>
+                {provider.id === "qwen_web" && driverMode === "playwright" && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setStateJson("");
+                      setImportCookies(true);
+                      setTokenValidated(false);
+                      setStateImportNote("");
+                      setStateImportTone("info");
+                      setStateProvider(provider);
+                    }}
+                    className="rounded border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-200 hover:bg-slate-800"
+                  >
+                    Import cookies
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => void openStorageStateModal(provider)}
@@ -2175,6 +2221,16 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
                       <a href={testChallengeUrl} className="ml-2 underline" target="_blank" rel="noreferrer">
                         Open human verification
                       </a>
+                    )}
+                    {cookieValidationAttempt && (
+                      <button className="ml-3 underline" onClick={() => {
+                        void wmadapterClient.cancelCookieValidation(cookieValidationAttempt);
+                        setCookieValidationAttempt(null);
+                        setTestChallengeUrl(null);
+                        setStateImportPending(false);
+                        setStateImportTone("err");
+                        setStateImportNote("Cookie validation cancelled. No session was saved.");
+                      }}>Cancel validation</button>
                     )}
                   </p>
                 )}

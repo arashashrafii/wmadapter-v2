@@ -73,6 +73,7 @@ export interface InteractiveBrowserSession {
   initialNavigationMessage?: string;
   click(x: number, y: number): Promise<void>;
   drag?(fromX: number, fromY: number, x: number, y: number): Promise<void>;
+  pointer?(phase: "down" | "move" | "up" | "cancel", x: number, y: number): Promise<void>;
   scroll(deltaY: number): Promise<void>;
   typeText(text: string): Promise<void>;
   pressKey(key: string): Promise<void>;
@@ -92,6 +93,8 @@ export interface BrowserHealthResult {
 export interface BrowserDriver {
   /** Closes any warm browser session (graceful shutdown). */
   shutdown?(): Promise<void>;
+  /** Closes a warm profile context before temporary profile storage is removed. */
+  closeProfile?(profileDir: string): Promise<void>;
   readonly mode: BrowserDriverMode;
   checkHealth(cfg: StoredWebProviderConfig): Promise<BrowserHealthResult>;
   discoverModels(cfg: StoredWebProviderConfig): Promise<DiscoveredModelCandidate[]>;
@@ -548,6 +551,11 @@ export class PlaywrightDriver implements BrowserDriver {
     this.sessions.delete(profileDir);
     if (session.idleTimer) clearTimeout(session.idleTimer);
     await session.context.close().catch(() => {});
+  }
+
+  /** Close a warm profile before its temporary directory is removed. */
+  async closeProfile(profileDir: string): Promise<void> {
+    await this.closeSession(profileDir);
   }
 
   /** Closes every warm session (graceful shutdown / tests). */
@@ -2006,6 +2014,38 @@ export class PlaywrightDriver implements BrowserDriver {
         initialNavigationMessage,
         async click(x: number, y: number) {
           await page.mouse.click(x, y);
+        },
+        async pointer(phase, x, y) {
+          if (phase === "cancel") {
+            await page.mouse.up();
+            return;
+          }
+          await page.mouse.move(x, y);
+          if (phase === "down") await page.mouse.down();
+          if (phase === "up") {
+            await page.mouse.up();
+            if (cfg.id === "qwen_web" && process.env.WMADAPTER_QWEN_DOM_DEBUG === "true") {
+              for (const delay of [150, 900, 2000]) {
+                setTimeout(() => {
+                  void cdp.send("Runtime.evaluate", {
+                    expression: `(() => {
+                      const text = document.body?.innerText ?? "";
+                      return {
+                        verificationVisible: /access verification/i.test(text),
+                        rejectionVisible: /verification failed|please try again/i.test(text),
+                        iframeCount: document.querySelectorAll("iframe").length
+                      };
+                    })()`,
+                    returnByValue: true,
+                  }).then((response: unknown) => {
+                    const { result } = (response ?? {}) as { result?: { value?: unknown } };
+                    const value = (result as { value?: unknown } | undefined)?.value;
+                    if (value) console.info("[qwen-dom] after pointer release", delay, value);
+                  }).catch(() => {});
+                }, delay).unref();
+              }
+            }
+          }
         },
         async drag(fromX: number, fromY: number, x: number, y: number) {
           await page.mouse.move(fromX, fromY);
