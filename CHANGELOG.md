@@ -6,11 +6,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+
+- Qwen Login and chat now share one independently launched Chromium, reached over CDP. It runs headed (on Xvfb when there is no display) and stays running after the sign-in panel closes.
 ### Fixed
 - Chat requests with an explicit conversation ID use separate browser tabs per conversation.
 - Profile maintenance returns HTTP 409 while conversation tabs are active, so maintenance cannot close them.
 
 - Browser idle cleanup and shutdown wait for queued chat, health, discovery, and selector operations.
+
+- Remote browser previews show an initial image when reconnecting to an unchanged tab that has not sent a fresh frame.
+
+- Remote sign-in now maps pointer movement and release to the displayed image area, excluding the canvas border and clipping to the viewport.
+
+- The remote sign-in viewport forwards manual drag gestures. The test server runs Chromium headless by default, matching VPS operation.
 
 ### Removed
 
@@ -19,9 +27,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Qwen Login opens the interactive Chromium session when Playwright is available. Sign in there and select Save session to capture the session without copying cookies.
+
+- Cookie validation challenges now resume against the isolated candidate session, report the result in the original form, and support cancellation/expiry without replacing saved credentials. Reloading the verification link keeps the attempt usable until it expires.
+
 - Temporary environment-backed provider profiles: `.env` can configure Gemini/Z.ai key pools, custom OpenAI-compatible APIs, all four web providers, their models and proxies. Environment mode clears provider credentials loaded from the store when a variable is empty; `.env.example` lists the complete profile.
 
-- Provider cookie validation reuses the persistent browser profile so it shares the provider tab with chat tests. Human verification links open a separate browser tab, and Qwen CAPTCHA checks retain their correct challenge type. Test mode launches headed Chromium when a display is available.
+- Provider cookie validation reuses the persistent browser profile so it shares the provider tab with chat tests. Human verification links open a separate browser tab, and Qwen CAPTCHA checks retain their correct challenge type.
 
 - Qwen Test chat streams a human verification link and resumes the same test after confirmation. The verification viewport accepts manual drag gestures.
 

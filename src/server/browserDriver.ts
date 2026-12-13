@@ -1,4 +1,10 @@
 import { HttpError } from "../validation";
+import {
+  attachExternalChrome,
+  stopAllExternalChrome,
+  stopExternalChrome,
+  type CdpBrowser,
+} from "./browser/externalChrome";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -74,6 +80,7 @@ export interface InteractiveBrowserSession {
   initialNavigationMessage?: string;
   click(x: number, y: number): Promise<void>;
   drag?(fromX: number, fromY: number, x: number, y: number): Promise<void>;
+  pointer?(phase: "down" | "move" | "up" | "cancel", x: number, y: number): Promise<void>;
   scroll(deltaY: number): Promise<void>;
   typeText(text: string): Promise<void>;
   pressKey(key: string): Promise<void>;
@@ -90,9 +97,16 @@ export interface BrowserHealthResult {
   latencyMs: number;
 }
 
+export interface InteractiveStreamOptions {
+  /** Load cfg.encryptedStorageState into the profile before opening the provider page. */
+  restoreSession?: boolean;
+}
+
 export interface BrowserDriver {
   /** Closes any warm browser session (graceful shutdown). */
   shutdown?(): Promise<void>;
+  /** Closes a warm profile context before temporary profile storage is removed. */
+  closeProfile?(profileDir: string): Promise<void>;
   readonly mode: BrowserDriverMode;
   checkHealth(cfg: StoredWebProviderConfig): Promise<BrowserHealthResult>;
   discoverModels(cfg: StoredWebProviderConfig): Promise<DiscoveredModelCandidate[]>;
@@ -115,6 +129,7 @@ export interface BrowserDriver {
   openInteractiveStream(
     cfg: StoredWebProviderConfig,
     onFrame: (frame: BrowserFrameEvent) => void,
+    options?: InteractiveStreamOptions,
   ): Promise<InteractiveBrowserSession>;
 }
 
@@ -489,6 +504,16 @@ type SessionPage = PlaywrightLikePage & {
   on?(event: "close", listener: () => void): void;
 };
 
+const EXTERNAL_VIEWPORT = { width: 1280, height: 800 };
+
+function originOf(url: string): string {
+  try {
+    return new URL(url).origin;
+  } catch {
+    return "";
+  }
+}
+
 export class PlaywrightDriver implements BrowserDriver {
   readonly mode: BrowserDriverMode = "playwright";
   /**
@@ -563,6 +588,12 @@ export class PlaywrightDriver implements BrowserDriver {
     await session.context.close().catch(() => {});
   }
 
+  /** Close a profile's browser before its temporary directory is removed. */
+  async closeProfile(profileDir: string): Promise<void> {
+    await this.closeSession(profileDir);
+    await stopExternalChrome(profileDir);
+  }
+
   /** Closes every warm session (graceful shutdown / tests). */
   shutdown(): Promise<void> {
     return this.shutdownTask ??= this.drainSessions().finally(() => {
@@ -573,6 +604,7 @@ export class PlaywrightDriver implements BrowserDriver {
   private async drainSessions(): Promise<void> {
     await Promise.allSettled(this.chatTurns.values());
     await Promise.all([...this.sessions.keys()].map((dir) => this.closeSession(dir)));
+    await stopAllExternalChrome();
   }
 
   private async loadPlaywright(): Promise<{
@@ -630,6 +662,36 @@ export class PlaywrightDriver implements BrowserDriver {
     }
     this.fingerprints.set(cfg.id, fingerprint);
     return fingerprint;
+  }
+
+  /**
+   * Qwen signs in and chats in one independently launched Chromium, reached over
+   * CDP. Other providers, and authenticated proxies (Chromium has no flag for
+   * proxy credentials), use a Playwright-owned persistent context.
+   */
+  private async openContext(pw: unknown, cfg: StoredWebProviderConfig): Promise<Record<string, unknown>> {
+    const { chromium } = pw as {
+      chromium: {
+        launchPersistentContext(dir: string, options: Record<string, unknown>): Promise<Record<string, unknown>>;
+        connectOverCDP?(endpoint: string): Promise<CdpBrowser>;
+        executablePath?(): string;
+      };
+    };
+    const proxy = cfg.proxy.enabled ? cfg.proxy.url.trim() : "";
+    const attach =
+      cfg.id === "qwen_web" &&
+      typeof chromium.connectOverCDP === "function" &&
+      !(proxy && cfg.proxy.username.trim()) &&
+      process.env.WMADAPTER_QWEN_CDP !== "false";
+    if (!attach) return chromium.launchPersistentContext(cfg.profileDir, this.buildContextOptions(cfg, true));
+    return attachExternalChrome({
+      profileDir: cfg.profileDir,
+      executablePath: process.env.WMADAPTER_BROWSER_EXECUTABLE?.trim() || chromium.executablePath!(),
+      headless: process.env.WMADAPTER_BROWSER_HEADLESS === "true",
+      viewport: EXTERNAL_VIEWPORT,
+      proxyServer: proxy || undefined,
+      connect: (endpoint) => chromium.connectOverCDP!(endpoint),
+    });
   }
 
   private buildContextOptions(cfg: StoredWebProviderConfig, headless: boolean): Record<string, unknown> {
@@ -725,6 +787,8 @@ export class PlaywrightDriver implements BrowserDriver {
     },
   ): Promise<void> {
     if (!cfg.encryptedStorageState) return;
+    const claim = (context as { claimState?: (state: string) => boolean }).claimState;
+    if (claim && !claim(cfg.encryptedStorageState)) return;
     const state = JSON.parse(decryptSecret(cfg.encryptedStorageState)) as {
       cookies?: unknown[];
       origins?: Array<{ origin: string; localStorage?: Array<{ name: string; value: string }> }>;
@@ -1301,10 +1365,7 @@ export class PlaywrightDriver implements BrowserDriver {
       if (!fs.existsSync(cfg.profileDir)) {
         fs.mkdirSync(cfg.profileDir, { recursive: true, mode: 0o700 });
       }
-      const context = (await pw.chromium.launchPersistentContext(
-        cfg.profileDir,
-        this.buildContextOptions(cfg, true),
-      )) as {
+      const context = (await this.openContext(pw, cfg)) as {
         newPage: () => Promise<Record<string, unknown>>;
         pages: () => Array<Record<string, unknown>>;
         addCookies?: (cookies: unknown[]) => Promise<void>;
@@ -1461,10 +1522,7 @@ export class PlaywrightDriver implements BrowserDriver {
       if (!fs.existsSync(cfg.profileDir)) {
         fs.mkdirSync(cfg.profileDir, { recursive: true, mode: 0o700 });
       }
-      const context = (await pw.chromium.launchPersistentContext(
-        cfg.profileDir,
-        this.buildContextOptions(cfg, true),
-      )) as {
+      const context = (await this.openContext(pw, cfg)) as {
         newPage: () => Promise<Record<string, unknown>>;
         pages: () => Array<Record<string, unknown>>;
         addCookies?: (cookies: unknown[]) => Promise<void>;
@@ -1563,10 +1621,7 @@ export class PlaywrightDriver implements BrowserDriver {
       if (!fs.existsSync(cfg.profileDir)) {
         fs.mkdirSync(cfg.profileDir, { recursive: true, mode: 0o700 });
       }
-      const context = (await pw.chromium.launchPersistentContext(
-        cfg.profileDir,
-        this.buildContextOptions(cfg, true),
-      )) as {
+      const context = (await this.openContext(pw, cfg)) as {
         newPage: () => Promise<Record<string, unknown>>;
         pages: () => Array<Record<string, unknown>>;
         addCookies?: (cookies: unknown[]) => Promise<void>;
@@ -1611,10 +1666,7 @@ export class PlaywrightDriver implements BrowserDriver {
       if (!fs.existsSync(cfg.profileDir)) {
         fs.mkdirSync(cfg.profileDir, { recursive: true, mode: 0o700 });
       }
-      const context = (await pw.chromium.launchPersistentContext(
-        cfg.profileDir,
-        this.buildContextOptions(cfg, true),
-      )) as {
+      const context = (await this.openContext(pw, cfg)) as {
         newPage: () => Promise<Record<string, unknown>>;
         pages: () => Array<Record<string, unknown>>;
         addCookies?: (cookies: unknown[]) => Promise<void>;
@@ -1750,10 +1802,7 @@ export class PlaywrightDriver implements BrowserDriver {
 
       const providerOrigin = new URL(cfg.loginUrl).origin;
       if (!session) {
-        const context = (await pw.chromium.launchPersistentContext(
-          profileDir,
-          this.buildContextOptions(cfg, true),
-        )) as Record<string, unknown> & {
+        const context = (await this.openContext(pw, cfg)) as Record<string, unknown> & {
           on: (event: "close", listener: () => void) => void;
           newPage: () => Promise<Record<string, unknown>>;
           pages: () => Array<Record<string, unknown>>;
@@ -1971,13 +2020,17 @@ export class PlaywrightDriver implements BrowserDriver {
   async openInteractiveStream(
     cfg: StoredWebProviderConfig,
     onFrame: (frame: BrowserFrameEvent) => void,
+    options?: InteractiveStreamOptions,
   ): Promise<InteractiveBrowserSession> {
-    return this.queueProfileOperation(cfg.profileDir, () => this.openInteractiveStreamOnProfile(cfg, onFrame));
+    return this.queueProfileOperation(cfg.profileDir, () =>
+      this.openInteractiveStreamOnProfile(cfg, onFrame, options),
+    );
   }
 
   private async openInteractiveStreamOnProfile(
     cfg: StoredWebProviderConfig,
     onFrame: (frame: BrowserFrameEvent) => void,
+    options?: InteractiveStreamOptions,
   ): Promise<InteractiveBrowserSession> {
     const pw = await this.loadPlaywright();
     if (!pw) {
@@ -1990,10 +2043,7 @@ export class PlaywrightDriver implements BrowserDriver {
       if (!fs.existsSync(cfg.profileDir)) {
         fs.mkdirSync(cfg.profileDir, { recursive: true, mode: 0o700 });
       }
-      const context = (await pw.chromium.launchPersistentContext(
-        cfg.profileDir,
-        this.buildContextOptions(cfg, true),
-      )) as {
+      const context = (await this.openContext(pw, cfg)) as {
         newPage: () => Promise<Record<string, unknown>>;
         pages: () => Array<Record<string, unknown>>;
         newCDPSession: (page: unknown) => Promise<{
@@ -2005,6 +2055,9 @@ export class PlaywrightDriver implements BrowserDriver {
       };
 
       closeContext = () => context.close();
+      if (options?.restoreSession) {
+        await this.restoreSession(cfg, context as unknown as Parameters<PlaywrightDriver["restoreSession"]>[1]);
+      }
       const page = (context.pages()[0] ?? (await context.newPage())) as {
         goto: (url: string, opts?: Record<string, unknown>) => Promise<{ status(): number } | null>;
         url: () => string;
@@ -2019,14 +2072,23 @@ export class PlaywrightDriver implements BrowserDriver {
         keyboard: { type: (t: string) => Promise<void>; press: (k: string) => Promise<void> };
       };
 
+      const external = (context as { external?: boolean }).external === true;
+      if (external) {
+        const tab = page as typeof page & {
+          setViewportSize(size: { width: number; height: number }): Promise<void>;
+          bringToFront(): Promise<void>;
+        };
+        await tab.setViewportSize(EXTERNAL_VIEWPORT);
+        await tab.bringToFront();
+      }
       const viewport = (page as typeof page & {
         viewportSize(): { width: number; height: number } | null;
       }).viewportSize();
       const cdp = await context.newCDPSession(page);
-      cdp.on("Page.screencastFrame", async (payload) => {
-        const sessionId = payload.sessionId as number;
-        const data = String(payload.data ?? "");
+      let frameSent = false;
+      const publishFrame = async (data: string) => {
         const title = await page.title().catch(() => cfg.name);
+        frameSent = true;
         onFrame({
           type: "frame",
           driverMode: "playwright",
@@ -2038,18 +2100,27 @@ export class PlaywrightDriver implements BrowserDriver {
           title,
           challengeCleared: false,
         });
+      };
+      cdp.on("Page.screencastFrame", async (payload) => {
+        const sessionId = payload.sessionId as number;
+        await publishFrame(String(payload.data ?? ""));
         await cdp.send("Page.screencastFrameAck", { sessionId }).catch(() => {});
       });
 
       await cdp.send("Page.startScreencast", {
         format: "jpeg",
         quality: 65,
-        maxWidth: 1024,
-        maxHeight: 640,
+        maxWidth: viewport?.width ?? 1024,
+        maxHeight: viewport?.height ?? 640,
       });
       let initialNavigationMessage: string | undefined;
+      // Reopening the panel must not reload the page the user is signing in on.
+      const keepPage =
+        external && !options?.restoreSession && originOf(page.url()) === originOf(cfg.loginUrl);
       try {
-        const response = await page.goto(cfg.loginUrl, { waitUntil: "domcontentloaded", timeout: 25_000 });
+        const response = keepPage
+          ? null
+          : await page.goto(cfg.loginUrl, { waitUntil: "domcontentloaded", timeout: 25_000 });
         const status = response?.status();
         if (status && status >= 400) initialNavigationMessage = `Provider page returned HTTP ${status}.`;
       } catch {
@@ -2057,11 +2128,52 @@ export class PlaywrightDriver implements BrowserDriver {
           "The provider page could not finish loading. Check the connection and try Go again.";
       }
 
+      // An existing, unchanged tab may not emit a new screencast frame after reconnect.
+      if (!frameSent) {
+        const snapshot: unknown = await cdp.send("Page.captureScreenshot", {
+          format: "jpeg", quality: 65,
+        }).catch(() => undefined);
+        const data = (snapshot as { data?: string } | undefined)?.data;
+        if (data && !frameSent) await publishFrame(data);
+      }
+
       return {
         driverMode: "playwright",
         initialNavigationMessage,
         async click(x: number, y: number) {
           await page.mouse.click(x, y);
+        },
+        async pointer(phase, x, y) {
+          if (phase === "cancel") {
+            await page.mouse.up();
+            return;
+          }
+          await page.mouse.move(x, y);
+          if (phase === "down") await page.mouse.down();
+          if (phase === "up") {
+            await page.mouse.up();
+            if (cfg.id === "qwen_web" && process.env.WMADAPTER_QWEN_DOM_DEBUG === "true") {
+              for (const delay of [150, 900, 2000]) {
+                setTimeout(() => {
+                  void cdp.send("Runtime.evaluate", {
+                    expression: `(() => {
+                      const text = document.body?.innerText ?? "";
+                      return {
+                        verificationVisible: /access verification/i.test(text),
+                        rejectionVisible: /verification failed|please try again/i.test(text),
+                        iframeCount: document.querySelectorAll("iframe").length
+                      };
+                    })()`,
+                    returnByValue: true,
+                  }).then((response: unknown) => {
+                    const { result } = (response ?? {}) as { result?: { value?: unknown } };
+                    const value = (result as { value?: unknown } | undefined)?.value;
+                    if (value) console.info("[qwen-dom] after pointer release", delay, value);
+                  }).catch(() => {});
+                }, delay).unref();
+              }
+            }
+          }
         },
         async drag(fromX: number, fromY: number, x: number, y: number) {
           await page.mouse.move(fromX, fromY);

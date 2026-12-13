@@ -467,6 +467,7 @@ export interface PublicChallengeInfo {
   expiresInSeconds: number;
   pinRequired: boolean;
   status: "pending" | "resolved" | "expired" | "cancelled";
+  purpose?: "cookie_validation";
 }
 
 export interface ActiveChallengeHold {
@@ -754,11 +755,19 @@ export class WMAdapterClient {
       | { storageStateJson: string }
       | { cookieHeader: string; checkOnly?: boolean }
       | { sessionToken: string; checkOnly?: boolean },
-  ): Promise<{ ok: boolean; verificationNote?: string }> {
-    return this.requestJson<{ ok: boolean; verificationNote?: string }>(
+  ): Promise<{ ok: boolean; verificationNote?: string; pending?: boolean; attemptId?: string; challengeUrl?: string }> {
+    return this.requestJson<{ ok: boolean; verificationNote?: string; pending?: boolean; attemptId?: string; challengeUrl?: string }>(
       `/admin/providers/${encodeURIComponent(providerId)}/storage-state`,
       { method: "POST", body: JSON.stringify(state) },
     );
+  }
+
+  getCookieValidationStatus(attemptId: string): Promise<{ status: string; challengeUrl?: string; result?: string }> {
+    return this.requestJson(`/admin/cookie-validation/${encodeURIComponent(attemptId)}`);
+  }
+
+  cancelCookieValidation(attemptId: string): Promise<{ ok: boolean; cancelled: boolean }> {
+    return this.requestJson(`/admin/cookie-validation/${encodeURIComponent(attemptId)}`, { method: "DELETE" });
   }
 
   addCustomApi(payload: {
