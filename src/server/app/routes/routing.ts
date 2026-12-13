@@ -3,6 +3,7 @@ import type { Express } from "express";
 import type { AppContext } from "../context";
 import { HttpError } from "../../../validation";
 import { encryptSecret, isValidOutboundEndpoint, maskSecret } from "../../crypto";
+import { parseProxyUrl } from "../../outbound";
 import { ZAI_FREE_MODELS } from "../../providersV2";
 import {
   buildMaskedKeyRecord,
@@ -90,6 +91,7 @@ export function registerRoutingRoutes(app: Express, ctx: AppContext): void {
       baseUrl?: string;
       apiKey?: string;
       models?: string[];
+      proxy?: { enabled?: boolean; url?: string; username?: string; password?: string } | null;
     };
     const name = String(body.name ?? "").trim();
     const baseUrl = String(body.baseUrl ?? "").trim();
@@ -103,6 +105,19 @@ export function registerRoutingRoutes(app: Express, ctx: AppContext): void {
 
     const id = `custom_${name.toLowerCase().replace(/[^a-z0-9]+/g, "_")}_${Date.now().toString().slice(-4)}`;
     const rawKey = String(body.apiKey ?? "").trim();
+    const proxyInput = (body.proxy ?? null) as {
+      enabled?: boolean;
+      url?: string;
+      username?: string;
+      password?: string;
+    } | null;
+    if (proxyInput?.enabled && proxyInput.url?.trim()) {
+      try {
+        parseProxyUrl(proxyInput.url);
+      } catch (error) {
+        throw new HttpError(400, error instanceof Error ? error.message : "Invalid proxy URL");
+      }
+    }
     store.update((draft) => {
       draft.customApis.push({
         id,
@@ -114,6 +129,12 @@ export function registerRoutingRoutes(app: Express, ctx: AppContext): void {
         enabled: true,
         requestsToday: 0,
         avgLatencyMs: 600,
+        proxy: {
+          enabled: Boolean(proxyInput?.enabled && proxyInput.url?.trim()),
+          url: proxyInput?.enabled ? String(proxyInput.url ?? "").trim() : "",
+          username: String(proxyInput?.username ?? "").trim(),
+          encryptedPassword: proxyInput?.password?.trim() ? encryptSecret(proxyInput.password.trim()) : "",
+        },
       });
     });
     store.appendLog(

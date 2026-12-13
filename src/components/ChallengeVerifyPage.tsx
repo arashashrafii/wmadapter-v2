@@ -36,7 +36,6 @@ export const ChallengeVerifyPage: React.FC<ChallengeVerifyPageProps> = ({ token 
   const [wsConnected, setWsConnected] = useState(false);
   const [typeBuffer, setTypeBuffer] = useState("");
   const wsRef = useRef<WebSocket | null>(null);
-  const imgRef = useRef<HTMLImageElement | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -104,7 +103,9 @@ export const ChallengeVerifyPage: React.FC<ChallengeVerifyPageProps> = ({ token 
           }
         } else if (msg.type === "saved") {
           setResolvedMessage(
-            `Session verified on ${info.providerName}. Your coding agent stream is resuming automatically.`,
+            info.purpose === "cookie_validation"
+              ? `Cookies validated on ${info.providerName}. Nothing was saved. Return to the Providers page.`
+              : `Session verified on ${info.providerName}. Your request is resuming automatically.`,
           );
           setInfo((prev) => (prev ? { ...prev, status: "resolved" } : prev));
         } else if (msg.type === "error" && msg.message) {
@@ -128,13 +129,25 @@ export const ChallengeVerifyPage: React.FC<ChallengeVerifyPageProps> = ({ token 
     }
   };
 
-  const handleViewportClick = (e: React.MouseEvent<HTMLImageElement>) => {
-    const img = imgRef.current;
-    if (!img) return;
-    const rect = img.getBoundingClientRect();
-    const x = Math.round(((e.clientX - rect.left) / rect.width) * frameDims.width);
-    const y = Math.round(((e.clientY - rect.top) / rect.height) * frameDims.height);
-    sendWs({ type: "click", x, y });
+  const pointerStart = useRef<{ x: number; y: number } | null>(null);
+  const viewportPoint = (e: React.PointerEvent<HTMLImageElement>) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    return {
+      x: Math.round(((e.clientX - rect.left) / rect.width) * frameDims.width),
+      y: Math.round(((e.clientY - rect.top) / rect.height) * frameDims.height),
+    };
+  };
+
+  const handleViewportPointerUp = (e: React.PointerEvent<HTMLImageElement>) => {
+    const start = pointerStart.current;
+    pointerStart.current = null;
+    if (!start) return;
+    const { x, y } = viewportPoint(e);
+    if (Math.hypot(x - start.x, y - start.y) > 4) {
+      sendWs({ type: "drag", fromX: start.x, fromY: start.y, x, y });
+    } else {
+      sendWs({ type: "click", x, y });
+    }
   };
 
   const handleViewportWheel = (e: React.WheelEvent<HTMLImageElement>) => {
@@ -164,6 +177,10 @@ export const ChallengeVerifyPage: React.FC<ChallengeVerifyPageProps> = ({ token 
     try {
       if (info.driverMode === "playwright" && wsRef.current?.readyState === WebSocket.OPEN) {
         sendWs({ type: "finish", pin: pin.trim() || undefined });
+        return;
+      }
+      if (info.purpose === "cookie_validation" && info.driverMode === "playwright") {
+        setActionError("Live browser disconnected. Reload this page to finish cookie validation.");
         return;
       }
       const res = await wmadapterClient.verifyChallengeToken(token, pin);
@@ -268,18 +285,24 @@ export const ChallengeVerifyPage: React.FC<ChallengeVerifyPageProps> = ({ token 
                       <Monitor className="h-3.5 w-3.5 text-cyan-400" />
                       Remote Browser Viewport ({wsConnected ? "Live CDP" : "Connecting..."})
                     </span>
-                    <span className="font-mono text-[11px]">Click or scroll inside frame</span>
+                    <span className="font-mono text-[11px]">Click, drag, or scroll inside frame</span>
                   </div>
 
                   <div className="overflow-hidden rounded-md border border-slate-800 bg-[#070A10]">
                     {frameSrc ? (
                       <img
-                        ref={imgRef}
                         src={frameSrc}
                         alt="Remote challenge verification viewport"
-                        onClick={handleViewportClick}
+                        draggable={false}
+                        onPointerDown={(event) => {
+                          if (!event.isPrimary || event.button !== 0) return;
+                          event.currentTarget.setPointerCapture(event.pointerId);
+                          pointerStart.current = viewportPoint(event);
+                        }}
+                        onPointerUp={handleViewportPointerUp}
+                        onPointerCancel={() => { pointerStart.current = null; }}
                         onWheel={handleViewportWheel}
-                        className="w-full h-auto cursor-crosshair select-none"
+                        className="w-full h-auto cursor-crosshair select-none touch-none"
                       />
                     ) : (
                       <div className="h-[320px] flex items-center justify-center font-mono text-xs text-slate-500">

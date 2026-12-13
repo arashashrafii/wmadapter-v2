@@ -31,6 +31,10 @@ export function registerChallengeRoutes(app: Express, ctx: AppContext): void {
     if (!gatewayRouter.challengeLinks.verifyPinIfRequired(body.pin)) {
       throw new HttpError(403, "Invalid verification PIN");
     }
+    // Cookie validation must run a live check, which only the browser socket does.
+    if (gatewayRouter.challengeLinks.isCookieValidationToken(token)) {
+      throw new HttpError(409, "Live browser disconnected. Reload this page to finish cookie validation.");
+    }
     const resolved = gatewayRouter.challengeLinks.resolveToken(token);
     if (!resolved) {
       throw new HttpError(410, "Verification link was already consumed");

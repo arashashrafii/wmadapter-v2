@@ -1,6 +1,6 @@
 # Web Model Adapter Roadmap
 
-This roadmap is organized so coding can continue directly from GitHub issues.
+> **Status:** Milestones 1–5 below were the initial planning milestones from the v1 Python bridge and have been **completed / superseded** by the TypeScript **WMAdapter v2** gateway (`server.ts`, React Control Plane, SQLite store, API pools, multi-provider browser sessions, challenge links, and Evolution Center). See [CHANGELOG.md](../CHANGELOG.md) for current releases and [docs/archive/](archive/README.md) for archived milestone notes.
 
 Qwen Web capability baseline: see [QWEN_CAPABILITY_MATRIX.md](QWEN_CAPABILITY_MATRIX.md)
 (Issue #62). Qwen capabilities remain separately reported from DeepSeek. The

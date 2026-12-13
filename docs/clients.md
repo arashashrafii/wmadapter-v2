@@ -19,7 +19,7 @@ Authorization: Bearer <YOUR_WMADAPTER_GATEWAY_KEY>
 | Header | Values / Format | Effect |
 | --- | --- | --- |
 | `X-WMAdapter-Task` | `coding` \| `reasoning` \| `research` \| `fast` \| `vision` \| `image_gen` | Bypasses heuristic classification and forces routing into the specified category bucket. |
-| `X-WMAdapter-Client` | `opencode`, `openclaw`, `dsh`, `hermes`, `pi`, `omp` | Overrides `User-Agent` detection for per-client context budget compaction. |
+| `X-WMAdapter-Client` | `opencode`, `dsh`, `hermes`, `pi`, `omp` | Overrides `User-Agent` detection for per-client context budget compaction. |
 | `X-WMAdapter-Async` | `1` \| `true` \| `yes` | Returns `202 Accepted` immediately with `id` and `poll_url` (`GET /v1/jobs/:request_id`). |
 | `Idempotency-Key` / `X-WMAdapter-Request-Key` | Any unique string | Deduplicates retries safely (`409` on payload mismatch). |
 | `X-WMAdapter-Simulate-Challenge` | `true` | Forces a mid-stream Captcha pause to test `/challenge/:token` SSE Stream-Hold recovery. |
@@ -63,30 +63,6 @@ OPENAI_BASE_URL=<API_BASE> OPENAI_API_KEY=<GATEWAY_KEY> opencode
         "auto/coding-free": { "name": "Auto Coding Free (Combo)" },
         "gemini-4-hydrogen": { "name": "Gemini 4 Hydrogen (Free Pool)" },
         "deepseek-chat": { "name": "DeepSeek Web" }
-      }
-    }
-  }
-}
-```
-
-### OpenClaw (`~/.openclaw/openclaw.json`)
-
-```bash
-OPENAI_BASE_URL=<API_BASE> OPENAI_API_KEY=<GATEWAY_KEY> openclaw --model auto/coding-free
-```
-
-```json
-{
-  "models": {
-    "providers": {
-      "wmadapter": {
-        "baseUrl": "<API_BASE>",
-        "apiKey": "<GATEWAY_KEY>",
-        "api": "openai-completions",
-        "models": [
-          { "id": "auto/coding-free", "name": "Auto Coding Free" },
-          { "id": "qwen3.8-max", "name": "Qwen 3.8 Max Web" }
-        ]
       }
     }
   }
@@ -231,13 +207,12 @@ curl -sS -X POST http://127.0.0.1:3000/v1/images/generations \
 ## 5. Context Budgets & Stream-Hold Timeouts
 
 ### Default Per-Client Character Budgets
-Configured in **Logs & Settings** (and `WMADAPTER_OPENCODE_CONTEXT_BUDGET_CHARS` / `WMADAPTER_OPENCLAW_CONTEXT_BUDGET_CHARS`):
+Configured in **Logs & Settings** (and `WMADAPTER_OPENCODE_CONTEXT_BUDGET_CHARS`):
 - `opencode`: `48,000` chars
 - `omp`: `40,000` chars
 - `hermes`: `36,000` chars
 - `dsh`: `32,000` chars
 - `pi`: `32,000` chars
-- `openclaw`: `24,000` chars
 
 ### Recommended Client Timeouts for Stream-Hold
 During a human-in-the-loop Captcha hold (`/challenge/:token`), WMAdapter keeps the SSE stream alive using JSON chunk heartbeats every `streamHeartbeatSeconds` (`5s` default) and `: heartbeat` SSE comments every `10s`, waiting up to `challengeHoldTimeoutSeconds` (`180s` default; configurable `30–600s`). Set your client read/request timeout to **at least `180,000–240,000 ms`** (`timeout_ms = 180000` or higher) so the client does not drop the socket before you click the verification link.

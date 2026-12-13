@@ -1,28 +1,16 @@
-import React, { useEffect, useState } from "react";
-import {
-  ArrowDown,
-  ArrowUp,
-  GripVertical,
-  Layers,
-  Plus,
-  Save,
-  Shield,
-  Sliders,
-  Trash2,
-  X,
-} from "lucide-react";
+import React, { useEffect, useMemo, useState } from "react";
+import { ArrowDown, ArrowUp, Check, Copy, Plus, Save, Trash2 } from "lucide-react";
 import type {
   AdminProvider,
   AntiBotPolicy,
-  ChallengeRoutingPolicy,
   ComboStep,
-  ComboStrategy,
   DistributionPolicy,
   RoutingCombo,
   TaskCategory,
   TaskCategoryBucket,
 } from "../api/wmadapterClient";
-import { ProviderStateBadge, TosClassTag } from "./StatusBadge";
+import { TosClassTag } from "./StatusBadge";
+import { HelpTip } from "./ui/HelpTip";
 
 interface RoutingCombosPageProps {
   combos: RoutingCombo[];
@@ -36,32 +24,20 @@ interface RoutingCombosPageProps {
   onUpdateAntiBot: (providerId: string, antiBot: AntiBotPolicy) => Promise<void>;
 }
 
-const POLICY_OPTIONS: Array<{ value: DistributionPolicy; label: string }> = [
-  { value: "least-loaded", label: "Least Loaded (1h count + latency)" },
-  { value: "sticky-spillover", label: "Sticky + Spillover (conversation pin)" },
-  { value: "round-robin", label: "Round-Robin (even rotation)" },
-  { value: "api-first-then-web", label: "API First, Then Web Fallback" },
+const POLICIES: Array<{ value: DistributionPolicy; label: string }> = [
+  { value: "sticky-spillover", label: "Sticky, spill on error" },
+  { value: "least-loaded", label: "Least loaded" },
+  { value: "round-robin", label: "Round-robin" },
+  { value: "api-first-then-web", label: "API first, web fallback" },
 ];
 
-const STRATEGY_INFO: Record<ComboStrategy, { label: string; desc: string }> = {
-  priority_fallback: {
-    label: "Priority Fallback",
-    desc: "Always try Step #1 unless its breaker is OPEN, queue is frozen, or keys hit 429.",
-  },
-  round_robin: {
-    label: "Round-Robin",
-    desc: "Distribute turns sequentially across steps in the chain.",
-  },
-  quota_aware: {
-    label: "Quota-Aware",
-    desc: "Prioritize tos: safe API pools before falling back to browser sessions.",
-  },
-  sticky_session: {
-    label: "Sticky Session",
-    desc: "Keep multi-turn agent conversation_id pinned to the same browser tab/session.",
-  },
-};
+const DEFAULT_MODEL_KEY = "wmadapter:default-model";
 
+/**
+ * Routing is intentionally two levels deep:
+ *   - everyday view: one endpoint, one default model, one policy per task;
+ *   - advanced view (collapsed): combo steps, browser pacing, new aliases.
+ */
 export const RoutingCombosPage: React.FC<RoutingCombosPageProps> = ({
   combos,
   categories,
@@ -70,804 +46,608 @@ export const RoutingCombosPage: React.FC<RoutingCombosPageProps> = ({
   onUpdateCategory,
   onUpdateAntiBot,
 }) => {
-  const [activeSubTab, setActiveSubTab] = useState<"categories" | "combos">("categories");
+  const [defaultModel, setDefaultModel] = useState(
+    () => localStorage.getItem(DEFAULT_MODEL_KEY) || "auto/smart",
+  );
+  const [copied, setCopied] = useState(false);
   const [busyCategory, setBusyCategory] = useState<TaskCategory | null>(null);
-  const [categoryAddSelection, setCategoryAddSelection] = useState<Record<string, string>>({});
-
+  const [expandedCategory, setExpandedCategory] = useState<TaskCategory | null>(null);
   const [draftCombos, setDraftCombos] = useState<RoutingCombo[]>(combos);
-  const [selectedComboId, setSelectedComboId] = useState<string>(combos[0]?.id ?? "");
   const [dirtyCombos, setDirtyCombos] = useState(false);
-  const [savingCombos, setSavingCombos] = useState(false);
-
-  const [addProviderId, setAddProviderId] = useState<string>(providers[0]?.id ?? "gemini_api");
-  const [addModelId, setAddModelId] = useState<string>(providers[0]?.models[0] ?? "gemini-4-hydrogen");
-
-  const [showNewCombo, setShowNewCombo] = useState(false);
+  const [expandedCombo, setExpandedCombo] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
   const [newAlias, setNewAlias] = useState("");
-  const [newDesc, setNewDesc] = useState("");
-  const [dragStepIdx, setDragStepIdx] = useState<number | null>(null);
-
-  const [antiBotDrafts, setAntiBotDrafts] = useState<Record<string, AntiBotPolicy>>({});
-  const [savingAntiBotId, setSavingAntiBotId] = useState<string | null>(null);
+  const [pacingDrafts, setPacingDrafts] = useState<Record<string, AntiBotPolicy>>({});
 
   useEffect(() => {
-    if (!dirtyCombos) {
-      setDraftCombos(combos);
-      if (!combos.some((c) => c.id === selectedComboId) && combos[0]) {
-        setSelectedComboId(combos[0].id);
-      }
+    if (!dirtyCombos) setDraftCombos(combos);
+  }, [combos, dirtyCombos]);
+
+  const modelChoices = useMemo(
+    () => [
+      { value: "auto/smart", label: "auto/smart — pick by task automatically" },
+      ...combos.map((combo) => ({ value: combo.alias, label: `${combo.alias} — combo` })),
+      ...providers.flatMap((provider) =>
+        provider.models.map((model) => ({ value: model, label: `${model} — ${provider.name}` })),
+      ),
+    ],
+    [combos, providers],
+  );
+
+  const allModelKeys = useMemo(
+    () =>
+      providers.flatMap((provider) =>
+        provider.models.map((model) => ({
+          key: `${provider.id}::${model}`,
+          providerId: provider.id,
+          providerName: provider.name,
+          model,
+          tosClass: provider.tosClass,
+        })),
+      ),
+    [providers],
+  );
+
+  const apiBase = `${window.location.origin}/v1`;
+  const curlExample = `curl ${apiBase}/chat/completions \\
+  -H 'Content-Type: application/json' \\
+  -d '{"model":"${defaultModel}","messages":[{"role":"user","content":"Hello"}]}'`;
+
+  const copy = async (value: string) => {
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1500);
+    } catch {
+      // Clipboard access can be blocked; the text stays selectable.
     }
-  }, [combos, dirtyCombos, selectedComboId]);
+  };
 
-  useEffect(() => {
-    setAntiBotDrafts((prev) => {
-      const next = { ...prev };
-      for (const p of providers) {
-        if (p.kind === "browser_session" && p.antiBot && !next[p.id]) {
-          next[p.id] = JSON.parse(JSON.stringify(p.antiBot)) as AntiBotPolicy;
-        }
-      }
-      return next;
-    });
-  }, [providers]);
+  const chooseDefaultModel = (value: string) => {
+    setDefaultModel(value);
+    localStorage.setItem(DEFAULT_MODEL_KEY, value);
+  };
 
-  const activeCombo = draftCombos.find((c) => c.id === selectedComboId) ?? draftCombos[0] ?? null;
+  const updateCategory = async (category: TaskCategory, payload: Parameters<typeof onUpdateCategory>[1]) => {
+    setBusyCategory(category);
+    try {
+      await onUpdateCategory(category, payload);
+    } finally {
+      setBusyCategory(null);
+    }
+  };
 
-  const updateActiveCombo = (updater: (combo: RoutingCombo) => RoutingCombo) => {
-    if (!activeCombo) return;
-    setDraftCombos((prev) => prev.map((c) => (c.id === activeCombo.id ? updater(c) : c)));
+  const toggleCategoryModel = (category: TaskCategory, key: string, included: boolean) => {
+    const bucket = categories.find((item) => item.category === category);
+    if (!bucket) return;
+    const modelKeys = included ? [...bucket.modelKeys, key] : bucket.modelKeys.filter((item) => item !== key);
+    void updateCategory(category, { modelKeys });
+  };
+
+  const patchCombo = (id: string, patch: (combo: RoutingCombo) => RoutingCombo) => {
+    setDraftCombos((current) => current.map((combo) => (combo.id === id ? patch(combo) : combo)));
     setDirtyCombos(true);
   };
 
-  const moveStep = (fromIdx: number, toIdx: number) => {
-    if (!activeCombo || toIdx < 0 || toIdx >= activeCombo.steps.length || fromIdx === toIdx) return;
-    updateActiveCombo((c) => {
-      const steps = [...c.steps];
-      const [moved] = steps.splice(fromIdx, 1);
-      steps.splice(toIdx, 0, moved);
-      return { ...c, steps };
-    });
+  const moveStep = (combo: RoutingCombo, index: number, delta: number) => {
+    const target = index + delta;
+    if (target < 0 || target >= combo.steps.length) return;
+    const steps = [...combo.steps];
+    const [moved] = steps.splice(index, 1);
+    steps.splice(target, 0, moved);
+    patchCombo(combo.id, (current) => ({ ...current, steps }));
   };
 
-  const handleAddStep = () => {
-    const prov = providers.find((p) => p.id === addProviderId);
-    if (!prov || !activeCombo) return;
+  const removeStep = (combo: RoutingCombo, index: number) =>
+    patchCombo(combo.id, (current) => ({
+      ...current,
+      steps: current.steps.filter((_, i) => i !== index),
+    }));
+
+  const addStep = (combo: RoutingCombo, providerId: string, modelId: string) => {
+    const provider = providers.find((item) => item.id === providerId);
+    if (!provider) return;
     const step: ComboStep = {
-      id: `step-${Date.now()}-${Math.floor(Math.random() * 100)}`,
-      providerId: prov.id,
-      providerName: prov.name,
-      modelId: addModelId || prov.models[0],
-      tosClass: prov.tosClass,
+      id: `step-${Date.now()}`,
+      providerId,
+      providerName: provider.name,
+      modelId: modelId || provider.models[0] || "",
+      tosClass: provider.tosClass,
     };
-    updateActiveCombo((c) => ({ ...c, steps: [...c.steps, step] }));
+    patchCombo(combo.id, (current) => ({ ...current, steps: [...current.steps, step] }));
   };
 
-  const handleCreateCombo = (e: React.FormEvent) => {
-    e.preventDefault();
+  const createCombo = () => {
     const alias = newAlias.trim();
     if (!alias) return;
+    const first = providers[0];
     const created: RoutingCombo = {
       id: `combo-${Date.now()}`,
       alias,
-      description: newDesc.trim() || "Custom virtual model routing alias",
+      description: "Custom routing alias",
       strategy: "priority_fallback",
-      allowExperimentalWeb: false,
+      allowExperimentalWeb: true,
       enabled: true,
       requestsToday: 0,
       avgLatencyMs: 0,
-      steps: providers[0]
+      steps: first
         ? [
             {
               id: `step-${Date.now()}`,
-              providerId: providers[0].id,
-              providerName: providers[0].name,
-              modelId: providers[0].models[0],
-              tosClass: providers[0].tosClass,
+              providerId: first.id,
+              providerName: first.name,
+              modelId: first.models[0] || "",
+              tosClass: first.tosClass,
             },
           ]
         : [],
     };
-    setDraftCombos((prev) => [...prev, created]);
-    setSelectedComboId(created.id);
-    setDirtyCombos(true);
+    setDraftCombos((current) => [...current, created]);
+    setExpandedCombo(created.id);
     setNewAlias("");
-    setNewDesc("");
-    setShowNewCombo(false);
+    setDirtyCombos(true);
   };
 
-  const handleSaveCombos = async () => {
-    setSavingCombos(true);
+  const saveCombos = async () => {
+    setSaving(true);
     try {
       await onSaveCombos(draftCombos);
       setDirtyCombos(false);
     } finally {
-      setSavingCombos(false);
+      setSaving(false);
     }
   };
 
-  const browserProviders = providers.filter((p) => p.kind === "browser_session" && p.antiBot);
-
-  const handleAntiBotChange = (pid: string, patch: Partial<AntiBotPolicy>) => {
-    setAntiBotDrafts((prev) => {
-      const current = prev[pid];
-      if (!current) return prev;
-      return { ...prev, [pid]: { ...current, ...patch } };
-    });
-  };
-
-  const handleSaveAntiBot = async (pid: string) => {
-    const policy = antiBotDrafts[pid];
-    if (!policy) return;
-    setSavingAntiBotId(pid);
-    try {
-      await onUpdateAntiBot(pid, policy);
-    } finally {
-      setSavingAntiBotId(null);
-    }
-  };
-
-  const allDiscoveredModels = providers.flatMap((p) =>
-    (p.discoveredModels ?? []).map((m) => ({
-      key: `${p.id}::${m.id}`,
-      provider: p,
-      model: m,
-    })),
+  const browserProviders = providers.filter(
+    (provider) => provider.kind === "browser_session" && provider.antiBot,
   );
-
-  const handleCategoryPolicyChange = async (category: TaskCategory, policy: DistributionPolicy) => {
-    setBusyCategory(category);
-    try {
-      await onUpdateCategory(category, { policy });
-    } finally {
-      setBusyCategory(null);
-    }
-  };
-
-  const handleRemoveModelFromCategory = async (bucket: TaskCategoryBucket, keyToRemove: string) => {
-    setBusyCategory(bucket.category);
-    try {
-      await onUpdateCategory(bucket.category, {
-        modelKeys: bucket.modelKeys.filter((k) => k !== keyToRemove),
-      });
-    } finally {
-      setBusyCategory(null);
-    }
-  };
-
-  const handleAddModelToCategory = async (bucket: TaskCategoryBucket, keyToAdd: string) => {
-    if (!keyToAdd || bucket.modelKeys.includes(keyToAdd)) return;
-    setBusyCategory(bucket.category);
-    try {
-      await onUpdateCategory(bucket.category, {
-        modelKeys: [...bucket.modelKeys, keyToAdd],
-      });
-    } finally {
-      setBusyCategory(null);
-    }
-  };
+  const pacingFor = (provider: AdminProvider): AntiBotPolicy =>
+    pacingDrafts[provider.id] ?? (provider.antiBot as AntiBotPolicy);
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-wrap items-center justify-between gap-4">
+      <div className="flex flex-wrap items-start justify-between gap-4">
         <div>
-          <h1 className="text-xl font-semibold tracking-tight text-slate-100">
-            Routing &amp; Task Categories
-          </h1>
+          <div className="flex items-center gap-2">
+            <h1 className="text-xl font-semibold tracking-tight text-slate-100">Routing</h1>
+            <HelpTip title="How routing works">
+              Clients call one endpoint. A request is classified by task (coding, reasoning, …) and served by
+              the first healthy model in that task's list. Combo aliases let a client pick a specialist chain
+              directly.
+            </HelpTip>
+          </div>
           <p className="mt-1 text-sm text-slate-400">
-            Auto-route requests with <code className="font-mono text-cyan-300">auto/smart</code> across task buckets, build virtual combos, and tune anti-bot caps.
+            One endpoint, one default model, and a simple policy per task.
           </p>
         </div>
-
-        <div className="flex flex-wrap items-center gap-2.5">
-          <div className="inline-flex rounded-md border border-slate-800 bg-[#111827] p-1">
-            <button
-              type="button"
-              onClick={() => setActiveSubTab("categories")}
-              className={`inline-flex items-center gap-1.5 rounded px-3 py-1.5 text-xs font-medium whitespace-nowrap cursor-pointer ${
-                activeSubTab === "categories"
-                  ? "bg-blue-600 text-white"
-                  : "text-slate-300 hover:text-slate-100"
-              }`}
-            >
-              <Layers className="h-3.5 w-3.5" />
-              Task Category Routing
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveSubTab("combos")}
-              className={`rounded px-3 py-1.5 text-xs font-medium whitespace-nowrap cursor-pointer ${
-                activeSubTab === "combos"
-                  ? "bg-blue-600 text-white"
-                  : "text-slate-300 hover:text-slate-100"
-              }`}
-            >
-              Custom Combos &amp; Anti-Bot
-            </button>
-          </div>
-
-          {activeSubTab === "combos" && (
-            <>
-              <button
-                type="button"
-                onClick={() => setShowNewCombo((v) => !v)}
-                className="inline-flex items-center gap-1.5 rounded-md border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800 whitespace-nowrap cursor-pointer"
-              >
-                <Plus className="h-3.5 w-3.5 text-blue-400" />
-                New Combo Alias
-              </button>
-              <button
-                type="button"
-                disabled={!dirtyCombos || savingCombos}
-                onClick={() => void handleSaveCombos()}
-                className={`inline-flex items-center gap-1.5 rounded-md px-3.5 py-1.5 text-xs font-semibold whitespace-nowrap cursor-pointer ${
-                  dirtyCombos
-                    ? "bg-blue-600 text-white hover:bg-blue-500"
-                    : "border border-slate-800 bg-slate-900 text-slate-500 cursor-not-allowed"
-                }`}
-              >
-                <Save className="h-3.5 w-3.5" />
-                {savingCombos ? "Saving..." : dirtyCombos ? "Save Combos" : "Combos Synced"}
-              </button>
-            </>
-          )}
-        </div>
+        {dirtyCombos && (
+          <button
+            type="button"
+            onClick={() => void saveCombos()}
+            disabled={saving}
+            className="inline-flex items-center gap-1.5 rounded-md bg-blue-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-blue-500 disabled:opacity-50"
+          >
+            <Save className="h-3.5 w-3.5" /> {saving ? "Saving…" : "Save combo changes"}
+          </button>
+        )}
       </div>
 
-      {activeSubTab === "categories" && (
-        <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+      {/* Endpoint */}
+      <section className="rounded-lg border border-slate-800 bg-[#111827] p-4">
+        <div className="flex items-center gap-2">
+          <h2 className="text-sm font-semibold text-slate-100">Your endpoint</h2>
+          <HelpTip title="Endpoint and default model">
+            Point any OpenAI-compatible client at this URL. The default model is what you copy into client
+            configs; per-request clients can still send any alias or model id.
+          </HelpTip>
+        </div>
+        <div className="mt-3 flex flex-wrap items-end gap-3">
+          <label className="min-w-[260px] flex-1 text-xs text-slate-400">
+            Base URL
+            <code className="mt-1 block rounded border border-slate-700 bg-[#0B101B] px-3 py-2 font-mono text-xs text-cyan-200">
+              {apiBase}
+            </code>
+          </label>
+          <label className="min-w-[260px] flex-1 text-xs text-slate-400">
+            Default model
+            <select
+              value={defaultModel}
+              onChange={(event) => chooseDefaultModel(event.target.value)}
+              className="mt-1 w-full rounded border border-slate-700 bg-[#0B101B] px-3 py-2 text-xs text-slate-100 focus:border-blue-500 focus:outline-none"
+            >
+              {modelChoices.map((choice) => (
+                <option key={choice.value} value={choice.value}>
+                  {choice.label}
+                </option>
+              ))}
+            </select>
+          </label>
+          <button
+            type="button"
+            onClick={() => void copy(curlExample)}
+            className="inline-flex items-center gap-1.5 rounded border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-slate-200 hover:bg-slate-800"
+          >
+            {copied ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
+            {copied ? "Copied" : "Copy curl"}
+          </button>
+        </div>
+      </section>
+
+      {/* Task routing */}
+      <section className="rounded-lg border border-slate-800 bg-[#111827]">
+        <div className="flex items-center gap-2 border-b border-slate-800 px-4 py-3">
+          <h2 className="text-sm font-semibold text-slate-100">Task routing</h2>
+          <HelpTip title="Task categories">
+            <p>Requests are classified into one of these buckets and served in list order.</p>
+            <p>
+              <strong>Human-like pacing</strong> (below) spaces browser turns so a provider sees a person, not
+              an agent loop.
+            </p>
+          </HelpTip>
+        </div>
+        <div className="divide-y divide-slate-800/70">
           {categories.map((bucket) => {
-            const availableToAdd = allDiscoveredModels.filter(
-              (item) => !bucket.modelKeys.includes(item.key),
-            );
-            const selectedAdd =
-              categoryAddSelection[bucket.category] &&
-              availableToAdd.some((a) => a.key === categoryAddSelection[bucket.category])
-                ? categoryAddSelection[bucket.category]
-                : availableToAdd[0]?.key ?? "";
-            const isBusy = busyCategory === bucket.category;
-
+            const keys = bucket.modelKeys
+              .map((key) => {
+                const [providerId, model] = key.split("::");
+                return { key, providerId, model, provider: providers.find((p) => p.id === providerId) };
+              })
+              .filter((entry) => entry.provider);
+            const expanded = expandedCategory === bucket.category;
             return (
-              <div
-                key={bucket.category}
-                className="rounded-lg border border-slate-800 bg-[#111827] p-5 flex flex-col justify-between space-y-4"
-              >
-                <div className="space-y-3">
-                  <div className="flex flex-wrap items-start justify-between gap-3 border-b border-slate-800 pb-3">
-                    <div>
-                      <div className="flex items-center gap-2">
-                        <h3 className="text-sm font-semibold text-slate-100">{bucket.label}</h3>
-                        <code className="font-mono text-[11px] text-cyan-300">
-                          auto/{bucket.category}
-                        </code>
-                      </div>
-                      <p className="mt-1 text-xs text-slate-400">{bucket.description}</p>
+              <div key={bucket.category} className="px-4 py-3">
+                <div className="flex flex-wrap items-center gap-3">
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-sm text-slate-100">{bucket.label}</span>
+                      <span className="font-mono text-[11px] text-slate-500">{bucket.category}</span>
                     </div>
-                  </div>
-
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <label className="text-[11px] font-medium uppercase tracking-wider text-slate-400">
-                      Distribution Policy
-                    </label>
-                    <select
-                      disabled={isBusy}
-                      value={bucket.policy}
-                      onChange={(e) =>
-                        void handleCategoryPolicyChange(
-                          bucket.category,
-                          e.target.value as DistributionPolicy,
-                        )
-                      }
-                      className="rounded border border-slate-700 bg-[#0B101B] px-2.5 py-1.5 text-xs text-slate-100 focus:border-blue-500 focus:outline-none"
-                    >
-                      {POLICY_OPTIONS.map((opt) => (
-                        <option key={opt.value} value={opt.value}>
-                          {opt.label}
-                        </option>
+                    <p className="mt-0.5 text-xs text-slate-400">{bucket.description}</p>
+                    <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                      {keys.slice(0, 3).map((entry) => (
+                        <span
+                          key={entry.key}
+                          className="rounded border border-slate-700 bg-[#0B101B] px-2 py-0.5 font-mono text-[11px] text-slate-300"
+                        >
+                          {entry.model}
+                        </span>
                       ))}
-                    </select>
-                  </div>
-
-                  {bucket.category === "research" && (
-                    <label className="flex items-center justify-between gap-3 rounded border border-slate-800 bg-[#0B101B] px-3 py-2 cursor-pointer">
-                      <div>
-                        <div className="text-xs font-medium text-slate-200">
-                          Prefer Grounded Search (<code className="font-mono text-cyan-300">ai_studio_web</code>)
-                        </div>
-                        <div className="text-[11px] text-slate-400">
-                          Route <code className="font-mono">auto/research</code> to Google Search-grounded AI Studio Web first when healthy
-                        </div>
-                      </div>
-                      <input
-                        type="checkbox"
-                        disabled={isBusy}
-                        checked={Boolean(bucket.preferGroundedSearch)}
-                        onChange={(e) => {
-                          setBusyCategory(bucket.category);
-                          void onUpdateCategory("research", {
-                            preferGroundedSearch: e.target.checked,
-                          }).finally(() => setBusyCategory(null));
-                        }}
-                        className="h-4 w-4 accent-blue-600"
-                      />
-                    </label>
-                  )}
-
-                  <div className="space-y-1.5">
-                    <div className="text-[11px] font-medium uppercase tracking-wider text-slate-400">
-                      Assigned Models ({bucket.modelKeys.length})
+                      {keys.length > 3 && (
+                        <span className="text-[11px] text-slate-500">+{keys.length - 3} more</span>
+                      )}
+                      {keys.length === 0 && <span className="text-[11px] text-rose-300">no models</span>}
                     </div>
-                    {bucket.modelKeys.length === 0 ? (
-                      <div className="rounded border border-dashed border-slate-800 bg-[#0B101B] px-3 py-2.5 text-xs text-slate-500">
-                        No models assigned to this category yet.
-                      </div>
-                    ) : (
-                      <div className="space-y-1.5">
-                        {bucket.modelKeys.map((key) => {
-                          const sep = key.indexOf("::");
-                          const pid = sep > 0 ? key.slice(0, sep) : "";
-                          const mid = sep > 0 ? key.slice(sep + 2) : key;
-                          const prov = providers.find((p) => p.id === pid);
-                          const mod = prov?.discoveredModels?.find((m) => m.id === mid);
-                          const isHealthy =
-                            prov?.state === "HEALTHY" && (mod ? mod.isEnabled : true);
-
-                          return (
-                            <div
-                              key={key}
-                              className="flex items-center justify-between gap-2 rounded border border-slate-800 bg-[#0B101B] px-3 py-2 text-xs"
-                            >
-                              <div className="min-w-0">
-                                <div className="flex flex-wrap items-center gap-2">
-                                  <span
-                                    className={`h-1.5 w-1.5 rounded-full shrink-0 ${
-                                      isHealthy ? "bg-emerald-400" : "bg-amber-400"
-                                    }`}
-                                  />
-                                  <code className="font-mono text-[11px] font-medium text-slate-100">
-                                    {mid}
-                                  </code>
-                                  <span className="font-mono text-[11px] text-slate-400">
-                                    {prov?.name ?? pid}
-                                  </span>
-                                </div>
-                              </div>
-
-                              <div className="flex items-center gap-3 shrink-0">
-                                <span className="font-mono text-[10px] text-slate-400 tabular-nums">
-                                  {mod?.stats.requestsLastHour ?? 0} 1h ·{" "}
-                                  {mod && !mod.isEnabled
-                                    ? "MODEL OFF"
-                                    : prov?.state ?? "UNKNOWN"}
-                                </span>
-                                <button
-                                  type="button"
-                                  disabled={isBusy}
-                                  onClick={() => void handleRemoveModelFromCategory(bucket, key)}
-                                  title="Remove from category"
-                                  className="rounded border border-slate-800 bg-slate-900 p-1 text-slate-400 hover:text-rose-300 cursor-pointer"
-                                >
-                                  <X className="h-3 w-3" />
-                                </button>
-                              </div>
-                            </div>
-                          );
-                        })}
-                      </div>
-                    )}
                   </div>
+                  <select
+                    value={bucket.policy}
+                    disabled={busyCategory === bucket.category}
+                    onChange={(event) =>
+                      void updateCategory(bucket.category, {
+                        policy: event.target.value as DistributionPolicy,
+                      })
+                    }
+                    className="rounded border border-slate-700 bg-[#0B101B] px-2 py-1.5 text-xs text-slate-200 focus:border-blue-500 focus:outline-none"
+                  >
+                    {POLICIES.map((policy) => (
+                      <option key={policy.value} value={policy.value}>
+                        {policy.label}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    onClick={() => setExpandedCategory(expanded ? null : bucket.category)}
+                    className="rounded border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-200 hover:bg-slate-800"
+                  >
+                    {expanded ? "Done" : "Models"}
+                  </button>
                 </div>
-
-                {availableToAdd.length > 0 && (
-                  <div className="flex items-center gap-2 border-t border-slate-800/80 pt-3">
-                    <select
-                      value={selectedAdd}
-                      onChange={(e) =>
-                        setCategoryAddSelection((prev) => ({
-                          ...prev,
-                          [bucket.category]: e.target.value,
-                        }))
-                      }
-                      className="flex-1 min-w-0 rounded border border-slate-700 bg-[#0B101B] px-2.5 py-1.5 font-mono text-[11px] text-slate-200"
-                    >
-                      {availableToAdd.map((item) => (
-                        <option key={item.key} value={item.key}>
-                          {item.provider.name} · {item.model.id}
-                        </option>
-                      ))}
-                    </select>
-                    <button
-                      type="button"
-                      disabled={isBusy || !selectedAdd}
-                      onClick={() => void handleAddModelToCategory(bucket, selectedAdd)}
-                      className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-100 hover:bg-slate-800 whitespace-nowrap shrink-0 cursor-pointer"
-                    >
-                      <Plus className="h-3.5 w-3.5 text-blue-400" />
-                      Add
-                    </button>
+                {expanded && (
+                  <div className="mt-3 grid grid-cols-1 gap-1.5 rounded border border-slate-800 bg-[#0B101B] p-3 sm:grid-cols-2">
+                    {allModelKeys.map((option) => (
+                      <label key={option.key} className="flex items-center gap-2 text-xs text-slate-300">
+                        <input
+                          type="checkbox"
+                          checked={bucket.modelKeys.includes(option.key)}
+                          disabled={busyCategory === bucket.category}
+                          onChange={(event) =>
+                            toggleCategoryModel(bucket.category, option.key, event.target.checked)
+                          }
+                          className="h-3.5 w-3.5 accent-blue-500"
+                        />
+                        <span className="font-mono">{option.model}</span>
+                        <span className="text-slate-500">{option.providerName}</span>
+                      </label>
+                    ))}
                   </div>
                 )}
               </div>
             );
           })}
         </div>
-      )}
+      </section>
 
-      {activeSubTab === "combos" && (
-        <>
-
-      {showNewCombo && (
-        <form
-          onSubmit={handleCreateCombo}
-          className="rounded-lg border border-blue-500/35 bg-[#111827] p-4 flex flex-wrap items-end gap-3"
-        >
-          <div className="flex-1 min-w-[200px]">
-            <label className="block text-xs text-slate-400 mb-1">Alias</label>
-            <input
-              type="text"
-              required
-              value={newAlias}
-              onChange={(e) => setNewAlias(e.target.value)}
-              placeholder="e.g. coding/fast"
-              className="w-full rounded border border-slate-700 bg-[#0B101B] px-3 py-1.5 font-mono text-xs text-slate-100 focus:border-blue-500 focus:outline-none"
-            />
-          </div>
-          <div className="flex-[2] min-w-[240px]">
-            <label className="block text-xs text-slate-400 mb-1">Description</label>
-            <input
-              type="text"
-              value={newDesc}
-              onChange={(e) => setNewDesc(e.target.value)}
-              placeholder="Auto-fallback chain for IDE requests"
-              className="w-full rounded border border-slate-700 bg-[#0B101B] px-3 py-1.5 text-xs text-slate-100 focus:border-blue-500 focus:outline-none"
-            />
-          </div>
-          <button
-            type="submit"
-            className="rounded bg-blue-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-blue-500 cursor-pointer"
-          >
-            Create
-          </button>
-        </form>
-      )}
-
-      <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
-        <div className="lg:col-span-4 space-y-2.5">
-          <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-            Virtual Combos ({draftCombos.length})
-          </div>
-          {draftCombos.map((c) => (
-            <div
-              key={c.id}
-              onClick={() => setSelectedComboId(c.id)}
-              className={`rounded-lg border p-3.5 transition-colors cursor-pointer ${
-                activeCombo?.id === c.id
-                  ? "border-blue-500/60 bg-blue-950/25"
-                  : "border-slate-800 bg-[#111827] hover:border-slate-700"
-              }`}
-            >
-              <div className="flex items-center justify-between gap-2">
-                <code className="font-mono text-sm font-semibold text-slate-100">{c.alias}</code>
-                <span className="font-mono text-[11px] text-slate-400">
-                  {c.allowExperimentalWeb ? "Web+API" : "Safe API Only"}
-                </span>
-              </div>
-              <p className="mt-1 text-xs text-slate-400 line-clamp-2">{c.description}</p>
-            </div>
-          ))}
-        </div>
-
-        <div className="lg:col-span-8">
-          {activeCombo && (
-            <div className="rounded-lg border border-slate-800 bg-[#111827] p-5 space-y-5">
-              <div className="flex flex-wrap items-start justify-between gap-3 border-b border-slate-800 pb-4">
-                <div>
-                  <div className="flex flex-wrap items-center gap-2.5">
-                    <code className="font-mono text-base font-semibold text-slate-100">
-                      {activeCombo.alias}
-                    </code>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        updateActiveCombo((c) => ({
-                          ...c,
-                          allowExperimentalWeb: !c.allowExperimentalWeb,
-                        }))
-                      }
-                      className={`rounded border px-2.5 py-0.5 text-[11px] font-medium cursor-pointer ${
-                        activeCombo.allowExperimentalWeb
-                          ? "border-amber-500/35 bg-amber-500/10 text-amber-200"
-                          : "border-emerald-500/35 bg-emerald-500/10 text-emerald-200"
-                      }`}
-                    >
-                      {activeCombo.allowExperimentalWeb
-                        ? "Allow tos: experimental/web"
-                        : "Exclude tos: experimental/web (Safe Only)"}
-                    </button>
-                    <select
-                      value={activeCombo.challengePolicy ?? "spillover_first"}
-                      onChange={(e) =>
-                        updateActiveCombo((c) => ({
-                          ...c,
-                          challengePolicy: e.target.value as ChallengeRoutingPolicy,
-                        }))
-                      }
-                      title="Behavior when a browser provider hits a Captcha/Cloudflare challenge"
-                      className="rounded border border-slate-700 bg-[#0B101B] px-2 py-0.5 text-[11px] text-slate-200 focus:border-blue-500 focus:outline-none"
-                    >
-                      <option value="spillover_first">Challenge: Spillover First</option>
-                      <option value="hold_and_link">Challenge: Hold &amp; Emit Verify Link</option>
-                    </select>
+      {/* Combos, collapsed by default */}
+      <details className="rounded-lg border border-slate-800 bg-[#111827]">
+        <summary className="flex cursor-pointer items-center gap-2 px-4 py-3 text-sm font-semibold text-slate-100">
+          Combos (specialist chains)
+          <HelpTip title="What is a combo?">
+            A combo is a named chain of provider/model steps with a strategy. Clients can pass the alias as
+            their model. Keep chains short: two to three steps cover most failures.
+          </HelpTip>
+          <span className="ml-auto text-xs font-normal text-slate-400">{draftCombos.length} aliases</span>
+        </summary>
+        <div className="space-y-3 border-t border-slate-800 p-4">
+          {draftCombos.map((combo) => {
+            const expanded = expandedCombo === combo.id;
+            return (
+              <div key={combo.id} className="rounded border border-slate-800 bg-[#0B101B] p-3">
+                <div className="flex flex-wrap items-center gap-3">
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-mono text-sm text-cyan-200">{combo.alias}</span>
+                      <span className="text-[11px] text-slate-500">{combo.strategy.replace(/_/g, " ")}</span>
+                      {combo.requestsToday > 0 && (
+                        <span className="text-[11px] text-slate-500">
+                          {combo.requestsToday} req · {combo.avgLatencyMs}ms
+                        </span>
+                      )}
+                    </div>
+                    <div className="mt-1 flex flex-wrap items-center gap-1.5">
+                      {combo.steps.map((step, index) => (
+                        <span
+                          key={step.id}
+                          className="rounded border border-slate-700 px-1.5 py-0.5 font-mono text-[11px] text-slate-300"
+                        >
+                          {index + 1}. {step.modelId}
+                        </span>
+                      ))}
+                      {combo.steps.length === 0 && <span className="text-[11px] text-rose-300">empty</span>}
+                    </div>
                   </div>
-                  <p className="mt-1 text-xs text-slate-400">{activeCombo.description}</p>
+                  <label className="flex items-center gap-1.5 text-xs text-slate-300">
+                    <input
+                      type="checkbox"
+                      checked={combo.enabled}
+                      onChange={(event) =>
+                        patchCombo(combo.id, (current) => ({ ...current, enabled: event.target.checked }))
+                      }
+                      className="h-3.5 w-3.5 accent-blue-500"
+                    />
+                    Enabled
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => setExpandedCombo(expanded ? null : combo.id)}
+                    className="rounded border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-200 hover:bg-slate-800"
+                  >
+                    {expanded ? "Done" : "Edit steps"}
+                  </button>
                 </div>
 
-                {draftCombos.length > 1 && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const next = draftCombos.filter((c) => c.id !== activeCombo.id);
-                      setDraftCombos(next);
-                      setSelectedComboId(next[0]?.id ?? "");
-                      setDirtyCombos(true);
-                    }}
-                    className="inline-flex items-center gap-1 rounded border border-slate-800 bg-slate-900 px-2.5 py-1 text-xs text-slate-400 hover:text-rose-300 cursor-pointer"
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                    Delete
-                  </button>
-                )}
-              </div>
-
-              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                {(Object.keys(STRATEGY_INFO) as ComboStrategy[]).map((strat) => (
-                  <button
-                    key={strat}
-                    type="button"
-                    onClick={() => updateActiveCombo((c) => ({ ...c, strategy: strat }))}
-                    className={`rounded-md border p-3 text-left cursor-pointer ${
-                      activeCombo.strategy === strat
-                        ? "border-blue-500/60 bg-blue-500/10"
-                        : "border-slate-800 bg-[#0B101B] hover:border-slate-700"
-                    }`}
-                  >
-                    <div className="text-xs font-semibold text-slate-100">
-                      {STRATEGY_INFO[strat].label}
-                    </div>
-                    <div className="mt-0.5 text-[11px] text-slate-400">
-                      {STRATEGY_INFO[strat].desc}
-                    </div>
-                  </button>
-                ))}
-              </div>
-
-              <div className="space-y-2">
-                {activeCombo.steps.map((step, idx) => {
-                  const liveProv = providers.find((p) => p.id === step.providerId);
-                  return (
-                    <div
-                      key={step.id}
-                      draggable
-                      onDragStart={() => setDragStepIdx(idx)}
-                      onDragOver={(e) => e.preventDefault()}
-                      onDrop={() => {
-                        if (dragStepIdx !== null) moveStep(dragStepIdx, idx);
-                        setDragStepIdx(null);
-                      }}
-                      className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-slate-800 bg-[#0B101B] px-3.5 py-2.5"
-                    >
-                      <div className="flex items-center gap-3">
-                        <GripVertical className="h-4 w-4 text-slate-500 cursor-grab" />
-                        <span className="font-mono text-xs font-semibold text-slate-300">
-                          {idx + 1}.
-                        </span>
-                        <span className="text-xs font-semibold text-slate-100">
-                          {step.providerName}
-                        </span>
-                        <code className="rounded bg-slate-900 px-1.5 py-0.5 font-mono text-[11px] text-cyan-300">
-                          {step.modelId}
-                        </code>
-                        <TosClassTag tosClass={step.tosClass} />
-                      </div>
-                      <div className="flex items-center gap-2">
-                        {liveProv && (
-                          <ProviderStateBadge
-                            state={liveProv.state}
-                            cooldownSeconds={liveProv.resilience.cooldownRemainingSeconds}
-                          />
-                        )}
-                        <button
-                          type="button"
-                          disabled={idx === 0}
-                          onClick={() => moveStep(idx, idx - 1)}
-                          className="rounded border border-slate-800 bg-slate-900 p-1 text-slate-300 disabled:opacity-30 cursor-pointer"
+                {expanded && (
+                  <div className="mt-3 space-y-2">
+                    {combo.steps.map((step, index) => (
+                      <div key={step.id} className="flex flex-wrap items-center gap-2">
+                        <span className="w-5 text-center font-mono text-xs text-slate-500">{index + 1}</span>
+                        <select
+                          value={step.providerId}
+                          onChange={(event) => {
+                            const provider = providers.find((item) => item.id === event.target.value);
+                            if (!provider) return;
+                            patchCombo(combo.id, (current) => ({
+                              ...current,
+                              steps: current.steps.map((item) =>
+                                item.id === step.id
+                                  ? {
+                                      ...item,
+                                      providerId: provider.id,
+                                      providerName: provider.name,
+                                      modelId: provider.models[0] || "",
+                                      tosClass: provider.tosClass,
+                                    }
+                                  : item,
+                              ),
+                            }));
+                          }}
+                          className="rounded border border-slate-700 bg-[#111827] px-2 py-1 text-xs text-slate-200"
                         >
-                          <ArrowUp className="h-3.5 w-3.5" />
-                        </button>
-                        <button
-                          type="button"
-                          disabled={idx === activeCombo.steps.length - 1}
-                          onClick={() => moveStep(idx, idx + 1)}
-                          className="rounded border border-slate-800 bg-slate-900 p-1 text-slate-300 disabled:opacity-30 cursor-pointer"
-                        >
-                          <ArrowDown className="h-3.5 w-3.5" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            updateActiveCombo((c) => ({
-                              ...c,
-                              steps: c.steps.filter((s) => s.id !== step.id),
+                          {providers.map((provider) => (
+                            <option key={provider.id} value={provider.id}>
+                              {provider.name}
+                            </option>
+                          ))}
+                        </select>
+                        <select
+                          value={step.modelId}
+                          onChange={(event) =>
+                            patchCombo(combo.id, (current) => ({
+                              ...current,
+                              steps: current.steps.map((item) =>
+                                item.id === step.id ? { ...item, modelId: event.target.value } : item,
+                              ),
                             }))
                           }
-                          className="rounded border border-slate-800 bg-slate-900 p-1 text-slate-400 hover:text-rose-300 cursor-pointer"
+                          className="rounded border border-slate-700 bg-[#111827] px-2 py-1 font-mono text-xs text-slate-200"
                         >
-                          <Trash2 className="h-3.5 w-3.5" />
+                          {(providers.find((provider) => provider.id === step.providerId)?.models ?? []).map(
+                            (model) => (
+                              <option key={model} value={model}>
+                                {model}
+                              </option>
+                            ),
+                          )}
+                        </select>
+                        <TosClassTag tosClass={step.tosClass} />
+                        <button
+                          type="button"
+                          onClick={() => moveStep(combo, index, -1)}
+                          className="rounded border border-slate-700 p-1 text-slate-400 hover:bg-slate-800"
+                          aria-label="Move step up"
+                        >
+                          <ArrowUp className="h-3 w-3" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => moveStep(combo, index, 1)}
+                          className="rounded border border-slate-700 p-1 text-slate-400 hover:bg-slate-800"
+                          aria-label="Move step down"
+                        >
+                          <ArrowDown className="h-3 w-3" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => removeStep(combo, index)}
+                          className="rounded border border-slate-700 p-1 text-rose-300 hover:bg-rose-500/10"
+                          aria-label="Remove step"
+                        >
+                          <Trash2 className="h-3 w-3" />
                         </button>
                       </div>
+                    ))}
+                    <div className="flex flex-wrap items-center gap-2 pt-1">
+                      <select
+                        defaultValue=""
+                        onChange={(event) => {
+                          const [providerId, modelId] = event.target.value.split("::");
+                          if (providerId) addStep(combo, providerId, modelId);
+                          event.target.value = "";
+                        }}
+                        className="rounded border border-slate-700 bg-[#111827] px-2 py-1 text-xs text-slate-300"
+                      >
+                        <option value="">Add step…</option>
+                        {providers.flatMap((provider) =>
+                          provider.models.map((model) => (
+                            <option key={`${provider.id}::${model}`} value={`${provider.id}::${model}`}>
+                              {provider.name} · {model}
+                            </option>
+                          )),
+                        )}
+                      </select>
                     </div>
-                  );
-                })}
-
-                <div className="flex flex-wrap items-center gap-2 rounded-md border border-dashed border-slate-700/80 bg-[#0B101B]/60 p-3">
-                  <select
-                    value={addProviderId}
-                    onChange={(e) => {
-                      const pid = e.target.value;
-                      setAddProviderId(pid);
-                      const found = providers.find((p) => p.id === pid);
-                      if (found && found.models[0]) setAddModelId(found.models[0]);
-                    }}
-                    className="rounded border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-200"
-                  >
-                    {providers.map((p) => (
-                      <option key={p.id} value={p.id}>
-                        {p.name}
-                      </option>
-                    ))}
-                  </select>
-                  <select
-                    value={addModelId}
-                    onChange={(e) => setAddModelId(e.target.value)}
-                    className="rounded border border-slate-700 bg-slate-900 px-2.5 py-1.5 font-mono text-xs text-slate-200"
-                  >
-                    {(providers.find((p) => p.id === addProviderId)?.models ?? []).map((m) => (
-                      <option key={m} value={m}>
-                        {m}
-                      </option>
-                    ))}
-                  </select>
-                  <button
-                    type="button"
-                    onClick={handleAddStep}
-                    className="inline-flex items-center gap-1 rounded bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-100 hover:bg-slate-700 cursor-pointer"
-                  >
-                    <Plus className="h-3.5 w-3.5 text-blue-400" />
-                    Add Fallback Hop
-                  </button>
-                </div>
+                  </div>
+                )}
               </div>
-            </div>
-          )}
-        </div>
-      </div>
+            );
+          })}
 
-      {/* Anti-Bot Protection Controls */}
-      <section className="space-y-3 pt-2">
+          <div className="flex flex-wrap items-center gap-2 border-t border-slate-800 pt-3">
+            <input
+              value={newAlias}
+              onChange={(event) => setNewAlias(event.target.value)}
+              placeholder="new-alias (e.g. auto/fast-free)"
+              className="rounded border border-slate-700 bg-[#0B101B] px-3 py-1.5 text-xs text-slate-100"
+            />
+            <button
+              type="button"
+              onClick={createCombo}
+              disabled={!newAlias.trim()}
+              className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-slate-200 hover:bg-slate-800 disabled:opacity-50"
+            >
+              <Plus className="h-3.5 w-3.5" /> Add combo
+            </button>
+            <button
+              type="button"
+              onClick={() => void saveCombos()}
+              disabled={!dirtyCombos || saving}
+              className="inline-flex items-center gap-1 rounded bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-500 disabled:opacity-50"
+            >
+              <Save className="h-3.5 w-3.5" /> Save
+            </button>
+          </div>
+        </div>
+      </details>
+
+      {/* Human pacing */}
+      <section className="rounded-lg border border-slate-800 bg-[#111827] p-4">
         <div className="flex items-center gap-2">
-          <Shield className="h-4 w-4 text-amber-400" />
-          <h2 className="text-sm font-semibold text-slate-100">
-            Humanized Web Queue &amp; Anti-Bot Protection
-          </h2>
+          <h2 className="text-sm font-semibold text-slate-100">Human-like pacing</h2>
+          <HelpTip title="Why pacing matters">
+            Browser providers expect a human. A random pause between turns, a cap on consecutive turns and a
+            cooldown make traffic look natural and protect the account from rate-limit or challenge spikes.
+          </HelpTip>
         </div>
-
-        <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
-          {browserProviders.map((prov) => {
-            const policy = antiBotDrafts[prov.id] ?? prov.antiBot!;
+        <div className="mt-3 space-y-3">
+          {browserProviders.map((provider) => {
+            const pacing = pacingFor(provider);
             return (
               <div
-                key={prov.id}
-                className="rounded-lg border border-slate-800 bg-[#111827] p-4 flex flex-col justify-between space-y-4"
+                key={provider.id}
+                className="flex flex-wrap items-end gap-3 rounded border border-slate-800 bg-[#0B101B] p-3"
               >
-                <div className="space-y-3">
-                  <div className="flex items-center justify-between border-b border-slate-800 pb-2.5">
-                    <div>
-                      <div className="text-sm font-semibold text-slate-100">{prov.name}</div>
-                      <div className="font-mono text-[11px] text-slate-400">
-                        Streak: {prov.resilience.currentTurnStreak}/{policy.maxConsecutiveTurns}
-                      </div>
-                    </div>
-                    <ProviderStateBadge state={prov.state} />
-                  </div>
-
-                  <div>
-                    <div className="flex justify-between text-xs">
-                      <span className="text-slate-300 flex items-center gap-1">
-                        <Sliders className="h-3 w-3 text-cyan-400" />
-                        Min Turn Jitter
-                      </span>
-                      <span className="font-mono text-cyan-300 tabular-nums">
-                        {(policy.minJitterMs / 1000).toFixed(1)}s
-                      </span>
-                    </div>
-                    <input
-                      type="range"
-                      min={0}
-                      max={10000}
-                      step={500}
-                      value={policy.minJitterMs}
-                      onChange={(e) => {
-                        const val = Number(e.target.value);
-                        handleAntiBotChange(prov.id, {
-                          minJitterMs: val,
-                          maxJitterMs: Math.max(val, policy.maxJitterMs),
-                        });
-                      }}
-                      className="mt-1 w-full accent-blue-500 cursor-pointer"
-                    />
-                  </div>
-
-                  <div>
-                    <div className="flex justify-between text-xs">
-                      <span className="text-slate-300">Max Turn Jitter</span>
-                      <span className="font-mono text-cyan-300 tabular-nums">
-                        {(policy.maxJitterMs / 1000).toFixed(1)}s
-                      </span>
-                    </div>
-                    <input
-                      type="range"
-                      min={500}
-                      max={15000}
-                      step={500}
-                      value={policy.maxJitterMs}
-                      onChange={(e) => {
-                        const val = Number(e.target.value);
-                        handleAntiBotChange(prov.id, {
-                          maxJitterMs: val,
-                          minJitterMs: Math.min(val, policy.minJitterMs),
-                        });
-                      }}
-                      className="mt-1 w-full accent-blue-500 cursor-pointer"
-                    />
-                  </div>
-
-                  <div>
-                    <div className="flex justify-between text-xs">
-                      <span className="text-slate-300">Max Consecutive Turns</span>
-                      <span className="font-mono text-amber-300 tabular-nums">
-                        {policy.maxConsecutiveTurns} turns
-                      </span>
-                    </div>
-                    <input
-                      type="range"
-                      min={2}
-                      max={30}
-                      step={1}
-                      value={policy.maxConsecutiveTurns}
-                      onChange={(e) =>
-                        handleAntiBotChange(prov.id, {
-                          maxConsecutiveTurns: Number(e.target.value),
-                        })
-                      }
-                      className="mt-1 w-full accent-amber-500 cursor-pointer"
-                    />
-                  </div>
+                <div className="min-w-[160px] flex-1">
+                  <div className="text-xs text-slate-200">{provider.name}</div>
+                  <div className="font-mono text-[11px] text-slate-500">{provider.id}</div>
                 </div>
-
+                <Field
+                  label="Pause min (ms)"
+                  value={pacing.minJitterMs}
+                  onChange={(value) =>
+                    setPacingDrafts((drafts) => ({
+                      ...drafts,
+                      [provider.id]: { ...pacing, minJitterMs: value },
+                    }))
+                  }
+                />
+                <Field
+                  label="Pause max (ms)"
+                  value={pacing.maxJitterMs}
+                  onChange={(value) =>
+                    setPacingDrafts((drafts) => ({
+                      ...drafts,
+                      [provider.id]: { ...pacing, maxJitterMs: value },
+                    }))
+                  }
+                />
+                <Field
+                  label="Max turns"
+                  value={pacing.maxConsecutiveTurns}
+                  onChange={(value) =>
+                    setPacingDrafts((drafts) => ({
+                      ...drafts,
+                      [provider.id]: { ...pacing, maxConsecutiveTurns: value },
+                    }))
+                  }
+                />
+                <Field
+                  label="Cooldown (s)"
+                  value={pacing.turnCooldownSeconds}
+                  onChange={(value) =>
+                    setPacingDrafts((drafts) => ({
+                      ...drafts,
+                      [provider.id]: { ...pacing, turnCooldownSeconds: value },
+                    }))
+                  }
+                />
                 <button
                   type="button"
-                  disabled={savingAntiBotId === prov.id}
-                  onClick={() => void handleSaveAntiBot(prov.id)}
-                  className="w-full rounded border border-slate-700 bg-slate-900 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800 cursor-pointer"
+                  onClick={() => void onUpdateAntiBot(provider.id, pacing)}
+                  className="rounded border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-200 hover:bg-slate-800"
                 >
-                  {savingAntiBotId === prov.id ? "Saving..." : "Apply Anti-Bot Policy"}
+                  Save
                 </button>
               </div>
             );
           })}
         </div>
       </section>
-        </>
-      )}
     </div>
   );
 };
+
+const Field: React.FC<{ label: string; value: number; onChange: (value: number) => void }> = ({
+  label,
+  value,
+  onChange,
+}) => (
+  <label className="text-[11px] text-slate-400">
+    {label}
+    <input
+      type="number"
+      min={0}
+      value={value}
+      onChange={(event) => onChange(Number(event.target.value))}
+      className="mt-1 w-24 rounded border border-slate-700 bg-[#111827] px-2 py-1 font-mono text-xs text-slate-100"
+    />
+  </label>
+);

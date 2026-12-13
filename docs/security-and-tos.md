@@ -6,7 +6,7 @@ WMAdapter v2 is engineered for self-hosted deployments where gateway API keys, u
 
 ## 1. Encryption & Secret Management (`src/server/crypto.ts`)
 
-- **AES-256-GCM Encryption at Rest:** Stored Gemini/Z.ai/Custom API keys, per-provider proxy passwords, Gateway Bearer Keys, and Playwright `storageState` session blobs are encrypted using AES-256-GCM before being written to `data/store.json`.
+- **AES-256-GCM Encryption at Rest:** Stored Gemini/Z.ai/Custom API keys, per-provider proxy passwords, Gateway Bearer Keys, and Playwright `storageState` session blobs are encrypted using AES-256-GCM before being written to `data/wmadapter.db` (or `data/store.json` when `WMADAPTER_STORE=json`).
 - **Master Key Handling:** Derived from `WMADAPTER_MASTER_KEY` when provided; otherwise WMAdapter auto-generates a cryptographically random 32-byte key in `data/.master.key` with `0600` file permissions.
 - **Admin Password Hashing:** Control Plane admin passwords are hashed using `crypto.scrypt` with random per-user salts and verified with `crypto.timingSafeEqual`.
 - **Signed Sessions & Challenge Tokens:** Admin cookies (`wmadapter_admin_session`) and one-time `/challenge/:token` claims use HMAC-SHA256 tokens signed with `WMADAPTER_SESSION_SECRET` (or a key derived from the master key).

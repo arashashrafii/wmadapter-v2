@@ -9,7 +9,7 @@
 ```bash
 git clone https://github.com/arashashrafii/wmadapter-v2.git
 cd wmadapter-v2
-npm ci
+npm install
 cp .env.example .env
 npm run build
 npm run start:test
@@ -18,6 +18,18 @@ npm run start:test
 The dashboard is served at `http://127.0.0.1:11556` in test mode and
 `http://127.0.0.1:11555` in product mode. `npm run dev` starts the Vite dev
 server on `:3000` for UI work.
+
+### Provider environment profile
+
+Copy `.env.example` to `.env`; provider settings and credentials are loaded from
+that file when starting with the CLI or `npm run dev`. `WMADAPTER_PROVIDER_CONFIG_SOURCE=env`
+makes the environment authoritative for Gemini and Z.ai API pools, custom
+OpenAI-compatible APIs, and DeepSeek, Qwen, AI Studio and Z.ai web sessions.
+Empty credentials disable access to those providers instead of falling back to
+credentials saved in the store. API key pools and custom APIs are JSON arrays;
+web credentials are Playwright `storageState` JSON. Keep `.env` private; it is
+gitignored. Set the source to `database` to return to persisted provider
+configuration after the temporary environment-backed phase.
 
 ## Commands
 
@@ -114,6 +126,9 @@ to `tests/audit-e2e.test.ts`.
 - `WMADAPTER_HUMANIZE_SPEED=0.05` speeds up browser turns for tests.
 - `scripts/diagnostics/mock-deepseek.mjs` + `e2e-humanized-turn.ts` reproduce a
   browser turn with zero provider traffic.
+- `scripts/diagnostics/mock-openai.mjs` is a tiny OpenAI-compatible provider
+  (models + chat + streaming + tool calls) for exercising `/v1` and clients such
+  as OpenCode without a real provider.
 
 ## Commit and PR conventions
 

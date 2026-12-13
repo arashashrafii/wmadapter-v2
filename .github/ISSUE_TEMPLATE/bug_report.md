@@ -12,7 +12,7 @@ A clear and concise description of what happened vs. what you expected.
 - **Deployment mode:** [ ] Local Dev (`npm run dev`) / [ ] Docker Compose / [ ] Bare-metal Node
 - **Driver mode (`/health` -> `driverMode`):** [ ] `playwright` / [ ] `simulated`
 - **OS / Architecture:** (e.g., Ubuntu 24.04 x86_64, macOS arm64)
-- **Client / Agent:** (e.g., OpenCode, OpenClaw, dsh, Hermes, Pi, OMP, curl, Control Plane UI)
+- **Client / Agent:** (e.g., OpenCode, dsh, Hermes, Pi, OMP, curl, Control Plane UI)
 
 ### Reproduction Steps
 1. Target model or combo used (e.g. `auto/smart`, `auto/coding-free`, `gemini-4-hydrogen`, `ai_studio_web`):

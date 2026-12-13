@@ -106,6 +106,18 @@ Qwen it sends a short live chat from a temporary Chrome profile. Both checks
 leave the saved session unchanged. **Save session** stores the supplied
 credential encrypted. **Save and test chat** saves the validated DeepSeek value in the form before testing it. **Test chat** sends a short prompt using the saved session and verifies a live response from the provider’s default chat mode. When a credential is saved, the test keeps its Chrome tab open between runs. The login form shows that a session is saved without displaying its credential.
 
+### Qwen remote sign-in
+
+**Login** starts a Chromium process with the Qwen profile and shows it in the
+panel. Playwright attaches over CDP. Sign in, then select **Save session**.
+Closing the panel only disconnects: the browser stays running and chat requests
+use it. It stops when the gateway stops. It runs headed; without `DISPLAY` the
+gateway starts Xvfb, which must be installed (`apt install xvfb`).
+
+The CDP port is chosen at random and listens on `127.0.0.1` only. Any local user
+on the server can reach it, so do not share the host with untrusted users. A
+proxy with a username falls back to a Playwright-owned browser.
+
 ### Manual Chrome sign-in in the local test environment
 
 Start Chrome with `bash scripts/test-provider-login.sh deepseek` or
@@ -141,9 +153,32 @@ Verify the session by sending a chat completion to the selected provider.
 6. **Read**: a new `.ds-markdown` block, or an in-place rewrite of the last one, is
    accepted once the text is stable and the stop control disappeared.
 
+### API provider proxies and key validation
+
+API-key providers can use their own egress proxy (different providers often need
+different exit regions):
+
+1. Open **Providers & Auth → Gemini/Z.ai → Keys** (or **Proxy** on a custom API card).
+2. Enable **Egress proxy**, enter `http://user:pass@host:port` (HTTP/HTTPS CONNECT)
+   and save. The password is encrypted with the same AES-256-GCM envelope.
+3. Every request for that provider now uses the proxy: key validation, model
+   discovery and `/v1` chat calls.
+
+**Validate keys** (`POST /admin/api-keys/validate`):
+
+- With a pasted key (before saving) or `keyId`/`customApiId` for a stored key.
+- The probe is `GET {baseUrl}/models` with `Authorization: Bearer <key>` through
+  the provider proxy, so a 200 proves both the credential and the egress path.
+- The response includes `status`, `latencyMs`, `proxy`, `reason`
+  (`unauthorized` / `forbidden` / `rate_limited` / `proxy_error` / `network_error`
+  / `timeout`) and a human message. Keys are never echoed back.
+
+API providers accept HTTP/HTTPS proxies; browser providers additionally accept
+SOCKS5 through Playwright.
+
 ## 4. Web Tool-Calling Bridge
 
-Browser chat UIs do not natively accept OpenAI's `tools` JSON array. When a coding agent (like OpenCode or OpenClaw) sends tool definitions to a web provider, `injectWebToolBridge()` (`src/server/providersV2.ts`):
+Browser chat UIs do not natively accept OpenAI's `tools` JSON array. When a coding agent (such as OpenCode) sends tool definitions to a web provider, `injectWebToolBridge()` (`src/server/providersV2.ts`):
 1. Serializes the tool schemas into a compact instruction block (plus any `settings.webToolBridgePromptSuffix` tuned by Evolution Center).
 2. Instructs the web model to emit deterministic `<tool_call>{"name": "...", "arguments": {...}}</tool_call>` blocks.
 3. Parses the response with `extractToolCallsFromText()` and returns standard OpenAI `choices[0].delta.tool_calls` or `message.tool_calls`.

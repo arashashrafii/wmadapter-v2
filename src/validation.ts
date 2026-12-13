@@ -3,6 +3,7 @@ import { ChatRequest, ModelCapabilities, normalizeToolCalls } from "./contract";
 export class HttpError extends Error {
   statusCode: number;
   headers?: Record<string, string>;
+  challengeUrl?: string;
 
   constructor(statusCode: number, message: string, headers?: Record<string, string>) {
     super(message);

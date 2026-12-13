@@ -44,3 +44,8 @@ profiles/
 
 # Build output
 dist/
+
+# Local benchmark and agent session exports
+/benchmark-results/chat/
+/benchmark-results/openclaw/
+/.openclaw/trajectory-exports/
