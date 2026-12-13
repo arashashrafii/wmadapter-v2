@@ -68,11 +68,12 @@ export function attachWebSockets(server: http.Server, ctx: AppContext): WebSocke
   async function openBrowserAuthSession(
     ws: WebSocket,
     provider: NonNullable<ReturnType<typeof store.get>["webProviders"][WebProviderId]>,
+    options?: { restoreSession?: boolean },
   ) {
     try {
       const session = await gatewayRouter.getBrowserDriver().openInteractiveStream(provider, (frame) => {
         if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(frame));
-      });
+      }, options);
       if (ws.readyState === ws.OPEN) return session;
       await session.close();
     } catch (error) {
@@ -209,32 +210,27 @@ export function attachWebSockets(server: http.Server, ctx: AppContext): WebSocke
       const challengeProvider = candidate
         ? { ...wp, encryptedStorageState: candidate, profileDir: isolatedProfile! }
         : wp;
-      let session: Awaited<ReturnType<typeof openBrowserAuthSession>>;
-      try {
-        session = await openBrowserAuthSession(ws, challengeProvider);
-      } catch (error) {
-        if (isolatedProfile) await fs.rm(isolatedProfile, { recursive: true, force: true });
-        throw error;
-      }
+      const links = gatewayRouter.challengeLinks;
+      const session = await openBrowserAuthSession(ws, challengeProvider, {
+        restoreSession: Boolean(candidate) && links.needsCookieRestore(challengeToken),
+      });
       if (!session) {
-        if (isolatedProfile) await fs.rm(isolatedProfile, { recursive: true, force: true });
+        // The attempt stays usable: the user can reload the link until it expires.
+        if (candidate) links.releaseCookieValidation(challengeToken);
         return;
       }
-      let cleaned = false;
-      const cleanup = async () => {
-        if (cleaned) return;
-        cleaned = true;
-        await session!.close();
-        if (isolatedProfile) {
-          await gatewayRouter.getBrowserDriver().closeProfile?.(isolatedProfile);
+      let closing: Promise<void> | undefined;
+      const closeSession = () => (closing ??= session.close());
+      let finishing = false;
+      if (candidate) {
+        links.markCookiesRestored(challengeToken);
+        if (!links.attachCookieValidationSession(challengeToken, closeSession)) {
+          await closeSession();
+          await fs.rm(isolatedProfile!, { recursive: true, force: true });
+          ws.send(JSON.stringify({ type: "error", message: "Validation attempt expired or cancelled while opening browser" }));
+          ws.close();
+          return;
         }
-        if (isolatedProfile) await fs.rm(isolatedProfile, { recursive: true, force: true });
-      };
-      if (candidate && !gatewayRouter.challengeLinks.bindCookieValidationCleanup(challengeToken, cleanup)) {
-        await cleanup();
-        ws.send(JSON.stringify({ type: "error", message: "Validation attempt expired or cancelled while opening browser" }));
-        ws.close();
-        return;
       }
 
       ws.on("message", async (raw: Buffer | ArrayBuffer | Buffer[]) => {
@@ -270,13 +266,16 @@ export function attachWebSockets(server: http.Server, ctx: AppContext): WebSocke
               ws.send(JSON.stringify({ type: "error", message: "Invalid verification PIN" }));
               return;
             }
-            if (candidate && !gatewayRouter.challengeLinks.beginCookieValidationFinish(challengeToken)) {
-              ws.send(JSON.stringify({ type: "error", message: "Validation attempt is already finishing or no longer active" }));
-              return;
+            if (candidate) {
+              if (!links.beginCookieValidationFinish(challengeToken)) {
+                ws.send(JSON.stringify({ type: "error", message: "Validation attempt is already finishing or no longer active" }));
+                return;
+              }
+              finishing = true;
             }
             const exported = await session.exportStorageState();
             if (candidate) {
-              await session.close();
+              await closeSession();
               const checked = await gatewayRouter.getBrowserDriver().infer(
                 { ...challengeProvider, encryptedStorageState: encryptSecret(exported) },
                 wp.models[0] ?? wp.id,
@@ -284,7 +283,6 @@ export function attachWebSockets(server: http.Server, ctx: AppContext): WebSocke
                 null,
                 true,
               );
-              await cleanup();
               const resolved = gatewayRouter.challengeLinks.completeCookieValidation(
                 challengeToken,
                 checked.content ?? "",
@@ -309,12 +307,12 @@ export function attachWebSockets(server: http.Server, ctx: AppContext): WebSocke
             ws.send(JSON.stringify({ type: "saved", ok: true, providerId }));
           }
         } catch (err) {
-          if (candidate) {
-            await gatewayRouter.challengeLinks.failCookieValidation(
+          // Errors while the user is still interacting (a failed click) keep the attempt alive.
+          if (finishing) {
+            await links.failCookieValidation(
               challengeToken,
               err instanceof Error ? `Validation failed: ${err.message}` : "Validation failed.",
             );
-            await cleanup();
           }
           ws.send(
             JSON.stringify({
@@ -326,7 +324,13 @@ export function attachWebSockets(server: http.Server, ctx: AppContext): WebSocke
       });
 
       ws.on("close", () => {
-        void cleanup();
+        // A running check finishes on its own; otherwise free the browser, then the claim.
+        if (finishing) return;
+        void closeSession()
+          .catch(() => {})
+          .then(() => {
+            if (candidate) links.releaseCookieValidation(challengeToken);
+          });
       });
     },
   );

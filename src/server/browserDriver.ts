@@ -1,3 +1,4 @@
+import { HttpError } from "../validation";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -90,6 +91,11 @@ export interface BrowserHealthResult {
   latencyMs: number;
 }
 
+export interface InteractiveStreamOptions {
+  /** Load cfg.encryptedStorageState into the profile before opening the provider page. */
+  restoreSession?: boolean;
+}
+
 export interface BrowserDriver {
   /** Closes any warm browser session (graceful shutdown). */
   shutdown?(): Promise<void>;
@@ -111,12 +117,13 @@ export interface BrowserDriver {
     structuredOutput: StructuredOutputSpec | null,
     requireLive?: boolean,
     keepTab?: boolean,
-    options?: { promptText?: string },
+    options?: { promptText?: string; conversationId?: string },
   ): Promise<ProviderResult>;
   generateImage(cfg: StoredWebProviderConfig, prompt: string): Promise<{ buffer: Buffer; mimeType: string }>;
   openInteractiveStream(
     cfg: StoredWebProviderConfig,
     onFrame: (frame: BrowserFrameEvent) => void,
+    options?: InteractiveStreamOptions,
   ): Promise<InteractiveBrowserSession>;
 }
 
@@ -485,6 +492,12 @@ export class SimulatedBrowserDriver implements BrowserDriver {
  * builds or sandboxes lacking native browser binaries. Supports persistent contexts,
  * HTTP/SOCKS5 proxies, CDP Page.screencast streaming, and challenge detection.
  */
+type SessionPage = PlaywrightLikePage & {
+  goto(url: string, options?: Record<string, unknown>): Promise<{ status(): number } | null>;
+  isClosed?(): boolean;
+  on?(event: "close", listener: () => void): void;
+};
+
 export class PlaywrightDriver implements BrowserDriver {
   readonly mode: BrowserDriverMode = "playwright";
   /**
@@ -516,15 +529,16 @@ export class PlaywrightDriver implements BrowserDriver {
     string,
     {
       context: Record<string, unknown> & { close(): Promise<void> };
-      page: PlaywrightLikePage & {
-        goto: (url: string, opts?: Record<string, unknown>) => Promise<{ status(): number } | null>;
-      };
+      page: SessionPage;
+      conversationPages: Map<string, SessionPage>;
       fingerprint: string;
       ready: boolean;
       lastUsedMs: number;
       idleTimer?: NodeJS.Timeout;
     }
   >();
+
+  private shutdownTask?: Promise<void>;
 
   private sessionIdleMs(): number {
     const raw = Number(process.env.WMADAPTER_SESSION_IDLE_MS ?? "");
@@ -539,7 +553,12 @@ export class PlaywrightDriver implements BrowserDriver {
     if (session.idleTimer) clearTimeout(session.idleTimer);
     session.idleTimer = setTimeout(() => {
       const current = this.sessions.get(profileDir);
-      if (current && current.lastUsedMs === session.lastUsedMs) void this.closeSession(profileDir);
+      if (current !== session || this.shutdownTask) return;
+      if (this.chatTurns.has(profileDir)) {
+        this.touchSession(profileDir, session);
+        return;
+      }
+      void this.queueProfileOperation(profileDir, () => this.closeSession(profileDir)).catch(() => {});
     }, this.sessionIdleMs());
     session.idleTimer.unref?.();
   }
@@ -559,9 +578,15 @@ export class PlaywrightDriver implements BrowserDriver {
   }
 
   /** Closes every warm session (graceful shutdown / tests). */
-  async shutdown(): Promise<void> {
-    const dirs = [...this.sessions.keys()];
-    await Promise.all(dirs.map((dir) => this.closeSession(dir)));
+  shutdown(): Promise<void> {
+    return this.shutdownTask ??= this.drainSessions().finally(() => {
+      this.shutdownTask = undefined;
+    });
+  }
+
+  private async drainSessions(): Promise<void> {
+    await Promise.allSettled(this.chatTurns.values());
+    await Promise.all([...this.sessions.keys()].map((dir) => this.closeSession(dir)));
   }
 
   private async loadPlaywright(): Promise<{
@@ -1275,14 +1300,17 @@ export class PlaywrightDriver implements BrowserDriver {
   }
 
   async checkHealth(cfg: StoredWebProviderConfig): Promise<BrowserHealthResult> {
+    return this.queueProfileOperation(cfg.profileDir, () => this.checkHealthOnProfile(cfg));
+  }
+
+  private async checkHealthOnProfile(cfg: StoredWebProviderConfig): Promise<BrowserHealthResult> {
     const start = Date.now();
     const pw = await this.loadPlaywright();
     if (!pw) {
       return this.fallback.checkHealth(cfg);
     }
 
-    // Free the warm profile so this one-off context can own it.
-    await this.closeSession(cfg.profileDir).catch(() => {});
+    await this.prepareProfileMaintenance(cfg.profileDir);
     try {
       if (!fs.existsSync(cfg.profileDir)) {
         fs.mkdirSync(cfg.profileDir, { recursive: true, mode: 0o700 });
@@ -1433,13 +1461,16 @@ export class PlaywrightDriver implements BrowserDriver {
   }
 
   async discoverModels(cfg: StoredWebProviderConfig): Promise<DiscoveredModelCandidate[]> {
+    return this.queueProfileOperation(cfg.profileDir, () => this.discoverModelsOnProfile(cfg));
+  }
+
+  private async discoverModelsOnProfile(cfg: StoredWebProviderConfig): Promise<DiscoveredModelCandidate[]> {
     const pw = await this.loadPlaywright();
     if (!pw) {
       return this.fallback.discoverModels(cfg);
     }
 
-    // Free the warm profile so this one-off context can own it.
-    await this.closeSession(cfg.profileDir).catch(() => {});
+    await this.prepareProfileMaintenance(cfg.profileDir);
     try {
       if (!fs.existsSync(cfg.profileDir)) {
         fs.mkdirSync(cfg.profileDir, { recursive: true, mode: 0o700 });
@@ -1534,11 +1565,14 @@ export class PlaywrightDriver implements BrowserDriver {
   }
 
   async extractInteractiveSnapshot(cfg: StoredWebProviderConfig): Promise<CompactDomSnapshot> {
+    return this.queueProfileOperation(cfg.profileDir, () => this.extractInteractiveSnapshotOnProfile(cfg));
+  }
+
+  private async extractInteractiveSnapshotOnProfile(cfg: StoredWebProviderConfig): Promise<CompactDomSnapshot> {
     const pw = await this.loadPlaywright();
     if (!pw) return this.fallback.extractInteractiveSnapshot(cfg);
 
-    // Free the warm profile so this one-off context can own it.
-    await this.closeSession(cfg.profileDir).catch(() => {});
+    await this.prepareProfileMaintenance(cfg.profileDir);
     try {
       if (!fs.existsSync(cfg.profileDir)) {
         fs.mkdirSync(cfg.profileDir, { recursive: true, mode: 0o700 });
@@ -1573,13 +1607,20 @@ export class PlaywrightDriver implements BrowserDriver {
     selectors: Record<SelectorSlotKey, string[]>,
     snapshotHint?: CompactDomSnapshot,
   ): Promise<SelectorVerificationSummary[]> {
+    return this.queueProfileOperation(cfg.profileDir, () => this.verifySelectorsOnProfile(cfg, selectors, snapshotHint));
+  }
+
+  private async verifySelectorsOnProfile(
+    cfg: StoredWebProviderConfig,
+    selectors: Record<SelectorSlotKey, string[]>,
+    snapshotHint?: CompactDomSnapshot,
+  ): Promise<SelectorVerificationSummary[]> {
     const pw = await this.loadPlaywright();
     if (!pw) {
       return this.fallback.verifySelectors(cfg, selectors, snapshotHint);
     }
 
-    // Free the warm profile so this one-off context can own it.
-    await this.closeSession(cfg.profileDir).catch(() => {});
+    await this.prepareProfileMaintenance(cfg.profileDir);
     try {
       if (!fs.existsSync(cfg.profileDir)) {
         fs.mkdirSync(cfg.profileDir, { recursive: true, mode: 0o700 });
@@ -1660,19 +1701,31 @@ export class PlaywrightDriver implements BrowserDriver {
     structuredOutput: StructuredOutputSpec | null,
     requireLive = false,
     keepTab = false,
-    options: { promptText?: string } = {},
+    options: { promptText?: string; conversationId?: string } = {},
   ): Promise<ProviderResult> {
     this.lastDomDrift = null;
     this.failedChallenge = null;
-    const previous = this.chatTurns.get(cfg.profileDir) ?? Promise.resolve();
-    const turn = previous
-      .catch(() => {})
-      .then(() => this.runChatTurn(cfg, model, messages, structuredOutput, requireLive, keepTab, options));
-    this.chatTurns.set(cfg.profileDir, turn);
+    return this.queueProfileOperation(cfg.profileDir, () =>
+      this.runChatTurn(cfg, model, messages, structuredOutput, requireLive, keepTab, options),
+    );
+  }
+
+  private async prepareProfileMaintenance(profileDir: string): Promise<void> {
+    if (this.sessions.get(profileDir)?.conversationPages.size) {
+      throw new HttpError(409, "This profile has active conversations. Close their tabs or wait for idle cleanup.");
+    }
+    await this.closeSession(profileDir);
+  }
+
+  private async queueProfileOperation<T>(profileDir: string, run: () => Promise<T>): Promise<T> {
+    if (this.shutdownTask) throw new Error("Browser driver is shutting down.");
+    const previous = this.chatTurns.get(profileDir) ?? Promise.resolve();
+    const turn = previous.catch(() => {}).then(run);
+    this.chatTurns.set(profileDir, turn);
     try {
       return await turn;
     } finally {
-      if (this.chatTurns.get(cfg.profileDir) === turn) this.chatTurns.delete(cfg.profileDir);
+      if (this.chatTurns.get(profileDir) === turn) this.chatTurns.delete(profileDir);
     }
   }
 
@@ -1683,7 +1736,7 @@ export class PlaywrightDriver implements BrowserDriver {
     structuredOutput: StructuredOutputSpec | null,
     requireLive = false,
     keepTab = false,
-    options: { promptText?: string } = {},
+    options: { promptText?: string; conversationId?: string } = {},
   ): Promise<ProviderResult> {
     const pw = await this.loadPlaywright();
     if (!pw) {
@@ -1701,7 +1754,7 @@ export class PlaywrightDriver implements BrowserDriver {
         await this.closeSession(profileDir);
         session = undefined;
       }
-      if (session) {
+      if (session && !options.conversationId && session.conversationPages.size === 0) {
         const closed = (session.page as unknown as { isClosed?: () => boolean }).isClosed?.() ?? false;
         if (closed) {
           await this.closeSession(profileDir);
@@ -1729,6 +1782,7 @@ export class PlaywrightDriver implements BrowserDriver {
         session = {
           context,
           page,
+          conversationPages: new Map(),
           fingerprint,
           ready: false,
           lastUsedMs: Date.now(),
@@ -1737,6 +1791,28 @@ export class PlaywrightDriver implements BrowserDriver {
         context.on("close", () => {
           if (this.sessions.get(profileDir)?.context === context) this.sessions.delete(profileDir);
         });
+      }
+      const conversationId = options.conversationId;
+      let page = conversationId ? session.conversationPages.get(conversationId) : session.page;
+      if (!page || page.isClosed?.()) {
+        const context = session.context as typeof session.context & { newPage(): Promise<SessionPage> };
+        page = await context.newPage();
+        if (conversationId) {
+          const pages = session.conversationPages;
+          const ownedPage = page;
+          pages.set(conversationId, page);
+          page.on?.("close", () => {
+            if (pages.get(conversationId) === ownedPage) pages.delete(conversationId);
+          });
+        } else session.page = page;
+      }
+      let sameOrigin = false;
+      try {
+        sameOrigin = new URL(page.url()).origin === providerOrigin;
+      } catch {
+        // A page without a usable URL needs its initial navigation.
+      }
+      if (!session.ready || !sameOrigin) {
         const response = await page.goto(cfg.loginUrl, {
           waitUntil: "domcontentloaded",
           timeout: 25_000,
@@ -1744,28 +1820,8 @@ export class PlaywrightDriver implements BrowserDriver {
         const status = response?.status();
         if (status && status >= 400) throw new Error(`Provider page returned HTTP ${status}.`);
         session.ready = true;
-      } else {
-        // Warm page: stay on the current conversation. Re-navigating to the root
-        // creates a brand-new chat on every turn, which is a strong automation
-        // signal (and loses the model's conversation context).
-        const currentUrl = session.page.url();
-        let sameOrigin = false;
-        try {
-          sameOrigin = new URL(currentUrl).origin === providerOrigin;
-        } catch {
-          sameOrigin = false;
-        }
-        if (!sameOrigin || currentUrl === "about:blank") {
-          const response = await session.page.goto(cfg.loginUrl, {
-            waitUntil: "domcontentloaded",
-            timeout: 25_000,
-          });
-          const status = response?.status();
-          if (status && status >= 400) throw new Error(`Provider page returned HTTP ${status}.`);
-        }
       }
       this.touchSession(profileDir, session);
-      const page = session.page;
 
       try {
         if (cfg.id === "ai_studio_web") {
@@ -1929,14 +1985,24 @@ export class PlaywrightDriver implements BrowserDriver {
   async openInteractiveStream(
     cfg: StoredWebProviderConfig,
     onFrame: (frame: BrowserFrameEvent) => void,
+    options?: InteractiveStreamOptions,
+  ): Promise<InteractiveBrowserSession> {
+    return this.queueProfileOperation(cfg.profileDir, () =>
+      this.openInteractiveStreamOnProfile(cfg, onFrame, options),
+    );
+  }
+
+  private async openInteractiveStreamOnProfile(
+    cfg: StoredWebProviderConfig,
+    onFrame: (frame: BrowserFrameEvent) => void,
+    options?: InteractiveStreamOptions,
   ): Promise<InteractiveBrowserSession> {
     const pw = await this.loadPlaywright();
     if (!pw) {
       throw new Error("Playwright is unavailable for live sign-in.");
     }
 
-    // Free the warm profile so this one-off context can own it.
-    await this.closeSession(cfg.profileDir).catch(() => {});
+    await this.prepareProfileMaintenance(cfg.profileDir);
     let closeContext: (() => Promise<void>) | undefined;
     try {
       if (!fs.existsSync(cfg.profileDir)) {
@@ -1957,6 +2023,9 @@ export class PlaywrightDriver implements BrowserDriver {
       };
 
       closeContext = () => context.close();
+      if (options?.restoreSession) {
+        await this.restoreSession(cfg, context as unknown as Parameters<PlaywrightDriver["restoreSession"]>[1]);
+      }
       const page = (context.pages()[0] ?? (await context.newPage())) as {
         goto: (url: string, opts?: Record<string, unknown>) => Promise<{ status(): number } | null>;
         url: () => string;

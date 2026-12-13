@@ -59,6 +59,7 @@ function execute(router: SmartGatewayRouter, messages: ChatMessage[], tools?: un
     } as never,
     structuredOutput: null,
     conversationId: `conversation-${Math.random()}`,
+    tabConversationId: "fixture-conversation",
   });
 }
 
@@ -82,6 +83,7 @@ test("router passes exact whole-block-budgeted prompt text to mock driver", asyn
     const ctx = setupRouter(webBudget);
     const observed: string[] = [];
     ctx.router.setBrowserDriver(mockDriver(async (...args) => {
+      assert.equal((args[6] as { conversationId?: string }).conversationId, "fixture-conversation");
       observed.push((args[6] as { promptText?: string } | undefined)?.promptText ?? "");
       return success("done");
     }));

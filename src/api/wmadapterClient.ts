@@ -467,6 +467,7 @@ export interface PublicChallengeInfo {
   expiresInSeconds: number;
   pinRequired: boolean;
   status: "pending" | "resolved" | "expired" | "cancelled";
+  purpose?: "cookie_validation";
 }
 
 export interface ActiveChallengeHold {

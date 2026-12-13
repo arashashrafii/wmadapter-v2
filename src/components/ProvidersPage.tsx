@@ -565,10 +565,11 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
             setStateImportNote(status.result || "Provider session validated. Nothing was saved.");
             return;
           }
-          if (status.status !== "pending") {
+          // "validating" and "finishing" mean the user is still completing the challenge.
+          if (["failed", "cancelled", "expired"].includes(status.status)) {
             setTestChallengeUrl(null);
             setCookieValidationAttempt(null);
-            throw new Error(`Cookie validation ${status.status}. No session was saved.`);
+            throw new Error(`${status.result || `Cookie validation ${status.status}.`} No session was saved.`);
           }
         }
       }
