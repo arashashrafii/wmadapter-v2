@@ -301,6 +301,11 @@ export const RoutingCombosPage: React.FC<RoutingCombosPageProps> = ({
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="text-sm text-slate-100">{bucket.label}</span>
                       <span className="font-mono text-[11px] text-slate-500">{bucket.category}</span>
+                      {bucket.available === false && (
+                        <span className="rounded border border-amber-700 px-1.5 text-[11px] text-amber-300">
+                          Unavailable: no live image generation
+                        </span>
+                      )}
                     </div>
                     <p className="mt-0.5 text-xs text-slate-400">{bucket.description}</p>
                     <div className="mt-1.5 flex flex-wrap items-center gap-1.5">

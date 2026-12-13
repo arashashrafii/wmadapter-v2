@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Live image generation is reported as unavailable: web image models and
+  `auto/image_gen` are hidden, and image, image-edit and video requests return
+  HTTP 501. The simulated placeholder image now needs
+  `WMADAPTER_SIMULATE_MEDIA=true`.
+
 ### Removed
 
 - OpenClaw-specific plugin, setup snippets, context-budget configuration, and evolution rules.

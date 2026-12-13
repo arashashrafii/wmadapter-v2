@@ -45,7 +45,7 @@ Free-tier developer APIs (Google AI Studio, Z.ai, NVIDIA NIM, Groq, OpenRouter) 
     - **Custom OpenAI-Compatible APIs:** 1-click UI presets for **NVIDIA NIM**, **Groq**, and **OpenRouter**, plus any custom OpenAI endpoint with live `/models` discovery.
   - **Browser-Backed Providers (`tos: experimental/web`):**
     - **DeepSeek Web (`deepseek_web`):** `deepseek-chat`, `deepseek-reasoner`.
-    - **Qwen Web (`qwen_web`):** `qwen-chat`, `qwen3.7-plus`, `qwen3.8-max`, `qwen3.8-omni-flash`, and `qwen-image-3.0` (`/v1/images/generations`).
+    - **Qwen Web (`qwen_web`):** `qwen-chat`, `qwen3.7-plus`, `qwen3.8-max`, `qwen3.8-omni-flash`. Live image generation is not implemented yet.
     - **Z.ai Web (`z_ai_web`):** `glm-5.3`, `glm-5.3-flash`, `glm-5.2`.
     - **Google AI Studio Web (`ai_studio_web`):** `gemini-4-hydrogen-web`, `gemini-3.8-pro-web`, `gemini-3.8-flash-web`, `gemini-4-pro-preview-web` with Playground controls (**Search Grounding**, **URL Context**, **Code Execution**, **Thinking Level** `low`/`medium`/`high`).
 - **Zero-Latency Task Classifier & Smart Category Load Distributor**
@@ -253,7 +253,7 @@ Full reverse proxy (Tailscale Serve / Caddy / Nginx SSE & WebSocket) and proxy s
 | `POST /v1/opencode/chat/completions` | Bearer | OpenCode-compatible chat completion alias |
 | `POST /v1/completions` | Bearer | Legacy prompt completions endpoint |
 | `POST /v1/responses` | Bearer | Stateful Responses API (`conversation_id` / `previous_response_id`) |
-| `POST /v1/images`, `POST /v1/images/generations` | Bearer | Image generation (e.g., `qwen-image-3.0`) returning base64 PNG payloads |
+| `POST /v1/images`, `POST /v1/images/generations` | Bearer | Image generation contract; returns 501 because no live image flow exists yet |
 | `GET /v1/jobs/:request_id`, `GET /v1/chat/completions/:request_id` | Bearer | Poll asynchronous inference jobs |
 | `GET /challenge/:token` | Signed 1-time link | Remote browser modal for human Captcha/login verification with optional PIN |
 

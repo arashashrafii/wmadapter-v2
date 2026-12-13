@@ -97,6 +97,8 @@ export interface TaskCategoryBucket {
   excludedKeys: string[];
   manualOverride: boolean;
   preferGroundedSearch?: boolean;
+  /** False when no driver can serve this category. */
+  available?: boolean;
 }
 
 export interface DistributionStatsResponse {
