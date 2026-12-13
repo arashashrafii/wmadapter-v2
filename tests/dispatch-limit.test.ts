@@ -5,6 +5,10 @@ import os from "node:os";
 import path from "node:path";
 import { once } from "node:events";
 import { createServer } from "node:http";
+import { loadConfig } from "../src/config";
+import { InferenceJobStore } from "../src/jobs";
+import { createApp, registerErrorHandler } from "../src/server/app";
+import { GatewayState } from "../src/state";
 import type { ChatMessage, ProviderResult } from "../src/contract";
 import { encryptSecret } from "../src/server/crypto";
 import { ResilienceManager } from "../src/server/resilience";
@@ -269,4 +273,34 @@ test("a full window moves a combo to the next candidate", async (t) => {
   const second = await run();
   assert.equal(second.resolvedProvider, "qwen_web");
   assert.equal(second.fallbackHops[0].outcome, "skipped_capacity");
+});
+
+test("HTTP clients get 429 even when the cap is hit after queueing", async (t) => {
+  const ctx = capped(1);
+  t.after(ctx.cleanup);
+  // Submit late, so the second request queues before the window is full.
+  ctx.router.setBrowserDriver(mockDriver(async (...args) => {
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    dispatch(args);
+    return success("done");
+  }));
+  const app = createApp({
+    config: loadConfig(), store: ctx.store, router: ctx.router, resilience: ctx.router.resilience,
+    jobs: new InferenceJobStore(), state: new GatewayState(), startedAtMs: Date.now(),
+  });
+  registerErrorHandler(app);
+  const server = createServer(app).listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+  const { port } = server.address() as { port: number };
+  const post = (text: string) =>
+    fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${ctx.store.getGatewayApiKeyPlaintext()}` },
+      body: JSON.stringify({ model: "deepseek_web/deepseek-chat", messages: [{ role: "user", content: text }] }),
+    });
+  // Both pass the pre-queue check; the second is refused only at dispatch.
+  const responses = await Promise.all([post("one"), post("two")]);
+  assert.deepEqual(responses.map((r) => r.status).sort(), [200, 429]);
+  assert.ok(responses.find((r) => r.status === 429)!.headers.get("retry-after"));
 });

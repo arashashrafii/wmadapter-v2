@@ -186,9 +186,7 @@ export function registerOpenAIRoutes(app: Express, ctx: AppContext): void {
       if (job.error instanceof ChallengeHoldExpiredError) {
         throw new HttpError(job.error.httpStatus, job.error.message);
       }
-      if (job.error instanceof HttpError) {
-        throw new HttpError(job.error.statusCode, job.error.message, job.error.headers);
-      }
+      if (job.error instanceof HttpError) throw job.error;
       throw new HttpError(503, job.error instanceof Error ? job.error.message : "provider_unavailable");
     }
 
@@ -290,6 +288,7 @@ export function registerOpenAIRoutes(app: Express, ctx: AppContext): void {
       if (err instanceof ChallengeHoldExpiredError) {
         throw new HttpError(err.httpStatus, err.message);
       }
+      if (err instanceof HttpError) throw err;
       throw new HttpError(503, err instanceof Error ? err.message : "provider_unavailable");
     }
   }
