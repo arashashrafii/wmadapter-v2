@@ -29,6 +29,9 @@ export interface ChallengeSessionRecord {
   validationState?: "pending" | "validating" | "finishing" | "succeeded" | "failed" | "cancelled" | "expired";
   validationExpiryTimer?: ReturnType<typeof setTimeout>;
   validationCleanup?: () => Promise<void> | void;
+  /** Closes the interactive browser currently attached to this attempt. */
+  validationSessionClose?: () => Promise<void> | void;
+  validationRestored?: boolean;
 }
 
 export interface PublicChallengeInfo {
@@ -39,6 +42,7 @@ export interface PublicChallengeInfo {
   expiresInSeconds: number;
   pinRequired: boolean;
   status: ChallengeSessionStatus;
+  purpose?: "cookie_validation";
 }
 
 export class ChallengeHoldExpiredError extends Error {
@@ -146,8 +150,8 @@ export class ChallengeLinkManager {
           session.validationState = "expired";
           session.status = "expired";
           session.validationCandidate = undefined;
-          await session.validationCleanup?.();
           this.consumedJtis.add(session.jti);
+          await this.releaseCookieValidationResources(session);
         }
       }, Math.max(0, expiresAtMs - Date.now()));
       session.validationExpiryTimer.unref?.();
@@ -203,6 +207,46 @@ export class ChallengeLinkManager {
     return true;
   }
 
+  private cookieValidationSession(token: string): ChallengeSessionRecord | null {
+    const claims = verifyChallengeToken(token);
+    const sess = claims ? this.sessions.get(claims.jti) : undefined;
+    return sess?.purpose === "cookie_validation" ? sess : null;
+  }
+
+  /** The browser is closed before the profile directory is removed. */
+  private async releaseCookieValidationResources(sess: ChallengeSessionRecord): Promise<void> {
+    const close = sess.validationSessionClose;
+    sess.validationSessionClose = undefined;
+    await Promise.resolve(close?.()).catch(() => {});
+    await Promise.resolve(sess.validationCleanup?.()).catch(() => {});
+  }
+
+  /** Registers the attached browser. Returns false if the attempt already ended. */
+  attachCookieValidationSession(token: string, close: () => Promise<void> | void): boolean {
+    const sess = this.cookieValidationSession(token);
+    if (!sess || sess.validationState !== "validating") return false;
+    sess.validationSessionClose = close;
+    return true;
+  }
+
+  /** A disconnected verification page returns the attempt to "pending" so the link works again. */
+  releaseCookieValidation(token: string): void {
+    const sess = this.cookieValidationSession(token);
+    if (!sess || sess.validationState !== "validating") return;
+    sess.validationSessionClose = undefined;
+    sess.validationState = "pending";
+  }
+
+  /** True until the candidate cookies have been loaded into the attempt's profile once. */
+  needsCookieRestore(token: string): boolean {
+    return this.cookieValidationSession(token)?.validationRestored !== true;
+  }
+
+  markCookiesRestored(token: string): void {
+    const sess = this.cookieValidationSession(token);
+    if (sess) sess.validationRestored = true;
+  }
+
   completeCookieValidation(token: string, result: string): boolean {
     const claims = verifyChallengeToken(token);
     const sess = claims ? this.sessions.get(claims.jti) : undefined;
@@ -211,7 +255,7 @@ export class ChallengeLinkManager {
     sess.validationState = "succeeded";
     sess.validationCandidate = undefined;
     if (sess.validationExpiryTimer) clearTimeout(sess.validationExpiryTimer);
-    sess.validationCleanup?.();
+    void this.releaseCookieValidationResources(sess);
     return Boolean(this.resolveToken(token));
   }
 
@@ -231,7 +275,7 @@ export class ChallengeLinkManager {
     sess.validationResult = result;
     sess.validationCandidate = undefined;
     if (sess.validationExpiryTimer) clearTimeout(sess.validationExpiryTimer);
-    await sess.validationCleanup?.();
+    await this.releaseCookieValidationResources(sess);
     return true;
   }
 
@@ -242,7 +286,7 @@ export class ChallengeLinkManager {
       sess.status = "expired";
       sess.validationState = "expired";
       sess.validationCandidate = undefined;
-      void sess.validationCleanup?.();
+      void this.releaseCookieValidationResources(sess);
     }
     return { status: sess.validationState ?? sess.status, challengeUrl: sess.challengeUrl, result: sess.validationResult };
   }
@@ -254,8 +298,8 @@ export class ChallengeLinkManager {
     sess.validationState = "cancelled";
     sess.validationCandidate = undefined;
     if (sess.validationExpiryTimer) clearTimeout(sess.validationExpiryTimer);
-    await sess.validationCleanup?.();
     this.consumedJtis.add(jti);
+    await this.releaseCookieValidationResources(sess);
     return true;
   }
 
@@ -273,6 +317,12 @@ export class ChallengeLinkManager {
   }
 
   getPublicChallengeInfo(token: string): PublicChallengeInfo | null {
+    const info = this.readPublicChallengeInfo(token);
+    if (!info) return null;
+    return this.cookieValidationSession(token) ? { ...info, purpose: "cookie_validation" } : info;
+  }
+
+  private readPublicChallengeInfo(token: string): PublicChallengeInfo | null {
     const claims = verifyChallengeToken(token);
     if (!claims) return null;
     const sess = this.sessions.get(claims.jti);
