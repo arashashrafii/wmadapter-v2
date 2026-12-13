@@ -1,3 +1,4 @@
+import { HttpError } from "../validation";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -1295,8 +1296,7 @@ export class PlaywrightDriver implements BrowserDriver {
       return this.fallback.checkHealth(cfg);
     }
 
-    // Free the warm profile so this one-off context can own it.
-    await this.closeSession(cfg.profileDir).catch(() => {});
+    await this.prepareProfileMaintenance(cfg.profileDir);
     try {
       if (!fs.existsSync(cfg.profileDir)) {
         fs.mkdirSync(cfg.profileDir, { recursive: true, mode: 0o700 });
@@ -1456,8 +1456,7 @@ export class PlaywrightDriver implements BrowserDriver {
       return this.fallback.discoverModels(cfg);
     }
 
-    // Free the warm profile so this one-off context can own it.
-    await this.closeSession(cfg.profileDir).catch(() => {});
+    await this.prepareProfileMaintenance(cfg.profileDir);
     try {
       if (!fs.existsSync(cfg.profileDir)) {
         fs.mkdirSync(cfg.profileDir, { recursive: true, mode: 0o700 });
@@ -1559,8 +1558,7 @@ export class PlaywrightDriver implements BrowserDriver {
     const pw = await this.loadPlaywright();
     if (!pw) return this.fallback.extractInteractiveSnapshot(cfg);
 
-    // Free the warm profile so this one-off context can own it.
-    await this.closeSession(cfg.profileDir).catch(() => {});
+    await this.prepareProfileMaintenance(cfg.profileDir);
     try {
       if (!fs.existsSync(cfg.profileDir)) {
         fs.mkdirSync(cfg.profileDir, { recursive: true, mode: 0o700 });
@@ -1608,8 +1606,7 @@ export class PlaywrightDriver implements BrowserDriver {
       return this.fallback.verifySelectors(cfg, selectors, snapshotHint);
     }
 
-    // Free the warm profile so this one-off context can own it.
-    await this.closeSession(cfg.profileDir).catch(() => {});
+    await this.prepareProfileMaintenance(cfg.profileDir);
     try {
       if (!fs.existsSync(cfg.profileDir)) {
         fs.mkdirSync(cfg.profileDir, { recursive: true, mode: 0o700 });
@@ -1697,6 +1694,13 @@ export class PlaywrightDriver implements BrowserDriver {
     return this.queueProfileOperation(cfg.profileDir, () =>
       this.runChatTurn(cfg, model, messages, structuredOutput, requireLive, keepTab, options),
     );
+  }
+
+  private async prepareProfileMaintenance(profileDir: string): Promise<void> {
+    if (this.sessions.get(profileDir)?.conversationPages.size) {
+      throw new HttpError(409, "This profile has active conversations. Close their tabs or wait for idle cleanup.");
+    }
+    await this.closeSession(profileDir);
   }
 
   private async queueProfileOperation<T>(profileDir: string, run: () => Promise<T>): Promise<T> {
@@ -1968,13 +1972,19 @@ export class PlaywrightDriver implements BrowserDriver {
     cfg: StoredWebProviderConfig,
     onFrame: (frame: BrowserFrameEvent) => void,
   ): Promise<InteractiveBrowserSession> {
+    return this.queueProfileOperation(cfg.profileDir, () => this.openInteractiveStreamOnProfile(cfg, onFrame));
+  }
+
+  private async openInteractiveStreamOnProfile(
+    cfg: StoredWebProviderConfig,
+    onFrame: (frame: BrowserFrameEvent) => void,
+  ): Promise<InteractiveBrowserSession> {
     const pw = await this.loadPlaywright();
     if (!pw) {
       throw new Error("Playwright is unavailable for live sign-in.");
     }
 
-    // Free the warm profile so this one-off context can own it.
-    await this.closeSession(cfg.profileDir).catch(() => {});
+    await this.prepareProfileMaintenance(cfg.profileDir);
     let closeContext: (() => Promise<void>) | undefined;
     try {
       if (!fs.existsSync(cfg.profileDir)) {

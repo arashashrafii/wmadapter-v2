@@ -324,6 +324,33 @@ test(
       const b = pages.get("fixture-b")!;
       assert.notEqual(a, b);
       assert.equal(pageLoads, 3);
+      const busy = { statusCode: 409, message: /active conversations/i };
+      for (const maintain of [
+        () => driver.checkHealth(provider as never),
+        () => driver.discoverModels(provider as never),
+        () => driver.extractInteractiveSnapshot(provider as never),
+        () => driver.verifySelectors(provider as never, provider.selectorProfile.selectors),
+        () => driver.openInteractiveStream(provider as never, () => {}),
+      ]) {
+        await assert.rejects(maintain, busy);
+      }
+
+      // Preserve the old #22 branch's cross-profile isolation case using local health checks.
+      const qwenProvider = {
+        ...provider,
+        id: "qwen_web" as const,
+        name: "Qwen Web",
+        loginUrl: `${origin}/qwen`,
+        profileDir: path.join(tmpRoot, "qwen-profile"),
+        selectorProfile: createDefaultSelectorProfile("qwen_web"),
+        encryptedStorageState: "",
+      };
+      assert.equal((await driver.checkHealth(qwenProvider as never)).ok, true);
+      assert.equal(a.isClosed(), false);
+      assert.equal(b.isClosed(), false);
+      assert.equal(pages.get("fixture-a"), a);
+      assert.equal(pages.get("fixture-b"), b);
+
       await a.close();
       await run("fixture-b");
       assert.equal(pages.get("fixture-b"), b);

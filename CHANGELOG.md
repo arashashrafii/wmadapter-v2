@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 ### Fixed
 - Chat requests with an explicit conversation ID use separate browser tabs per conversation.
+- Profile maintenance returns HTTP 409 while conversation tabs are active, so maintenance cannot close them.
 
 - Browser idle cleanup and shutdown wait for queued chat, health, discovery, and selector operations.
 
