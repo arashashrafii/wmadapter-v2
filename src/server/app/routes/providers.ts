@@ -693,7 +693,11 @@ export function registerProviderRoutes(app: Express, ctx: AppContext): void {
       const result = await gatewayRouter.discovery.discoverForProvider(providerId);
       res.json({ ok: true, ...result });
     } catch (err) {
-      throw new HttpError(404, err instanceof Error ? err.message : `Discovery failed for ${providerId}`);
+      if (err instanceof HttpError) throw err;
+      const message = err instanceof Error ? err.message : `Discovery failed for ${providerId}`;
+      const challengeType = (err as { challengeType?: string } | null)?.challengeType;
+      const status = challengeType === "login_wall" ? 409 : /unknown provider/i.test(message) ? 404 : 502;
+      throw new HttpError(status, message);
     }
   });
 

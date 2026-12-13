@@ -58,6 +58,13 @@ export interface DiscoveredModelCandidate {
   id: string;
   displayName: string;
   capabilities: ModelCapability[];
+  /**
+   * Where this candidate came from: "live" was observed on a provider page
+   * during this discovery, "default" is the configured/simulated baseline
+   * catalog, and "cached" is a previously persisted catalog row (assigned by
+   * the discovery service, never by a driver).
+   */
+  source?: "live" | "default" | "cached";
 }
 
 export type BrowserDriverMode = "playwright" | "simulated";
@@ -202,7 +209,7 @@ export class SimulatedBrowserDriver implements BrowserDriver {
   async discoverModels(cfg: StoredWebProviderConfig): Promise<DiscoveredModelCandidate[]> {
     await new Promise((r) => setTimeout(r, 90));
     if (cfg.id === "deepseek_web") {
-      return [
+      return ([
         {
           id: "deepseek-chat",
           displayName: "DeepSeek V3 Chat (Web)",
@@ -214,10 +221,10 @@ export class SimulatedBrowserDriver implements BrowserDriver {
           capabilities: ["reasoning", "coding"],
         },
         { id: "deepseek-v3.2-coder", displayName: "DeepSeek V3.2 Coder (Web)", capabilities: ["coding"] },
-      ];
+      ] as DiscoveredModelCandidate[]).map((m) => ({ ...m, source: "default" as const }));
     }
     if (cfg.id === "qwen_web") {
-      return [
+      return ([
         { id: "qwen-chat", displayName: "Qwen Chat (Web)", capabilities: ["coding", "research", "fast"] },
         {
           id: "qwen3.8-max",
@@ -236,10 +243,10 @@ export class SimulatedBrowserDriver implements BrowserDriver {
           capabilities: ["vision", "fast", "research"],
         },
         { id: "qwen-image-3.0", displayName: "Qwen Image 3.0 (Web)", capabilities: ["image_gen"] },
-      ];
+      ] as DiscoveredModelCandidate[]).map((m) => ({ ...m, source: "default" as const }));
     }
     if (cfg.id === "z_ai_web") {
-      return [
+      return ([
         {
           id: "glm-5.3",
           displayName: "GLM-5.3 (Z.ai Web)",
@@ -247,9 +254,9 @@ export class SimulatedBrowserDriver implements BrowserDriver {
         },
         { id: "glm-5.3-flash", displayName: "GLM-5.3 Flash (Z.ai Web)", capabilities: ["fast", "coding"] },
         { id: "glm-5.2", displayName: "GLM-5.2 (Z.ai Web)", capabilities: ["coding", "research"] },
-      ];
+      ] as DiscoveredModelCandidate[]).map((m) => ({ ...m, source: "default" as const }));
     }
-    return AI_STUDIO_WEB_PLAYGROUND_MODELS;
+    return AI_STUDIO_WEB_PLAYGROUND_MODELS.map((m) => ({ ...m, source: "default" as const }));
   }
 
   async extractInteractiveSnapshot(cfg: StoredWebProviderConfig): Promise<CompactDomSnapshot> {
@@ -1511,10 +1518,128 @@ export class PlaywrightDriver implements BrowserDriver {
     return this.queueProfileOperation(cfg.profileDir, () => this.discoverModelsOnProfile(cfg));
   }
 
+  /**
+   * A warm session discovery may inspect in place: it must match the current
+   * config fingerprint, its page must be open and ready, and it must not own
+   * conversation tabs (those stay protected by profile maintenance). Callers
+   * already hold the per-profile queue slot, so no chat turn runs meanwhile.
+   */
+  private eligibleWarmSession(cfg: StoredWebProviderConfig) {
+    const session = this.sessions.get(cfg.profileDir);
+    if (!session || session.conversationPages.size > 0 || !session.ready) return undefined;
+    const fingerprint = JSON.stringify([cfg.encryptedStorageState, cfg.loginUrl, cfg.proxy]);
+    if (session.fingerprint !== fingerprint) return undefined;
+    if ((session.page as { isClosed?: () => boolean }).isClosed?.()) return undefined;
+    return session;
+  }
+
+  private async collectDomModelIds(
+    page: { evaluate: <T>(fn: (providerId: string) => T, arg: string) => Promise<T> },
+    providerId: string,
+  ): Promise<string[]> {
+    return page.evaluate((pid: string) => {
+      const collected = new Set<string>();
+      const selectors =
+        pid === "deepseek_web"
+          ? ["[data-model-id]", '[class*="model"]', "button"]
+          : pid === "qwen_web"
+            ? ["[data-model]", '[class*="model-selector"] *', "button"]
+            : pid === "z_ai_web"
+              ? ["[data-model-id]", '[class*="model-select"] *', "button"]
+              : [
+                  "ms-model-selector button",
+                  '[data-test-id*="model"]',
+                  "mat-option",
+                  "[data-model-id]",
+                  '[aria-label*="Gemini"]',
+                ];
+      for (const sel of selectors) {
+        for (const el of Array.from(document.querySelectorAll(sel))) {
+          const attr = el.getAttribute("data-model-id") || el.getAttribute("data-model") || "";
+          const txt = (el.textContent || "").trim();
+          const candidate = attr || txt;
+          if (candidate && candidate.length < 48 && /deepseek|qwen|gemini|glm/i.test(candidate)) {
+            collected.add(candidate.toLowerCase().replace(/\s+/g, "-"));
+          }
+        }
+      }
+      return Array.from(collected);
+    }, providerId);
+  }
+
+  private mergeDiscoveredModels(
+    cfg: StoredWebProviderConfig,
+    baseFallback: DiscoveredModelCandidate[],
+    domModels: string[],
+  ): DiscoveredModelCandidate[] {
+    const merged = new Map<string, DiscoveredModelCandidate>();
+    for (const m of baseFallback) merged.set(m.id, { ...m, source: m.source ?? "default" });
+    for (const rawId of domModels) {
+      const existing = merged.get(rawId);
+      if (existing) {
+        merged.set(rawId, { ...existing, source: "live" });
+      } else {
+        const lower = rawId.toLowerCase();
+        const caps: ModelCapability[] = [];
+        if (lower.includes("image")) caps.push("image_gen");
+        else {
+          if (
+            lower.includes("reason") ||
+            lower.includes("r1") ||
+            lower.includes("pro") ||
+            lower.includes("hydrogen")
+          ) {
+            caps.push("reasoning");
+          }
+          if (
+            lower.includes("vl") ||
+            lower.includes("omni") ||
+            lower.includes("vision") ||
+            cfg.id === "ai_studio_web"
+          ) {
+            caps.push("vision");
+          }
+          if (lower.includes("flash") || lower.includes("lite")) caps.push("fast");
+          caps.push("coding", "research");
+        }
+        merged.set(rawId, { id: rawId, displayName: `${rawId} (${cfg.name})`, capabilities: caps, source: "live" });
+      }
+    }
+    return Array.from(merged.values());
+  }
+
+  private async defaultCatalog(cfg: StoredWebProviderConfig): Promise<DiscoveredModelCandidate[]> {
+    const models = await this.fallback.discoverModels(cfg);
+    return models.map((model) => ({ ...model, source: model.source ?? "default" as const }));
+  }
+
   private async discoverModelsOnProfile(cfg: StoredWebProviderConfig): Promise<DiscoveredModelCandidate[]> {
     const pw = await this.loadPlaywright();
     if (!pw) {
-      return this.fallback.discoverModels(cfg);
+      return this.defaultCatalog(cfg);
+    }
+
+    // Eligible warm session: inspect its active page in place. Discovery
+    // already owns the per-profile queue slot, so no chat turn is running;
+    // reading the DOM neither closes the context nor navigates the page.
+    const warm = this.eligibleWarmSession(cfg);
+    if (warm) {
+      if (await pageLooksLikeLoginWall(warm.page, cfg.id)) {
+        throw this.challengeError(`Provider login required for model discovery: ${cfg.name}`, "login_wall");
+      }
+      let observed: string[];
+      try {
+        observed = await this.collectDomModelIds(warm.page, cfg.id);
+      } catch (error) {
+        throw new Error(
+          `Model discovery page evaluation failed for ${cfg.name}: ${error instanceof Error ? error.message : "page evaluation error"}`,
+        );
+      }
+      this.touchSession(cfg.profileDir, warm);
+      if (observed.length > 0) {
+        return this.mergeDiscoveredModels(cfg, await this.fallback.discoverModels(cfg), observed);
+      }
+      return this.defaultCatalog(cfg);
     }
 
     await this.prepareProfileMaintenance(cfg.profileDir);
@@ -1536,76 +1661,24 @@ export class PlaywrightDriver implements BrowserDriver {
           evaluate: <T>(fn: (providerId: string) => T, arg: string) => Promise<T>;
         };
         await page.goto(cfg.loginUrl, { waitUntil: "domcontentloaded", timeout: 20_000 });
-        const domModels = await page.evaluate((pid: string) => {
-          const collected = new Set<string>();
-          const selectors =
-            pid === "deepseek_web"
-              ? ["[data-model-id]", '[class*="model"]', "button"]
-              : pid === "qwen_web"
-                ? ["[data-model]", '[class*="model-selector"] *', "button"]
-                : pid === "z_ai_web"
-                  ? ["[data-model-id]", '[class*="model-select"] *', "button"]
-                  : [
-                      "ms-model-selector button",
-                      '[data-test-id*="model"]',
-                      "mat-option",
-                      "[data-model-id]",
-                      '[aria-label*="Gemini"]',
-                    ];
-          for (const sel of selectors) {
-            for (const el of Array.from(document.querySelectorAll(sel))) {
-              const attr = el.getAttribute("data-model-id") || el.getAttribute("data-model") || "";
-              const txt = (el.textContent || "").trim();
-              const candidate = attr || txt;
-              if (candidate && candidate.length < 48 && /deepseek|qwen|gemini|glm/i.test(candidate)) {
-                collected.add(candidate.toLowerCase().replace(/\s+/g, "-"));
-              }
-            }
-          }
-          return Array.from(collected);
-        }, cfg.id);
+        if (await pageLooksLikeLoginWall(page as unknown as PlaywrightLikePage, cfg.id)) {
+          throw this.challengeError(`Provider login required for model discovery: ${cfg.name}`, "login_wall");
+        }
+        const domModels = await this.collectDomModelIds(page, cfg.id);
 
         if (domModels.length > 0) {
-          const baseFallback = await this.fallback.discoverModels(cfg);
-          const merged = new Map<string, DiscoveredModelCandidate>();
-          for (const m of baseFallback) merged.set(m.id, m);
-          for (const rawId of domModels) {
-            if (!merged.has(rawId)) {
-              const lower = rawId.toLowerCase();
-              const caps: ModelCapability[] = [];
-              if (lower.includes("image")) caps.push("image_gen");
-              else {
-                if (
-                  lower.includes("reason") ||
-                  lower.includes("r1") ||
-                  lower.includes("pro") ||
-                  lower.includes("hydrogen")
-                ) {
-                  caps.push("reasoning");
-                }
-                if (
-                  lower.includes("vl") ||
-                  lower.includes("omni") ||
-                  lower.includes("vision") ||
-                  cfg.id === "ai_studio_web"
-                ) {
-                  caps.push("vision");
-                }
-                if (lower.includes("flash") || lower.includes("lite")) caps.push("fast");
-                caps.push("coding", "research");
-              }
-              merged.set(rawId, { id: rawId, displayName: `${rawId} (${cfg.name})`, capabilities: caps });
-            }
-          }
-          return Array.from(merged.values());
+          return this.mergeDiscoveredModels(cfg, await this.fallback.discoverModels(cfg), domModels);
         }
       } finally {
         await context.close();
       }
-    } catch {
-      // Fall through cleanly to simulated baseline if Chromium fails
+    } catch (error) {
+      if ((error as { challengeType?: string } | null)?.challengeType) throw error;
+      throw new Error(
+        `Model discovery failed for ${cfg.name}: ${error instanceof Error ? error.message : "browser error"}`,
+      );
     }
-    return this.fallback.discoverModels(cfg);
+    return this.defaultCatalog(cfg);
   }
 
   async extractInteractiveSnapshot(cfg: StoredWebProviderConfig): Promise<CompactDomSnapshot> {

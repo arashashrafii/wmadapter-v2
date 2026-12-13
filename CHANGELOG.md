@@ -14,6 +14,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Browser idle cleanup and shutdown wait for queued chat, health, discovery, and selector operations.
 
+- Model discovery on a profile with an eligible warm session now reads the
+  active page in place — without closing the context or navigating — instead
+  of tearing the warm session down for a one-off context. Discovery still
+  waits for the operation ahead of it on the same profile, a failed discovery
+  (login wall, page evaluation, or browser launch) releases the queue slot so
+  a retry can run, and those failures are reported (`409`/`502`) instead of
+  silently falling back to the default catalog. Discovery responses now carry
+  an `observation` (`live`, `live+default`, `cached`, or `default`, shown in
+  the admin UI) distinguishing live observations from the cached catalog and
+  the configured defaults; only live observations stamp `lastDiscoveredAt`.
+
 - Remote browser previews show an initial image when reconnecting to an unchanged tab that has not sent a fresh frame.
 
 - Remote sign-in now maps pointer movement and release to the displayed image area, excluding the canvas border and clipping to the viewport.
