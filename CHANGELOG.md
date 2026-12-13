@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Remote browser previews show an initial image when reconnecting to an unchanged tab that has not sent a fresh frame.
+
 - Remote sign-in now maps pointer movement and release to the displayed image area, excluding the canvas border and clipping to the viewport.
 
 - The remote sign-in viewport forwards manual drag gestures. The test server runs Chromium headless by default, matching VPS operation.

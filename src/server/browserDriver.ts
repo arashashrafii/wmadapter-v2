@@ -1975,10 +1975,10 @@ export class PlaywrightDriver implements BrowserDriver {
         viewportSize(): { width: number; height: number } | null;
       }).viewportSize();
       const cdp = await context.newCDPSession(page);
-      cdp.on("Page.screencastFrame", async (payload) => {
-        const sessionId = payload.sessionId as number;
-        const data = String(payload.data ?? "");
+      let frameSent = false;
+      const publishFrame = async (data: string) => {
         const title = await page.title().catch(() => cfg.name);
+        frameSent = true;
         onFrame({
           type: "frame",
           driverMode: "playwright",
@@ -1990,6 +1990,10 @@ export class PlaywrightDriver implements BrowserDriver {
           title,
           challengeCleared: false,
         });
+      };
+      cdp.on("Page.screencastFrame", async (payload) => {
+        const sessionId = payload.sessionId as number;
+        await publishFrame(String(payload.data ?? ""));
         await cdp.send("Page.screencastFrameAck", { sessionId }).catch(() => {});
       });
 
@@ -2007,6 +2011,15 @@ export class PlaywrightDriver implements BrowserDriver {
       } catch {
         initialNavigationMessage =
           "The provider page could not finish loading. Check the connection and try Go again.";
+      }
+
+      // An existing, unchanged tab may not emit a new screencast frame after reconnect.
+      if (!frameSent) {
+        const snapshot: unknown = await cdp.send("Page.captureScreenshot", {
+          format: "jpeg", quality: 65,
+        }).catch(() => undefined);
+        const data = (snapshot as { data?: string } | undefined)?.data;
+        if (data && !frameSent) await publishFrame(data);
       }
 
       return {
