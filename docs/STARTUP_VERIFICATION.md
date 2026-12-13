@@ -48,8 +48,9 @@ model: auto
 reply: [Z.ai Web Chat · glm-5.3-flash · Sandbox Sim] Response for: "What is 17*3?"
 ```
 
-Before real use, confirm that `/health` shows `"driverMode":"playwright"`.
-`/ready` alone does not prove that a real provider can answer.
+For a web provider, check that `/health` reports `"driverMode":"playwright"`
+and verify a request to the intended model. For an official API provider,
+verify a request to an explicit model using a configured key.
 
 ## Secrets
 
