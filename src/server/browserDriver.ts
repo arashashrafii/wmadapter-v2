@@ -523,6 +523,8 @@ export class PlaywrightDriver implements BrowserDriver {
     }
   >();
 
+  private shutdownTask?: Promise<void>;
+
   private sessionIdleMs(): number {
     const raw = Number(process.env.WMADAPTER_SESSION_IDLE_MS ?? "");
     return Number.isFinite(raw) && raw > 0 ? raw : 5 * 60_000;
@@ -536,7 +538,12 @@ export class PlaywrightDriver implements BrowserDriver {
     if (session.idleTimer) clearTimeout(session.idleTimer);
     session.idleTimer = setTimeout(() => {
       const current = this.sessions.get(profileDir);
-      if (current && current.lastUsedMs === session.lastUsedMs) void this.closeSession(profileDir);
+      if (current !== session || this.shutdownTask) return;
+      if (this.chatTurns.has(profileDir)) {
+        this.touchSession(profileDir, session);
+        return;
+      }
+      void this.queueProfileOperation(profileDir, () => this.closeSession(profileDir)).catch(() => {});
     }, this.sessionIdleMs());
     session.idleTimer.unref?.();
   }
@@ -551,9 +558,15 @@ export class PlaywrightDriver implements BrowserDriver {
   }
 
   /** Closes every warm session (graceful shutdown / tests). */
-  async shutdown(): Promise<void> {
-    const dirs = [...this.sessions.keys()];
-    await Promise.all(dirs.map((dir) => this.closeSession(dir)));
+  shutdown(): Promise<void> {
+    return this.shutdownTask ??= this.drainSessions().finally(() => {
+      this.shutdownTask = undefined;
+    });
+  }
+
+  private async drainSessions(): Promise<void> {
+    await Promise.allSettled(this.chatTurns.values());
+    await Promise.all([...this.sessions.keys()].map((dir) => this.closeSession(dir)));
   }
 
   private async loadPlaywright(): Promise<{
@@ -1267,6 +1280,10 @@ export class PlaywrightDriver implements BrowserDriver {
   }
 
   async checkHealth(cfg: StoredWebProviderConfig): Promise<BrowserHealthResult> {
+    return this.queueProfileOperation(cfg.profileDir, () => this.checkHealthOnProfile(cfg));
+  }
+
+  private async checkHealthOnProfile(cfg: StoredWebProviderConfig): Promise<BrowserHealthResult> {
     const start = Date.now();
     const pw = await this.loadPlaywright();
     if (!pw) {
@@ -1425,6 +1442,10 @@ export class PlaywrightDriver implements BrowserDriver {
   }
 
   async discoverModels(cfg: StoredWebProviderConfig): Promise<DiscoveredModelCandidate[]> {
+    return this.queueProfileOperation(cfg.profileDir, () => this.discoverModelsOnProfile(cfg));
+  }
+
+  private async discoverModelsOnProfile(cfg: StoredWebProviderConfig): Promise<DiscoveredModelCandidate[]> {
     const pw = await this.loadPlaywright();
     if (!pw) {
       return this.fallback.discoverModels(cfg);
@@ -1526,6 +1547,10 @@ export class PlaywrightDriver implements BrowserDriver {
   }
 
   async extractInteractiveSnapshot(cfg: StoredWebProviderConfig): Promise<CompactDomSnapshot> {
+    return this.queueProfileOperation(cfg.profileDir, () => this.extractInteractiveSnapshotOnProfile(cfg));
+  }
+
+  private async extractInteractiveSnapshotOnProfile(cfg: StoredWebProviderConfig): Promise<CompactDomSnapshot> {
     const pw = await this.loadPlaywright();
     if (!pw) return this.fallback.extractInteractiveSnapshot(cfg);
 
@@ -1561,6 +1586,14 @@ export class PlaywrightDriver implements BrowserDriver {
   }
 
   async verifySelectors(
+    cfg: StoredWebProviderConfig,
+    selectors: Record<SelectorSlotKey, string[]>,
+    snapshotHint?: CompactDomSnapshot,
+  ): Promise<SelectorVerificationSummary[]> {
+    return this.queueProfileOperation(cfg.profileDir, () => this.verifySelectorsOnProfile(cfg, selectors, snapshotHint));
+  }
+
+  private async verifySelectorsOnProfile(
     cfg: StoredWebProviderConfig,
     selectors: Record<SelectorSlotKey, string[]>,
     snapshotHint?: CompactDomSnapshot,
@@ -1656,15 +1689,20 @@ export class PlaywrightDriver implements BrowserDriver {
   ): Promise<ProviderResult> {
     this.lastDomDrift = null;
     this.failedChallenge = null;
-    const previous = this.chatTurns.get(cfg.profileDir) ?? Promise.resolve();
-    const turn = previous
-      .catch(() => {})
-      .then(() => this.runChatTurn(cfg, model, messages, structuredOutput, requireLive, keepTab, options));
-    this.chatTurns.set(cfg.profileDir, turn);
+    return this.queueProfileOperation(cfg.profileDir, () =>
+      this.runChatTurn(cfg, model, messages, structuredOutput, requireLive, keepTab, options),
+    );
+  }
+
+  private async queueProfileOperation<T>(profileDir: string, run: () => Promise<T>): Promise<T> {
+    if (this.shutdownTask) throw new Error("Browser driver is shutting down.");
+    const previous = this.chatTurns.get(profileDir) ?? Promise.resolve();
+    const turn = previous.catch(() => {}).then(run);
+    this.chatTurns.set(profileDir, turn);
     try {
       return await turn;
     } finally {
-      if (this.chatTurns.get(cfg.profileDir) === turn) this.chatTurns.delete(cfg.profileDir);
+      if (this.chatTurns.get(profileDir) === turn) this.chatTurns.delete(profileDir);
     }
   }
 

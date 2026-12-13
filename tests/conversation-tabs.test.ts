@@ -32,3 +32,28 @@ test("conversation tabs isolate parallel work and drain admitted operations", as
   await Promise.all([work, shutdown]);
   assert.equal(b.closed, true);
 });
+
+test("driver shutdown waits for admitted profile work and rejects new work", async () => {
+  const { PlaywrightDriver } = await import("../src/server/browserDriver");
+  const driver = new PlaywrightDriver();
+  const internals = driver as unknown as {
+    queueProfileOperation<T>(profile: string, run: () => Promise<T>): Promise<T>;
+  };
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const completed: number[] = [];
+  const first = internals.queueProfileOperation("local", async () => {
+    await gate;
+    completed.push(1);
+  });
+  const second = internals.queueProfileOperation("local", async () => {
+    completed.push(2);
+  });
+  const shutdown = driver.shutdown();
+  assert.equal(driver.shutdown(), shutdown);
+  await assert.rejects(internals.queueProfileOperation("local", async () => {}), /shutting down/);
+  assert.deepEqual(completed, []);
+  release();
+  await Promise.all([first, second, shutdown]);
+  assert.deepEqual(completed, [1, 2]);
+});
