@@ -293,6 +293,8 @@ test(
         [{ role: "user", content: "Reply with OK" }],
         null,
         true,
+        false,
+        { conversationId: "fixture-a" },
       );
       assert.equal(reply.content, "OK");
       const second = await driver.infer(
@@ -301,11 +303,32 @@ test(
         [{ role: "user", content: "Second turn" }],
         null,
         true,
+        false,
+        { conversationId: "fixture-a" },
       );
       assert.equal(second.content, "OK");
       // One load for checkHealth, one for the first turn; the second turn must
       // reuse the warm page instead of opening a new Chromium/chat.
       assert.equal(pageLoads, 2, `expected warm session reuse, saw ${pageLoads} page loads`);
+
+      const run = (conversationId: string) => driver.infer(
+        provider as never, "deepseek-chat", [{ role: "user", content: "Fixture turn" }],
+        null, true, false, { conversationId },
+      );
+      await Promise.all([run("fixture-a"), run("fixture-b")]);
+      const { sessions } = driver as unknown as {
+        sessions: Map<string, { conversationPages: Map<string, { close(): Promise<void>; isClosed(): boolean }> }>;
+      };
+      const pages = sessions.get(provider.profileDir)!.conversationPages;
+      const a = pages.get("fixture-a")!;
+      const b = pages.get("fixture-b")!;
+      assert.notEqual(a, b);
+      assert.equal(pageLoads, 3);
+      await a.close();
+      await run("fixture-b");
+      assert.equal(pages.get("fixture-b"), b);
+      assert.equal(b.isClosed(), false);
+      assert.equal(pageLoads, 3);
 
       // UI submission alone is not acceptance evidence. The server receives
       // one request but deliberately never responds; there must be no second

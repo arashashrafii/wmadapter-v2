@@ -108,7 +108,7 @@ export interface BrowserDriver {
     structuredOutput: StructuredOutputSpec | null,
     requireLive?: boolean,
     keepTab?: boolean,
-    options?: { promptText?: string },
+    options?: { promptText?: string; conversationId?: string },
   ): Promise<ProviderResult>;
   generateImage(cfg: StoredWebProviderConfig, prompt: string): Promise<{ buffer: Buffer; mimeType: string }>;
   openInteractiveStream(
@@ -482,6 +482,12 @@ export class SimulatedBrowserDriver implements BrowserDriver {
  * builds or sandboxes lacking native browser binaries. Supports persistent contexts,
  * HTTP/SOCKS5 proxies, CDP Page.screencast streaming, and challenge detection.
  */
+type SessionPage = PlaywrightLikePage & {
+  goto(url: string, options?: Record<string, unknown>): Promise<{ status(): number } | null>;
+  isClosed?(): boolean;
+  on?(event: "close", listener: () => void): void;
+};
+
 export class PlaywrightDriver implements BrowserDriver {
   readonly mode: BrowserDriverMode = "playwright";
   /**
@@ -513,9 +519,8 @@ export class PlaywrightDriver implements BrowserDriver {
     string,
     {
       context: Record<string, unknown> & { close(): Promise<void> };
-      page: PlaywrightLikePage & {
-        goto: (url: string, opts?: Record<string, unknown>) => Promise<{ status(): number } | null>;
-      };
+      page: SessionPage;
+      conversationPages: Map<string, SessionPage>;
       fingerprint: string;
       ready: boolean;
       lastUsedMs: number;
@@ -1685,7 +1690,7 @@ export class PlaywrightDriver implements BrowserDriver {
     structuredOutput: StructuredOutputSpec | null,
     requireLive = false,
     keepTab = false,
-    options: { promptText?: string } = {},
+    options: { promptText?: string; conversationId?: string } = {},
   ): Promise<ProviderResult> {
     this.lastDomDrift = null;
     this.failedChallenge = null;
@@ -1713,7 +1718,7 @@ export class PlaywrightDriver implements BrowserDriver {
     structuredOutput: StructuredOutputSpec | null,
     requireLive = false,
     keepTab = false,
-    options: { promptText?: string } = {},
+    options: { promptText?: string; conversationId?: string } = {},
   ): Promise<ProviderResult> {
     const pw = await this.loadPlaywright();
     if (!pw) {
@@ -1731,7 +1736,7 @@ export class PlaywrightDriver implements BrowserDriver {
         await this.closeSession(profileDir);
         session = undefined;
       }
-      if (session) {
+      if (session && !options.conversationId && session.conversationPages.size === 0) {
         const closed = (session.page as unknown as { isClosed?: () => boolean }).isClosed?.() ?? false;
         if (closed) {
           await this.closeSession(profileDir);
@@ -1759,6 +1764,7 @@ export class PlaywrightDriver implements BrowserDriver {
         session = {
           context,
           page,
+          conversationPages: new Map(),
           fingerprint,
           ready: false,
           lastUsedMs: Date.now(),
@@ -1767,6 +1773,28 @@ export class PlaywrightDriver implements BrowserDriver {
         context.on("close", () => {
           if (this.sessions.get(profileDir)?.context === context) this.sessions.delete(profileDir);
         });
+      }
+      const conversationId = options.conversationId;
+      let page = conversationId ? session.conversationPages.get(conversationId) : session.page;
+      if (!page || page.isClosed?.()) {
+        const context = session.context as typeof session.context & { newPage(): Promise<SessionPage> };
+        page = await context.newPage();
+        if (conversationId) {
+          const pages = session.conversationPages;
+          const ownedPage = page;
+          pages.set(conversationId, page);
+          page.on?.("close", () => {
+            if (pages.get(conversationId) === ownedPage) pages.delete(conversationId);
+          });
+        } else session.page = page;
+      }
+      let sameOrigin = false;
+      try {
+        sameOrigin = new URL(page.url()).origin === providerOrigin;
+      } catch {
+        // A page without a usable URL needs its initial navigation.
+      }
+      if (!session.ready || !sameOrigin) {
         const response = await page.goto(cfg.loginUrl, {
           waitUntil: "domcontentloaded",
           timeout: 25_000,
@@ -1774,28 +1802,8 @@ export class PlaywrightDriver implements BrowserDriver {
         const status = response?.status();
         if (status && status >= 400) throw new Error(`Provider page returned HTTP ${status}.`);
         session.ready = true;
-      } else {
-        // Warm page: stay on the current conversation. Re-navigating to the root
-        // creates a brand-new chat on every turn, which is a strong automation
-        // signal (and loses the model's conversation context).
-        const currentUrl = session.page.url();
-        let sameOrigin = false;
-        try {
-          sameOrigin = new URL(currentUrl).origin === providerOrigin;
-        } catch {
-          sameOrigin = false;
-        }
-        if (!sameOrigin || currentUrl === "about:blank") {
-          const response = await session.page.goto(cfg.loginUrl, {
-            waitUntil: "domcontentloaded",
-            timeout: 25_000,
-          });
-          const status = response?.status();
-          if (status && status >= 400) throw new Error(`Provider page returned HTTP ${status}.`);
-        }
       }
       this.touchSession(profileDir, session);
-      const page = session.page;
 
       try {
         if (cfg.id === "ai_studio_web") {
