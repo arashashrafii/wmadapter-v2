@@ -146,6 +146,10 @@ Use `./install.sh --with-browser` to install Playwright Chromium. To use
 an existing Chrome installation, set `WMADAPTER_BROWSER_EXECUTABLE` to its
 executable path before starting the gateway.
 
+If no browser is found, the gateway runs in simulated mode and returns fake
+replies. Check that `/health` shows `"driverMode":"playwright"` before real use.
+See [startup verification](docs/STARTUP_VERIFICATION.md).
+
 ### Manage from the shell
 
 Run first-time setup using the instructions printed by the installer, then
