@@ -6,6 +6,12 @@ import {
 } from "../crypto";
 import type { BrowserDriverMode } from "../browserDriver";
 import type { StoreRepository } from "../store";
+import {
+  toManualVerificationState,
+  type ManualVerificationPurpose,
+  type ManualVerificationState,
+  type ManualVerificationStatusInfo,
+} from "./manualVerification";
 
 export type ChallengeSessionStatus = "pending" | "resolved" | "expired" | "cancelled";
 
@@ -22,7 +28,11 @@ export interface ChallengeSessionRecord {
   challengeUrl: string;
   path: string;
   waiters: Array<(outcome: "resolved" | "timeout" | "cancelled") => void>;
-  purpose?: "cookie_validation";
+  purpose?: ManualVerificationPurpose;
+  /** Generic (#24) diagnostics outcome, recorded once by the resuming continuation. */
+  manualVerificationResult?: string;
+  manualVerificationError?: string;
+  manualVerificationResumeClaimed?: boolean;
   validationCandidate?: string;
   validationProfileDir?: string;
   validationResult?: string;
@@ -42,15 +52,27 @@ export interface PublicChallengeInfo {
   expiresInSeconds: number;
   pinRequired: boolean;
   status: ChallengeSessionStatus;
-  purpose?: "cookie_validation";
+  /** User-facing #24 state: waiting | resolved | expired | cancelled. */
+  state: ManualVerificationState;
+  /** Session jti; doubles as the admin attempt id for status/cancel calls. */
+  attemptId: string;
+  purpose?: ManualVerificationPurpose;
 }
 
 export class ChallengeHoldExpiredError extends Error {
   readonly challengeUrl: string;
   readonly providerId: string;
   readonly httpStatus: 429 | 503;
+  /** How a streaming hold ended without resolution (undefined for non-streaming). */
+  readonly holdOutcome?: "timeout" | "cancelled";
 
-  constructor(providerId: string, challengeUrl: string, httpStatus: 429 | 503, message?: string) {
+  constructor(
+    providerId: string,
+    challengeUrl: string,
+    httpStatus: 429 | 503,
+    message?: string,
+    holdOutcome?: "timeout" | "cancelled",
+  ) {
     super(
       message ??
         `[WMAdapter] Human verification required on ${providerId}. Open ${challengeUrl} to solve and resume.`,
@@ -59,6 +81,7 @@ export class ChallengeHoldExpiredError extends Error {
     this.providerId = providerId;
     this.challengeUrl = challengeUrl;
     this.httpStatus = httpStatus;
+    this.holdOutcome = holdOutcome;
   }
 }
 
@@ -107,7 +130,7 @@ export class ChallengeLinkManager {
     driverMode: BrowserDriverMode;
     originBaseUrl?: string;
     ttlSeconds?: number;
-    purpose?: "cookie_validation";
+    purpose?: ManualVerificationPurpose;
     validationCandidate?: string;
     validationProfileDir?: string;
   }): {
@@ -319,7 +342,9 @@ export class ChallengeLinkManager {
   getPublicChallengeInfo(token: string): PublicChallengeInfo | null {
     const info = this.readPublicChallengeInfo(token);
     if (!info) return null;
-    return this.cookieValidationSession(token) ? { ...info, purpose: "cookie_validation" } : info;
+    const claims = verifyChallengeToken(token);
+    const purpose = claims ? this.sessions.get(claims.jti)?.purpose : undefined;
+    return purpose ? { ...info, purpose } : info;
   }
 
   private readPublicChallengeInfo(token: string): PublicChallengeInfo | null {
@@ -331,6 +356,7 @@ export class ChallengeLinkManager {
     const now = Date.now();
 
     if (this.consumedJtis.has(claims.jti)) {
+      const status = sess?.status ?? "resolved";
       return {
         providerId: claims.providerId,
         providerName: sess?.providerName ?? claims.providerId,
@@ -338,7 +364,9 @@ export class ChallengeLinkManager {
         driverMode: sess?.driverMode ?? "simulated",
         expiresInSeconds: 0,
         pinRequired,
-        status: sess?.status ?? "resolved",
+        status,
+        state: toManualVerificationState(status),
+        attemptId: claims.jti,
       };
     }
 
@@ -352,6 +380,8 @@ export class ChallengeLinkManager {
         expiresInSeconds: 0,
         pinRequired,
         status: "expired",
+        state: "expired",
+        attemptId: claims.jti,
       };
     }
 
@@ -359,6 +389,7 @@ export class ChallengeLinkManager {
       claims.providerId as keyof ReturnType<StoreRepository["get"]>["webProviders"]
     ];
 
+    const status = sess?.status ?? "pending";
     return {
       providerId: claims.providerId,
       providerName: sess?.providerName ?? wp?.name ?? claims.providerId,
@@ -366,7 +397,9 @@ export class ChallengeLinkManager {
       driverMode: sess?.driverMode ?? "simulated",
       expiresInSeconds,
       pinRequired,
-      status: sess?.status ?? "pending",
+      status,
+      state: toManualVerificationState(status),
+      attemptId: claims.jti,
     };
   }
 
@@ -424,6 +457,7 @@ export class ChallengeLinkManager {
         settled = true;
         if (sess.status === "pending") {
           sess.status = "expired";
+          this.consumedJtis.add(sess.jti);
         }
         resolve("timeout");
       }, Math.max(1000, timeoutMs));
@@ -449,12 +483,93 @@ export class ChallengeLinkManager {
     }
   }
 
+  /* ---------------------------------------------------------------------- */
+  /* Generic manual-verification attempts (#24). Cookie validation keeps   */
+  /* its own lifecycle above; these helpers deliberately refuse that       */
+  /* purpose so #23 cleanup is never bypassed.                              */
+  /* ---------------------------------------------------------------------- */
+
+  private expirePendingSessionIfDue(sess: ChallengeSessionRecord): void {
+    if (sess.status !== "pending" || sess.expiresAtMs > Date.now()) return;
+    sess.status = "expired";
+    this.consumedJtis.add(sess.jti);
+    const waiters = [...sess.waiters];
+    sess.waiters = [];
+    for (const wake of waiters) wake("timeout");
+  }
+
+  private manualVerificationSession(jti: string): ChallengeSessionRecord | null {
+    const sess = this.sessions.get(jti);
+    return sess && sess.purpose !== "cookie_validation" ? sess : null;
+  }
+
+  /** Waiting/resolved/expired/cancelled view for admin polling; null if unknown or cookie-validation. */
+  getManualVerificationStatus(jti: string): ManualVerificationStatusInfo | null {
+    const sess = this.manualVerificationSession(jti);
+    if (!sess) return null;
+    this.expirePendingSessionIfDue(sess);
+    const now = Date.now();
+    return {
+      attemptId: sess.jti,
+      state: toManualVerificationState(sess.status),
+      providerId: sess.providerId,
+      providerName: sess.providerName,
+      challengeType: sess.challengeType,
+      challengeUrl: sess.challengeUrl,
+      expiresAtMs: sess.expiresAtMs,
+      expiresInSeconds: Math.max(0, Math.ceil((sess.expiresAtMs - now) / 1000)),
+      purpose: sess.purpose ?? "chat_stream",
+      result: sess.manualVerificationResult,
+      error: sess.manualVerificationError,
+    };
+  }
+
+  /** Cancels a waiting generic attempt and wakes its holder exactly once. */
+  cancelManualVerification(jti: string): boolean {
+    const sess = this.manualVerificationSession(jti);
+    if (!sess || sess.status !== "pending") return false;
+    this.expirePendingSessionIfDue(sess);
+    if (sess.status !== "pending") return false;
+    sess.status = "cancelled";
+    this.consumedJtis.add(sess.jti);
+    const waiters = [...sess.waiters];
+    sess.waiters = [];
+    for (const wake of waiters) wake("cancelled");
+    return true;
+  }
+
+  /**
+   * The single permitted resume of a resolved generic attempt. Returns true
+   * only for the first caller after resolution; later calls return false.
+   */
+  claimManualVerificationResume(jti: string): boolean {
+    const sess = this.manualVerificationSession(jti);
+    if (!sess || sess.status !== "resolved" || sess.manualVerificationResumeClaimed) return false;
+    sess.manualVerificationResumeClaimed = true;
+    return true;
+  }
+
+  /** Records the resumed operation's outcome once (diagnostics polling reads it). */
+  completeManualVerification(jti: string, outcome: { result?: string; error?: string }): boolean {
+    const sess = this.manualVerificationSession(jti);
+    if (!sess || sess.status !== "resolved") return false;
+    if (sess.manualVerificationResult !== undefined || sess.manualVerificationError !== undefined) return false;
+    sess.manualVerificationResult = outcome.result;
+    sess.manualVerificationError = outcome.error;
+    return true;
+  }
+
   listActiveHolds(): Array<{
     providerId: string;
     providerName: string;
     jobId: string;
     challengeUrl: string;
     expiresInSeconds: number;
+    attemptId: string;
+    state: ManualVerificationState;
+    challengeType: string;
+    purpose?: ManualVerificationPurpose;
+    expiresAtMs: number;
   }> {
     const now = Date.now();
     const out: Array<{
@@ -463,6 +578,11 @@ export class ChallengeLinkManager {
       jobId: string;
       challengeUrl: string;
       expiresInSeconds: number;
+      attemptId: string;
+      state: ManualVerificationState;
+      challengeType: string;
+      purpose?: ManualVerificationPurpose;
+      expiresAtMs: number;
     }> = [];
     for (const s of this.sessions.values()) {
       if (s.status === "pending" && s.expiresAtMs > now) {
@@ -472,6 +592,11 @@ export class ChallengeLinkManager {
           jobId: s.jobId,
           challengeUrl: s.challengeUrl,
           expiresInSeconds: Math.ceil((s.expiresAtMs - now) / 1000),
+          attemptId: s.jti,
+          state: toManualVerificationState(s.status),
+          challengeType: s.challengeType,
+          purpose: s.purpose,
+          expiresAtMs: s.expiresAtMs,
         });
       }
     }

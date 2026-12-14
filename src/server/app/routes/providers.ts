@@ -9,6 +9,7 @@ import { redact } from "../../../security";
 import { HttpError } from "../../../validation";
 import { decryptSecret, encryptSecret, maskSecret } from "../../crypto";
 import { sanitizeSelectorMap } from "../../browser/selectorHealer";
+import { classifyChallengeFailure } from "../../resilience/manualVerification";
 import { ZAI_FREE_MODELS } from "../../providersV2";
 import { InvalidDeepSeekTokenError, normalizeDeepSeekUserToken } from "../../deepseekToken";
 import { PlaywrightDriver } from "../../browserDriver";
@@ -312,8 +313,25 @@ export function registerProviderRoutes(app: Express, ctx: AppContext): void {
       if (WEB_PROVIDER_IDS.includes(providerId as WebProviderId)) {
         const wp = data.webProviders[providerId as WebProviderId];
         const check = await gatewayRouter.getBrowserDriver().checkHealth(wp);
+        let verification: ReturnType<typeof startManualVerificationAttempt> & {
+          challengeType: string;
+        } | undefined;
         if (!check.ok && check.challengeType) {
           resilience.freezeOnChallenge(wp.id, check.challengeType, check.detail);
+          const challengeType = check.challengeType;
+          const attempt = startManualVerificationAttempt({
+            providerId: wp.id,
+            providerName: wp.name,
+            challengeType,
+            originBaseUrl: `${req.protocol}://${req.get("host")}`,
+            jobId: `doctor-${Date.now()}`,
+            rerun: async () => {
+              const again = await gatewayRouter.getBrowserDriver().checkHealth(store.get().webProviders[wp.id]);
+              if (!again.ok) throw new Error(again.detail);
+              return { result: again.detail };
+            },
+          });
+          verification = { ...attempt, challengeType };
         }
         store.appendLog(check.ok ? "info" : "antibot_challenge", wp.id, "doctor_check", check.detail);
         const doctorChecks: Array<{ check: string; status: "pass" | "warn" | "fail"; detail: string }> = [
@@ -348,6 +366,21 @@ export function registerProviderRoutes(app: Express, ctx: AppContext): void {
           ok: check.ok,
           message: check.detail,
           doctorChecks,
+          ...(verification
+            ? {
+                pending: true,
+                verification: {
+                  state: "waiting",
+                  attemptId: verification.attemptId,
+                  challengeUrl: verification.challengeUrl,
+                  challengeType: verification.challengeType,
+                  providerId: wp.id,
+                  providerName: wp.name,
+                  expiresAtMs: verification.expiresAtMs,
+                  expiresInSeconds: verification.expiresInSeconds,
+                },
+              }
+            : {}),
         });
       }
 
@@ -647,6 +680,59 @@ export function registerProviderRoutes(app: Express, ctx: AppContext): void {
 
   const activeProviderChatTests = new Set<WebProviderId>();
 
+  /**
+   * #24: starts a generic manual-verification attempt for an admin diagnostic.
+   * The held operation resumes exactly once after the user completes
+   * verification on the one-time link; expiry/cancel just ends the waiter.
+   * Cookie validation (#23) does not use this helper.
+   */
+  function startManualVerificationAttempt(params: {
+    providerId: WebProviderId;
+    providerName: string;
+    challengeType: string;
+    originBaseUrl: string;
+    jobId: string;
+    rerun: () => Promise<{ result: string }>;
+    onDone?: () => void;
+  }): { attemptId: string; challengeUrl: string; expiresAtMs: number; expiresInSeconds: number } {
+    const links = gatewayRouter.challengeLinks;
+    const holdTimeoutSeconds = store.get().settings.challengeHoldTimeoutSeconds ?? 180;
+    const session = links.createChallengeSession({
+      providerId: params.providerId,
+      providerName: params.providerName,
+      jobId: params.jobId,
+      challengeType: params.challengeType,
+      driverMode: gatewayRouter.getBrowserDriver().mode,
+      originBaseUrl: params.originBaseUrl,
+      ttlSeconds: Math.max(600, holdTimeoutSeconds + 120),
+      purpose: "provider_test_chat",
+    });
+    void (async () => {
+      try {
+        const outcome = await links.waitForResolution(session.jti, holdTimeoutSeconds * 1000);
+        if (outcome === "resolved" && links.claimManualVerificationResume(session.jti)) {
+          resilience.resumeProvider(params.providerId);
+          try {
+            const { result } = await params.rerun();
+            links.completeManualVerification(session.jti, { result });
+          } catch (rerunError) {
+            links.completeManualVerification(session.jti, {
+              error: rerunError instanceof Error ? rerunError.message : "Resumed check failed.",
+            });
+          }
+        }
+      } finally {
+        params.onDone?.();
+      }
+    })();
+    return {
+      attemptId: session.jti,
+      challengeUrl: session.challengeUrl,
+      expiresAtMs: session.expiresAtMs,
+      expiresInSeconds: session.ttlSeconds,
+    };
+  }
+
   app.post("/admin/providers/:id/test-chat", async (req, res) => {
     const id = req.params.id as WebProviderId;
     const provider = store.get().webProviders[id];
@@ -657,21 +743,62 @@ export function registerProviderRoutes(app: Express, ctx: AppContext): void {
 
     if (activeProviderChatTests.has(id)) throw new HttpError(409, "A chat test is already running.");
     activeProviderChatTests.add(id);
-    try {
-      const reply = await driver.infer(
-        provider,
-        provider.models[0] ?? provider.id,
+    // Set when the held attempt's continuation owns the slot until it ends.
+    let attemptOwned = false;
+    const releaseTestSlot = () => {
+      activeProviderChatTests.delete(id);
+    };
+    const runTestTurn = async (cfg: typeof provider) =>
+      driver.infer(
+        cfg,
+        cfg.models[0] ?? cfg.id,
         [{ role: "user", content: "Reply with OK." }],
         null,
         true,
-        Boolean(provider.encryptedStorageState),
-        { onDispatch: () => resilience.dispatchWindow.reserve(id, provider.antiBot.maxRequestsPerMinute) },
+        Boolean(cfg.encryptedStorageState),
+        { onDispatch: () => resilience.dispatchWindow.reserve(id, cfg.antiBot.maxRequestsPerMinute) },
       );
+    try {
+      const reply = await runTestTurn(provider);
       if (!reply.content?.trim()) throw new Error("Empty provider response.");
       res.json({ reply: reply.content.slice(0, 500) });
     } catch (error) {
       if (error instanceof HttpError) throw error;
       const message = error instanceof Error ? error.message : "";
+      const classified = classifyChallengeFailure(
+        error,
+        (driver as PlaywrightDriver).failedChallenge,
+      );
+      if (classified) {
+        attemptOwned = true;
+        const attempt = startManualVerificationAttempt({
+          providerId: id,
+          providerName: provider.name,
+          challengeType: classified.type,
+          originBaseUrl: `${req.protocol}://${req.get("host")}`,
+          jobId: `provider-test-${Date.now()}`,
+          rerun: async () => {
+            const fresh = store.get().webProviders[id];
+            const resumed = await runTestTurn(fresh);
+            if (!resumed.content?.trim()) throw new Error("Empty provider response.");
+            return { result: resumed.content.slice(0, 500) };
+          },
+          onDone: releaseTestSlot,
+        });
+        return res.status(202).json({
+          ok: true,
+          pending: true,
+          state: "waiting",
+          attemptId: attempt.attemptId,
+          challengeUrl: attempt.challengeUrl,
+          challengeType: classified.type,
+          providerId: id,
+          providerName: provider.name,
+          expiresAtMs: attempt.expiresAtMs,
+          expiresInSeconds: attempt.expiresInSeconds,
+          verificationNote: `${classified.detail} Complete human verification to resume this chat test.`,
+        });
+      }
       const known =
         /^(Provider page returned HTTP \d+\.|Provider login required|The provider page timed out in Chrome\.|Could not open the provider page in Chrome\.)$/.test(
           message,
@@ -684,18 +811,24 @@ export function registerProviderRoutes(app: Express, ctx: AppContext): void {
             "The provider edge blocked this browser. This is a network/IP-level bot check (Cloudflare / AWS WAF), not an expired token: use a residential or rotating proxy for this provider, or open the browser visibly once. The saved token is unchanged.",
           );
         }
-        const challenged = (driver as PlaywrightDriver).failedChallenge;
-        if (challenged) {
-          const where =
-            challenged.type === "login_wall" ? "sign in again" : "complete the human verification";
-          throw new HttpError(409, `${challenged.detail} Open the provider page and ${where}.`);
-        }
       }
       const detail = known ? message : "The provider did not return a live chat response.";
       throw new HttpError(409, detail);
     } finally {
-      activeProviderChatTests.delete(id);
+      if (!attemptOwned) releaseTestSlot();
     }
+  });
+
+  /** Generic #24 attempt status/cancel (cookie-validation attempts keep their own endpoints). */
+  app.get("/admin/manual-verification/:attemptId", (req, res) => {
+    const status = gatewayRouter.challengeLinks.getManualVerificationStatus(req.params.attemptId);
+    if (!status) throw new HttpError(404, "Manual verification attempt not found or expired.");
+    res.json(status);
+  });
+
+  app.delete("/admin/manual-verification/:attemptId", (req, res) => {
+    const cancelled = gatewayRouter.challengeLinks.cancelManualVerification(req.params.attemptId);
+    res.json({ ok: true, cancelled });
   });
 
   app.post("/admin/providers/:id/discover", async (req, res) => {

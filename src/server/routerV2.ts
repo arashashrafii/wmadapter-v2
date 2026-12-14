@@ -28,6 +28,7 @@ import {
   ResilienceManager,
 } from "./resilience";
 import { ChallengeHoldExpiredError, ChallengeLinkManager } from "./resilience/challengeLinks";
+import { classifyChallengeFailure, type ManualVerificationState } from "./resilience/manualVerification";
 import { mediaNotSupported } from "./http/media";
 import { DispatchCancelledError, ProviderCapacityError } from "./resilience/dispatchWindow";
 import { LoadDistributor } from "./routing/loadDistributor";
@@ -546,6 +547,9 @@ export class SmartGatewayRouter {
       providerName: string;
       ttlSeconds: number;
       holdTimeoutSeconds: number;
+      attemptId: string;
+      state: ManualVerificationState;
+      challengeType: string;
     }) => void;
     onStreamDelta?: (delta: { content?: string; tool_calls?: unknown[] }) => void;
     onHeartbeat?: () => void;
@@ -1135,11 +1139,11 @@ export class SmartGatewayRouter {
           continue;
         }
 
-        const challengeTypeProp = (err as { challengeType?: string } | null)?.challengeType;
-        const isChallenge = err instanceof ChallengeFrozenError || Boolean(challengeTypeProp);
+        const classified = classifyChallengeFailure(err);
+        const isChallenge = err instanceof ChallengeFrozenError || Boolean(classified);
 
         if (isChallenge) {
-          const cType = challengeTypeProp ?? "cloudflare";
+          const cType = classified?.type ?? "cloudflare";
           this.telemetry.record({
             outcome: "challenge_triggered",
             clientName: params.client,
@@ -1180,6 +1184,7 @@ export class SmartGatewayRouter {
             driverMode: this.driver.mode,
             originBaseUrl: params.requestOriginUrl,
             ttlSeconds: Math.max(600, data.settings.challengeHoldTimeoutSeconds + 120),
+            purpose: "chat_stream",
           });
 
           if (!params.onChallengeLink) {
@@ -1211,6 +1216,9 @@ export class SmartGatewayRouter {
             providerName: webCfg.name,
             ttlSeconds: session.ttlSeconds,
             holdTimeoutSeconds: data.settings.challengeHoldTimeoutSeconds,
+            attemptId: session.jti,
+            state: "waiting",
+            challengeType: cType,
           });
 
           const holdOutcome = await this.challengeLinks.waitForResolution(
@@ -1218,7 +1226,7 @@ export class SmartGatewayRouter {
             data.settings.challengeHoldTimeoutSeconds * 1000,
           );
 
-          if (holdOutcome === "resolved") {
+          if (holdOutcome === "resolved" && this.challengeLinks.claimManualVerificationResume(session.jti)) {
             this.resilience.resumeProvider(webCfg.id);
             const resumedResult = await runWebTurn(true, this.store.get().webProviders[webCfg.id]);
             const resumedLatency = Date.now() - hopStart;
@@ -1246,12 +1254,14 @@ export class SmartGatewayRouter {
 
           jobRec.status = "failed";
           jobRec.elapsedMs = Date.now() - startedAtMs;
-          jobRec.errorMessage = `[WMAdapter] Verification hold ${holdOutcome} for ${webCfg.name}. Open ${session.challengeUrl}`;
+          const expiredOutcome = holdOutcome === "resolved" ? "cancelled" : holdOutcome;
+          jobRec.errorMessage = `[WMAdapter] Verification hold ${expiredOutcome} for ${webCfg.name}. Open ${session.challengeUrl}`;
           throw new ChallengeHoldExpiredError(
             webCfg.id,
             session.challengeUrl,
             data.settings.challengeFallbackStatus,
             jobRec.errorMessage,
+            expiredOutcome,
           );
         } else if (err instanceof BreakerOpenError) {
           hops.push({

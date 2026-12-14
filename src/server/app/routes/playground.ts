@@ -6,6 +6,7 @@ import { redact } from "../../../security";
 import { completedChatResponse, resolveRequestOrigin, sse } from "../../http/helpers";
 import { DomDriftReportError } from "../../routerV2";
 import { ChallengeHoldExpiredError } from "../../resilience/challengeLinks";
+import { WEB_PROVIDER_IDS, type WebProviderId } from "../../store";
 
 /** Dashboard prompt playground (JSON + SSE), routed through the same engine. */
 export function registerPlaygroundRoutes(app: Express, ctx: AppContext): void {
@@ -107,23 +108,35 @@ export function registerPlaygroundRoutes(app: Express, ctx: AppContext): void {
       taskHeader?: string;
       conversationId?: string;
       qwenTest?: boolean;
+      /** #24: any browser-backed provider test through the shared hold/resume stream. */
+      providerTestId?: string;
       simulateChallenge?: boolean;
       simulateDomDrift?: boolean;
     };
-    const qwenTest = body.qwenTest === true;
-    const qwen = store.get().webProviders.qwen_web;
+    // `qwenTest` is the original alias; every web provider now uses the same path.
+    const testProviderId = (body.providerTestId ?? (body.qwenTest === true ? "qwen_web" : "")).trim();
+    const testProvider = testProviderId
+      ? store.get().webProviders[testProviderId as WebProviderId]
+      : undefined;
     const simulateChallenge = Boolean(body.simulateChallenge);
-    if (qwenTest) {
-      if (!qwen.enabled) throw new HttpError(409, "Enable Qwen before testing chat.");
+    if (testProviderId) {
+      if (!testProvider || !WEB_PROVIDER_IDS.includes(testProviderId as WebProviderId)) {
+        throw new HttpError(404, "Unknown web provider for test chat.");
+      }
+      if (!testProvider.enabled) {
+        throw new HttpError(409, `Enable ${testProvider.name} before testing chat.`);
+      }
       if (!simulateChallenge && gatewayRouter.getBrowserDriver().mode !== "playwright") {
         throw new HttpError(503, "Live chat testing requires Chrome.");
       }
     }
-    const model = qwenTest ? `qwen_web/${qwen.models[0] ?? "qwen-chat"}` : String(body.model ?? "auto/smart");
-    const prompt = qwenTest ? "Reply with OK." : String(body.prompt ?? "").trim();
+    const model = testProvider
+      ? `${testProvider.id}/${testProvider.models[0] ?? testProvider.id}`
+      : String(body.model ?? "auto/smart");
+    const prompt = testProvider ? "Reply with OK." : String(body.prompt ?? "").trim();
     if (!prompt) throw new HttpError(400, "Prompt is required");
 
-    const tools = !qwenTest && body.enableTestTool
+    const tools = !testProvider && body.enableTestTool
       ? [
           {
             type: "function",
@@ -175,7 +188,7 @@ export function registerPlaygroundRoutes(app: Express, ctx: AppContext): void {
         taskHeader: body.taskHeader || null,
         requestOriginUrl: resolveRequestOrigin(req),
         simulateChallenge,
-        requireLiveWeb: qwenTest && !simulateChallenge,
+        requireLiveWeb: Boolean(testProvider) && !simulateChallenge,
         simulateDomDrift: Boolean(body.simulateDomDrift),
         onDomDrift: (report) => {
           writeEvent("dom_drift", report);
@@ -214,6 +227,14 @@ export function registerPlaygroundRoutes(app: Express, ctx: AppContext): void {
         writeEvent("error", {
           message: err instanceof Error ? err.message : "Playground stream failed",
           challengeUrl: err instanceof ChallengeHoldExpiredError ? err.challengeUrl : undefined,
+          challengeState:
+            err instanceof ChallengeHoldExpiredError
+              ? err.holdOutcome === "cancelled"
+                ? "cancelled"
+                : err.holdOutcome === "timeout"
+                  ? "expired"
+                  : undefined
+              : undefined,
         });
       }
     }
