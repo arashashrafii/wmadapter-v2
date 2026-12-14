@@ -5,11 +5,16 @@ import os from "node:os";
 import path from "node:path";
 import type { BrowserDriver } from "../src/server/browserDriver";
 import { encryptSecret } from "../src/server/crypto";
-import { GeminiApiPoolService } from "../src/server/providersV2";
+import { GeminiApiPoolService, ZAiApiPoolService } from "../src/server/providersV2";
 import { ResilienceManager } from "../src/server/resilience";
 import { SmartGatewayRouter } from "../src/server/routerV2";
 import { currentUsage } from "../src/server/routing/apiQuota";
-import { buildMaskedKeyRecord, type DistributionPolicy, FileStoreRepository } from "../src/server/store";
+import {
+  buildMaskedKeyRecord,
+  type DistributionPolicy,
+  FileStoreRepository,
+  type TaskCategory,
+} from "../src/server/store";
 
 const FREE = "gemini_api::gemini-3.8-flash";
 const WEB = "deepseek_web::deepseek-chat";
@@ -29,7 +34,8 @@ function setup(t: { after: (fn: () => void) => void }) {
     draft.webProviders.deepseek_web.encryptedStorageState = encryptSecret("{}");
     draft.categories.fast.modelKeys = [WEB, FREE];
   });
-  const calls = { api: 0, web: 0 };
+  const calls = { api: 0, zai: 0, web: 0 };
+  const apiState = { fail: false };
   const driver = {
     mode: "simulated",
     infer: async () => {
@@ -42,10 +48,18 @@ function setup(t: { after: (fn: () => void) => void }) {
   const api = new GeminiApiPoolService({
     fetch: async () => {
       calls.api += 1;
+      if (apiState.fail) return new Response("mock upstream down", { status: 500 });
       return new Response(JSON.stringify({ choices: [{ message: { content: "api" }, finish_reason: "stop" }] }));
     },
   } as never);
   (router as unknown as { geminiService: GeminiApiPoolService }).geminiService = api;
+  const zaiApi = new ZAiApiPoolService({
+    fetch: async () => {
+      calls.zai += 1;
+      return new Response(JSON.stringify({ choices: [{ message: { content: "zai" }, finish_reason: "stop" }] }));
+    },
+  } as never);
+  (router as unknown as { zaiService: ZAiApiPoolService }).zaiService = zaiApi;
   t.after(() => {
     store.close();
     fs.rmSync(root, { recursive: true, force: true });
@@ -60,8 +74,10 @@ function setup(t: { after: (fn: () => void) => void }) {
       key.id = `k${draft.geminiPool.keys.length}`;
       draft.geminiPool.keys.push(key);
     });
-  const order = () =>
-    router.loadDistributor.selectCandidatesForCategory("fast", "c1").candidates.map((c) => `${c.providerId}::${c.modelId}`);
+  const order = (category: TaskCategory = "fast") =>
+    router.loadDistributor
+      .selectCandidatesForCategory(category, "c1")
+      .candidates.map((c) => `${c.providerId}::${c.modelId}`);
   const chat = (model: string) =>
     router.executeChat({
       jobId: `job-${Math.random()}`,
@@ -71,7 +87,7 @@ function setup(t: { after: (fn: () => void) => void }) {
       structuredOutput: null,
       conversationId: "c1",
     });
-  return { store, router, calls, addKey, order, chat };
+  return { store, router, resilience, calls, apiState, addKey, order, chat };
 }
 
 for (const policy of ["least-loaded", "round-robin", "sticky-spillover", "api-first-then-web"] as DistributionPolicy[]) {
@@ -119,7 +135,7 @@ test("auto falls back when configured quota is spent and returns when the window
   assert.equal((await chat("auto/fast")).resolvedProvider, "gemini_api");
   assert.deepEqual(order(), [WEB]);
   assert.equal((await chat("auto/fast")).resolvedProvider, "deepseek_web");
-  assert.deepEqual(calls, { api: 1, web: 1 });
+  assert.deepEqual(calls, { api: 1, zai: 0, web: 1 });
   store.update((draft) => void (draft.geminiPool.keys[0].rpmWindowStartedAt = Date.now() - 61_000));
   assert.deepEqual(order(), [FREE, WEB]);
 });
@@ -158,7 +174,81 @@ test("explicit models and combos are not redirected or blocked by local quota", 
     ] as never;
   });
   assert.equal((await chat(store.get().combos[0].alias)).resolvedProvider, "deepseek_web");
-  assert.deepEqual(calls, { api: 1, web: 2 });
+  assert.deepEqual(calls, { api: 1, zai: 0, web: 2 });
+});
+
+test("an open circuit breaker removes the free API route until it is reset", async (t) => {
+  const { store, resilience, calls, addKey, order, chat } = setup(t);
+  addKey();
+  assert.deepEqual(order(), [FREE, WEB]);
+  const threshold = store.get().settings.failureThreshold;
+  for (let i = 0; i < threshold; i++) resilience.recordFailure("gemini_api", "mock outage");
+  assert.deepEqual(order(), [WEB]);
+  assert.equal((await chat("auto/fast")).resolvedProvider, "deepseek_web");
+  assert.equal(calls.api, 0);
+  resilience.resetBreaker("gemini_api");
+  assert.deepEqual(order(), [FREE, WEB]);
+});
+
+test("free priority follows category capability: fast-only free models are not reasoning candidates", (t) => {
+  const { store, addKey, order } = setup(t);
+  addKey();
+  const caps = (id: string) =>
+    store.get().discoveredModels.find((m) => m.providerId === "gemini_api" && m.id === id)?.capabilities;
+  // The default reasoning bucket is seeded from model capabilities.
+  assert.ok(caps("gemini-4-hydrogen")?.includes("reasoning"));
+  assert.ok(!caps("gemini-3.8-flash")?.includes("reasoning"));
+  assert.ok(!caps("gemini-3.5-flash-lite")?.includes("reasoning"));
+  const reasoning = order("reasoning");
+  assert.equal(reasoning[0], "gemini_api::gemini-4-hydrogen");
+  assert.ok(!reasoning.includes(FREE));
+  assert.ok(!reasoning.includes("gemini_api::gemini-3.5-flash-lite"));
+});
+
+test("grounded research preference still beats the free API priority", (t) => {
+  const { store, addKey, order } = setup(t);
+  addKey();
+  store.update((draft) => {
+    draft.webProviders.ai_studio_web.enabled = true;
+    draft.webProviders.ai_studio_web.encryptedStorageState = encryptSecret("{}");
+    draft.categories.research.modelKeys = [FREE, "ai_studio_web::gemini-3.8-flash-web"];
+    draft.categories.research.preferGroundedSearch = true;
+  });
+  assert.deepEqual(order("research"), ["ai_studio_web::gemini-3.8-flash-web", FREE]);
+});
+
+test("Z.ai free models get the same priority and quota fallback", async (t) => {
+  const { store, calls, order, chat } = setup(t);
+  store.update((draft) => {
+    const key = buildMaskedKeyRecord("z1", "test-key-0000000000", 1, 100, ["glm-4.7-flash"]);
+    key.id = "zk1";
+    draft.zaiPool.keys.push(key);
+    draft.categories.fast.modelKeys = [WEB, "z_ai_api::glm-4.7-flash"];
+  });
+  assert.deepEqual(order(), ["z_ai_api::glm-4.7-flash", WEB]);
+  assert.equal((await chat("auto/fast")).resolvedProvider, "z_ai_api");
+  // The single configured rpm was counted at dispatch, so the next auto
+  // request falls back to the web candidate without calling Z.ai again.
+  assert.deepEqual(order(), [WEB]);
+  assert.equal((await chat("auto/fast")).resolvedProvider, "deepseek_web");
+  assert.deepEqual(calls, { api: 0, zai: 1, web: 1 });
+});
+
+test("a failing free API dispatch falls back to the next candidate and still counts at dispatch", async (t) => {
+  const { store, calls, apiState, addKey, chat } = setup(t);
+  addKey(10, 100);
+  apiState.fail = true;
+  const res = await chat("auto/fast");
+  assert.equal(res.resolvedProvider, "deepseek_web");
+  assert.deepEqual(calls, { api: 1, zai: 0, web: 1 });
+  assert.ok(
+    res.fallbackHops.some(
+      (h) => h.providerId === "gemini_api" && (h.outcome === "failed_error" || h.outcome === "failed_429"),
+    ),
+  );
+  const used = currentUsage(store.get().geminiPool.keys[0]);
+  assert.equal(used.rpmUsed, 1);
+  assert.equal(used.rpdUsed, 1);
 });
 
 test("the pool uses a key with quota left and drops stale counters", async (t) => {
