@@ -4,6 +4,8 @@ export class HttpError extends Error {
   statusCode: number;
   headers?: Record<string, string>;
   challengeUrl?: string;
+  /** Overrides the default `error.code` of the response envelope. */
+  code?: string;
 
   constructor(statusCode: number, message: string, headers?: Record<string, string>) {
     super(message);

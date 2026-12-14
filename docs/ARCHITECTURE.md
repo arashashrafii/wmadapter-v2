@@ -94,7 +94,9 @@ Rules that keep the graph acyclic and testable:
 3. `SmartGatewayRouter` picks candidates (combo, category, policy), applies
    breaker/cooldown/challenge gates and calls the provider driver.
 4. Web turns are serialized per provider (`concurrency = 1`) with humanized
-   pacing; API pools use `fetch()` with key rotation.
+   pacing; API pools use `fetch()` with key rotation. A web provider can set
+   `antiBot.maxRequestsPerMinute`, a rolling 60-second cap counted at prompt
+   submission (in memory, reset on restart; 0 or unset disables it).
 5. The result is streamed as SSE or returned as JSON; failures are recorded as
    telemetry and may spill over to the next candidate.
 

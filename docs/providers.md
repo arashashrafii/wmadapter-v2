@@ -47,7 +47,7 @@ Browser providers run inside isolated persistent Playwright Chromium profiles (`
 | Provider ID | Login URL | Default Models | Capabilities / Special Features |
 | --- | --- | --- | --- |
 | `deepseek_web` | `https://chat.deepseek.com/` | `deepseek-chat`, `deepseek-reasoner` | Coding, reasoning, DeepThink / web chat |
-| `qwen_web` | `https://chat.qwen.ai/` | `qwen-chat`, `qwen3.7-plus`, `qwen3.8-max`, `qwen3.8-omni-flash`, `qwen-image-3.0` | Multimodal vision + native image generation (`/v1/images`) |
+| `qwen_web` | `https://chat.qwen.ai/` | `qwen-chat`, `qwen3.7-plus`, `qwen3.8-max`, `qwen3.8-omni-flash` | Vision-labelled chat models; live image generation is not implemented |
 | `z_ai_web` | `https://chat.z.ai/` | `glm-5.3`, `glm-5.3-flash`, `glm-5.2` | Coding, reasoning, fast chat |
 | `ai_studio_web` | `https://aistudio.google.com/` | `gemini-4-hydrogen-web`, `gemini-3.8-pro-web`, `gemini-3.8-flash-web`, `gemini-4-pro-preview-web` | **Google AI Studio Playground Controls** (disabled by default until configured) |
 
@@ -105,6 +105,18 @@ Open **Providers & Auth → Login** on the web provider's card.
 Qwen it sends a short live chat from a temporary Chrome profile. Both checks
 leave the saved session unchanged. **Save session** stores the supplied
 credential encrypted. **Save and test chat** saves the validated DeepSeek value in the form before testing it. **Test chat** sends a short prompt using the saved session and verifies a live response from the provider’s default chat mode. When a credential is saved, the test keeps its Chrome tab open between runs. The login form shows that a session is saved without displaying its credential.
+
+### Qwen remote sign-in
+
+**Login** starts a Chromium process with the Qwen profile and shows it in the
+panel. Playwright attaches over CDP. Sign in, then select **Save session**.
+Closing the panel only disconnects: the browser stays running and chat requests
+use it. It stops when the gateway stops. It runs headed; without `DISPLAY` the
+gateway starts Xvfb, which must be installed (`apt install xvfb`).
+
+The CDP port is chosen at random and listens on `127.0.0.1` only. Any local user
+on the server can reach it, so do not share the host with untrusted users. A
+proxy with a username falls back to a Playwright-owned browser.
 
 ### Manual Chrome sign-in in the local test environment
 

@@ -1,3 +1,4 @@
+import { RollingDispatchWindow } from "./resilience/dispatchWindow";
 import type { StoreRepository, StoredAntiBotConfig } from "./store";
 
 export type CircuitBreakerState = "CLOSED" | "OPEN" | "HALF_OPEN";
@@ -115,6 +116,8 @@ export class ResilienceManager {
   private readonly states = new Map<string, InternalProviderState>();
   private readonly store: StoreRepository;
   allWebProvidersPaused = false;
+  /** Web providers only; API-key providers never use this window. */
+  readonly dispatchWindow = new RollingDispatchWindow();
 
   constructor(store: StoreRepository) {
     this.store = store;
@@ -277,6 +280,11 @@ export class ResilienceManager {
     if (st.circuitState === "HALF_OPEN") {
       st.halfOpenProbeInFlight = true;
     }
+  }
+
+  /** Frees the half-open probe when a turn ends without reaching the provider. */
+  releaseHalfOpenProbe(providerId: string): void {
+    this.ensure(providerId).halfOpenProbeInFlight = false;
   }
 
   recordSuccess(providerId: string, antiBot?: StoredAntiBotConfig): void {

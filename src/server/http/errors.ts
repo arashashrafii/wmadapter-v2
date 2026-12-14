@@ -29,7 +29,7 @@ export function sendHttpError(res: Response, err: HttpError): void {
   }
   const kind = kindForStatus(err.statusCode);
   res.status(err.statusCode).json({
-    ...errorEnvelope(err.message, kind, err.message.includes("model") ? "model_not_found" : kind),
+    ...errorEnvelope(err.message, kind, err.code ?? (err.message.includes("model") ? "model_not_found" : kind)),
     ...(err.challengeUrl ? { challengeUrl: err.challengeUrl } : {}),
   });
 }

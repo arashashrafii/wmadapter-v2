@@ -103,7 +103,9 @@ export const ChallengeVerifyPage: React.FC<ChallengeVerifyPageProps> = ({ token 
           }
         } else if (msg.type === "saved") {
           setResolvedMessage(
-            `Session verified on ${info.providerName}. Your request is resuming automatically.`,
+            info.purpose === "cookie_validation"
+              ? `Cookies validated on ${info.providerName}. Nothing was saved. Return to the Providers page.`
+              : `Session verified on ${info.providerName}. Your request is resuming automatically.`,
           );
           setInfo((prev) => (prev ? { ...prev, status: "resolved" } : prev));
         } else if (msg.type === "error" && msg.message) {
@@ -175,6 +177,10 @@ export const ChallengeVerifyPage: React.FC<ChallengeVerifyPageProps> = ({ token 
     try {
       if (info.driverMode === "playwright" && wsRef.current?.readyState === WebSocket.OPEN) {
         sendWs({ type: "finish", pin: pin.trim() || undefined });
+        return;
+      }
+      if (info.purpose === "cookie_validation" && info.driverMode === "playwright") {
+        setActionError("Live browser disconnected. Reload this page to finish cookie validation.");
         return;
       }
       const res = await wmadapterClient.verifyChallengeToken(token, pin);

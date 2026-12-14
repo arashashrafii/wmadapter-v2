@@ -19,7 +19,10 @@ export function registerRoutingRoutes(app: Express, ctx: AppContext): void {
   app.get("/admin/categories", (_req, res) => {
     const cats = store.get().categories;
     res.json({
-      categories: Object.values(cats),
+      categories: Object.values(cats).map((bucket) => ({
+        ...bucket,
+        available: bucket.category !== "image_gen" || gatewayRouter.imageGenerationAvailable,
+      })),
       distribution: gatewayRouter.loadDistributor.getDistributionStats(),
     });
   });

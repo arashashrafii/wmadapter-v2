@@ -5,11 +5,17 @@ Usage (in an environment with the Python package and its test extras):
     python scripts/parity/run_python.py --update   # rewrite expected.json
 The provider is faked in process; no browser or live account is used.
 """
-import asyncio, json, logging, pathlib, sys, time
+import asyncio
+import json
+import logging
+import os
+import pathlib
+import sys
+import tempfile
+import time
 
 from fastapi.testclient import TestClient
 
-from wmadapter import main
 from wmadapter.providers.base import ChatProvider
 from wmadapter.providers.contract import ModelCapabilities, ProviderResult
 from wmadapter.providers.errors import ProviderRateLimitError
@@ -26,6 +32,7 @@ class FakeProvider(ChatProvider):
 
     def __init__(self, replies):
         self.replies, self.prompts, self.sessions = list(replies), [], []
+        self.transcripts = {}
 
     async def start(self):
         pass
@@ -39,6 +46,7 @@ class FakeProvider(ChatProvider):
     async def _next(self, prompt, conversation_id):
         self.prompts.append(prompt)
         self.sessions.append(str(conversation_id))
+        self.transcripts.setdefault(str(conversation_id), []).append(prompt)
         reply = self.replies.pop(0) if len(self.replies) > 1 else self.replies[0]
         await asyncio.sleep(reply.get("delayMs", 0) / 1000)
         error = reply.get("error")
@@ -81,14 +89,14 @@ def sse_events(text):
     return events
 
 
-def run(case):
+def run(case, main):
     provider = FakeProvider(case["replies"])
     main.router = ProviderRouter({"deepseek": provider}, "deepseek")
     steps, ids = [], []
     with TestClient(main.app) as client:
         for step in case["steps"]:
             time.sleep(step.get("delayMs", 0) / 1000)
-            path = step["path"].replace("{id}", ids[0] if ids else "")
+            path = step["path"].replace("{id}", (ids[0] or "") if ids else "")
             response = client.request(step.get("method", "POST"), path, headers=step["headers"],
                                       json=step.get("body"))
             seen = {"status": response.status_code}
@@ -97,6 +105,11 @@ def run(case):
             else:
                 body = response.json()
                 ids.append(body.get("id"))
+                if "errorCode" in case["observe"] and isinstance(body.get("error"), dict):
+                    seen["errorCode"] = body["error"].get("code")
+                if "retryAfter" in case["observe"]:
+                    retry_after = response.headers.get("retry-after", "")
+                    seen["retryAfter"] = retry_after.isdecimal() and int(retry_after) > 0
                 if response.status_code == 200 and body.get("choices"):
                     choice = body["choices"][0]
                     seen["content"] = choice.get("text") or (choice.get("message") or {}).get("content")
@@ -114,19 +127,26 @@ def run(case):
             observed[key] = "valid JSON" in provider.prompts[0]
         elif key == "leak":
             observed[key] = SECRET in raw if case["id"] == "err-crash" else "SECRET-ALPHA" in provider.prompts[-1]
+        elif key == "transcriptLeak":
+            observed[key] = any("SECRET-ALPHA" in prompt for prompt in provider.transcripts[provider.sessions[-1]])
     return observed
 
 
 if __name__ == "__main__":
     logging.disable(logging.CRITICAL)
     cases = json.loads((FIXTURES / "cases.json").read_text())
-    results = {case["id"]: run(case) for case in cases}
+    with tempfile.TemporaryDirectory(prefix="wmadapter-python-parity-") as root:
+        os.environ["WMADAPTER_DATA_DIR"] = root
+        os.environ["WMADAPTER_CONFIG"] = str(pathlib.Path(root) / "config.yaml")
+        from wmadapter import main
+
+        results = {case["id"]: run(case, main) for case in cases}
     target = FIXTURES / "expected.json"
     if "--update" in sys.argv:
         target.write_text(json.dumps(results, indent=1) + "\n")
         print(f"wrote {len(results)} cases")
     else:
         expected = json.loads(target.read_text())
-        bad = [key for key in expected if expected[key] != results.get(key)]
+        bad = sorted(key for key in expected.keys() | results.keys() if expected.get(key) != results.get(key))
         print(f"{len(expected) - len(bad)}/{len(expected)} match", *bad)
         sys.exit(1 if bad else 0)

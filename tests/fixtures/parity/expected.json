@@ -11,7 +11,8 @@
    }
   ],
   "calls": 2,
-  "sessions": 2
+  "sessions": 2,
+  "transcriptLeak": false
  },
  "iso-implicit": {
   "steps": [
@@ -248,5 +249,41 @@
   ],
   "calls": 1,
   "leak": false
+ },
+ "web-dispatch-cap": {
+  "steps": [
+   {
+    "status": 200,
+    "retryAfter": false,
+    "content": "done"
+   },
+   {
+    "status": 200,
+    "retryAfter": false,
+    "content": "done"
+   }
+  ],
+  "calls": 2
+ },
+ "media-boundaries": {
+  "steps": [
+   {
+    "status": 501,
+    "errorCode": "image_generation_unverified"
+   },
+   {
+    "status": 501,
+    "errorCode": "image_editing_not_supported"
+   },
+   {
+    "status": 501,
+    "errorCode": "video_generation_not_supported"
+   },
+   {
+    "status": 501,
+    "errorCode": "video_generation_not_supported"
+   }
+  ],
+  "calls": 0
  }
 }

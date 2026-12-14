@@ -10,7 +10,8 @@
   ],
   "observe": [
    "calls",
-   "sessions"
+   "sessions",
+   "transcriptLeak"
   ],
   "steps": [
    {
@@ -20,7 +21,7 @@
      "messages": [
       {
        "role": "user",
-       "content": "hello"
+       "content": "Remember SECRET-ALPHA"
       }
      ],
      "conversation_id": "conv-a"
@@ -34,7 +35,7 @@
      "messages": [
       {
        "role": "user",
-       "content": "hello"
+       "content": "Separate conversation"
       }
      ],
      "conversation_id": "conv-b"
@@ -755,7 +756,7 @@
  {
   "id": "sse-usage",
   "area": "streaming",
-  "title": "include_usage returns a usage object",
+  "title": "include_usage includes a usage event",
   "replies": [
    {
     "content": "done"
@@ -865,6 +866,91 @@
       }
      ]
     },
+    "headers": {}
+   }
+  ]
+ },
+ {
+  "id": "web-dispatch-cap",
+  "area": "dispatch",
+  "title": "second web request under a configured v2 dispatch cap",
+  "webDispatchLimit": 1,
+  "replies": [
+   {
+    "content": "done"
+   }
+  ],
+  "observe": [
+   "calls",
+   "retryAfter"
+  ],
+  "steps": [
+   {
+    "path": "/v1/chat/completions",
+    "headers": {},
+    "body": {
+     "model": "deepseek-chat",
+     "messages": [
+      {
+       "role": "user",
+       "content": "hello"
+      }
+     ]
+    }
+   },
+   {
+    "path": "/v1/chat/completions",
+    "headers": {},
+    "body": {
+     "model": "deepseek-chat",
+     "messages": [
+      {
+       "role": "user",
+       "content": "hello"
+      }
+     ]
+    }
+   }
+  ]
+ },
+ {
+  "id": "media-boundaries",
+  "area": "media",
+  "title": "unavailable media returns specific errors",
+  "replies": [],
+  "observe": [
+   "calls",
+   "errorCode"
+  ],
+  "steps": [
+   {
+    "path": "/v1/images/generations",
+    "headers": {},
+    "body": {
+     "model": "deepseek-chat",
+     "prompt": "a lantern"
+    }
+   },
+   {
+    "path": "/v1/images/edits",
+    "headers": {},
+    "body": {
+     "model": "deepseek-chat",
+     "prompt": "a lantern",
+     "image": "data:,"
+    }
+   },
+   {
+    "path": "/v1/videos",
+    "headers": {},
+    "body": {
+     "model": "deepseek-chat",
+     "prompt": "a lantern"
+    }
+   },
+   {
+    "method": "GET",
+    "path": "/v1/videos/fixture/content",
     "headers": {}
    }
   ]

@@ -110,15 +110,23 @@ export const RemoteBrowserModal: React.FC<RemoteBrowserModalProps> = ({
     }
   };
 
-  const handleCanvasClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
+  const pointerStart = useRef<{ id: number; x: number; y: number } | null>(null);
+  const canvasPoint = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const canvas = e.currentTarget;
     const rect = canvas.getBoundingClientRect();
-    const scaleX = canvas.width / Math.max(1, rect.width);
-    const scaleY = canvas.height / Math.max(1, rect.height);
-    const x = Math.round((e.clientX - rect.left) * scaleX);
-    const y = Math.round((e.clientY - rect.top) * scaleY);
-    sendWs({ type: "click", x, y });
+    // Keep fractional CSS dimensions when the preview is scaled. Pointer capture
+    // can also deliver the final release outside the image.
+    const style = getComputedStyle(canvas);
+    const left = parseFloat(style.borderLeftWidth);
+    const top = parseFloat(style.borderTopWidth);
+    const width = rect.width - left - parseFloat(style.borderRightWidth);
+    const height = rect.height - top - parseFloat(style.borderBottomWidth);
+    const pixel = (offset: number, size: number, pixels: number) =>
+      Math.max(0, Math.min(pixels - 1, Math.round(offset * pixels / Math.max(1, size))));
+    return {
+      x: pixel(e.clientX - rect.left - left, width, canvas.width),
+      y: pixel(e.clientY - rect.top - top, height, canvas.height),
+    };
   };
 
   const handleWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
@@ -154,7 +162,7 @@ export const RemoteBrowserModal: React.FC<RemoteBrowserModalProps> = ({
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-3 sm:p-6">
-      <div className="w-full max-w-5xl rounded-lg border border-slate-700 bg-[#0F172A] shadow-2xl flex flex-col max-h-[94dvh] overflow-y-auto">
+      <div className="w-[90vw] h-[90dvh] rounded-lg border border-slate-700 bg-[#0F172A] shadow-2xl flex flex-col overflow-y-auto">
         {/* Header */}
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 px-5 py-3.5">
           <div className="flex items-center gap-2.5">
@@ -242,16 +250,49 @@ export const RemoteBrowserModal: React.FC<RemoteBrowserModalProps> = ({
         </div>
 
         {/* Interactive Canvas Viewport */}
-        <div className="min-h-0 overflow-auto bg-[#06080D] p-3 flex items-center justify-center">
+        <div className="min-h-0 flex-1 overflow-auto bg-[#06080D] p-3 flex items-center justify-center">
           <canvas
             ref={canvasRef}
             width={frameSize.w}
             height={frameSize.h}
             tabIndex={0}
-            onClick={handleCanvasClick}
+            onPointerDown={(event) => {
+              if (!event.isPrimary || event.button !== 0) return;
+              pointerStart.current = { id: event.pointerId, ...canvasPoint(event) };
+              event.currentTarget.setPointerCapture(event.pointerId);
+              if (driverMode === "playwright") {
+                sendWs({ type: "pointer", phase: "down", ...canvasPoint(event) });
+              }
+            }}
+            onPointerMove={(event) => {
+              if (driverMode === "playwright" && pointerStart.current?.id === event.pointerId) {
+                sendWs({ type: "pointer", phase: "move", ...canvasPoint(event) });
+              }
+            }}
+            onPointerUp={(event) => {
+              const start = pointerStart.current;
+              if (!start || start.id !== event.pointerId) return;
+              pointerStart.current = null;
+              const { x, y } = canvasPoint(event);
+              if (driverMode === "playwright") {
+                sendWs({ type: "pointer", phase: "up", x, y });
+              } else if (Math.hypot(x - start.x, y - start.y) > 4) {
+                sendWs({ type: "drag", fromX: start.x, fromY: start.y, x, y });
+              } else {
+                sendWs({ type: "click", x, y });
+              }
+            }}
+            onLostPointerCapture={(event) => {
+              if (pointerStart.current?.id !== event.pointerId) return;
+              pointerStart.current = null;
+              if (driverMode === "playwright") {
+                sendWs({ type: "pointer", phase: "cancel", ...canvasPoint(event) });
+              }
+            }}
+            style={{ touchAction: "none" }}
             onWheel={handleWheel}
             onKeyDown={handleKeyDown}
-            className="max-w-full max-h-[58vh] rounded border border-slate-700 cursor-crosshair focus:border-blue-500 focus:outline-none"
+            className="max-w-full max-h-full w-auto h-auto rounded border border-slate-700 cursor-crosshair focus:border-blue-500 focus:outline-none"
           />
         </div>
 

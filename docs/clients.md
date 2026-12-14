@@ -110,7 +110,7 @@ PI_OPENAI_BASE_URL=<API_BASE> OPENAI_API_KEY=<GATEWAY_KEY> pi --model qwen3.8-ma
     "wmadapter": {
       "baseUrl": "<API_BASE>",
       "apiKey": "<GATEWAY_KEY>",
-      "models": ["auto/coding-free", "qwen3.8-max", "qwen-image-3.0"]
+      "models": ["auto/coding-free", "qwen3.8-max"]
     }
   }
 }
@@ -194,6 +194,11 @@ curl -sS -H "Authorization: Bearer <GATEWAY_KEY>" "http://127.0.0.1:3000/v1/jobs
 ```
 
 ### Image Generation (`/v1/images/generations`)
+
+> **Not available with a live browser yet.** The gateway returns HTTP 501
+> `image_generation_not_supported`. The request below only succeeds in a
+> simulated test run (no Chrome, `WMADAPTER_SIMULATE_MEDIA=true`), which returns
+> a 1x1 placeholder.
 
 ```bash
 curl -sS -X POST http://127.0.0.1:3000/v1/images/generations \
