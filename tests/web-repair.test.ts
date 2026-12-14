@@ -8,6 +8,7 @@ function run(first: () => Promise<any>, repair?: () => Promise<any>, afterTool =
   let dispatches = 0;
   const resilience = {
     enqueueWebTurn: (_id: string, _cfg: unknown, fn: () => Promise<any>) => fn(),
+    dispatchWindow: { assertCapacity() {} },
     markHalfOpenProbeStart() {}, recordSuccess() {}, recordFailure() {}, freezeOnChallenge() {}, markDomDrift() {},
   } as never;
   const store = { update() {} } as never;

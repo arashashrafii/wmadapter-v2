@@ -223,6 +223,10 @@ export function registerProviderRoutes(app: Express, ctx: AppContext): void {
         throw new HttpError(404, `Unknown web provider ${providerId}`);
       }
       const wpId = providerId as WebProviderId;
+      const cap = (payload.antiBot as StoredAntiBotConfig).maxRequestsPerMinute;
+      if (cap !== undefined && (!Number.isInteger(cap) || cap < 0)) {
+        throw new HttpError(400, "maxRequestsPerMinute must be a whole number of 0 or more");
+      }
       store.update((draft) => {
         draft.webProviders[wpId].antiBot = payload.antiBot as StoredAntiBotConfig;
       });
@@ -567,6 +571,11 @@ export function registerProviderRoutes(app: Express, ctx: AppContext): void {
           [{ role: "user", content: "Reply with OK." }],
           null,
           true,
+          false,
+          {
+            onDispatch: () =>
+              resilience.dispatchWindow.reserve(providerId, wp.antiBot.maxRequestsPerMinute),
+          },
         );
         res.json({
           ok: true,
@@ -575,6 +584,7 @@ export function registerProviderRoutes(app: Express, ctx: AppContext): void {
         await driver.closeProfile?.(validationProfileDir);
         fs.rmSync(validationProfileDir, { recursive: true, force: true });
       } catch (error) {
+        if (error instanceof HttpError) throw error;
         const message = error instanceof Error ? error.message : "";
         const challengeType = (error as { challengeType?: string } | null)?.challengeType;
         const failedChallenge = challengeType
@@ -655,10 +665,12 @@ export function registerProviderRoutes(app: Express, ctx: AppContext): void {
         null,
         true,
         Boolean(provider.encryptedStorageState),
+        { onDispatch: () => resilience.dispatchWindow.reserve(id, provider.antiBot.maxRequestsPerMinute) },
       );
       if (!reply.content?.trim()) throw new Error("Empty provider response.");
       res.json({ reply: reply.content.slice(0, 500) });
     } catch (error) {
+      if (error instanceof HttpError) throw error;
       const message = error instanceof Error ? error.message : "";
       const known =
         /^(Provider page returned HTTP \d+\.|Provider login required|The provider page timed out in Chrome\.|Could not open the provider page in Chrome\.)$/.test(

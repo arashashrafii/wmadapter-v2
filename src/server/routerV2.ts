@@ -28,6 +28,7 @@ import {
   ResilienceManager,
 } from "./resilience";
 import { ChallengeHoldExpiredError, ChallengeLinkManager } from "./resilience/challengeLinks";
+import { DispatchCancelledError, ProviderCapacityError } from "./resilience/dispatchWindow";
 import { LoadDistributor } from "./routing/loadDistributor";
 import { AUTO_CATEGORY_MODELS, type ClassificationResult, classifyTask } from "./routing/taskClassifier";
 import {
@@ -94,6 +95,7 @@ export interface FallbackHopTrace {
     | "skipped_challenge_paused"
     | "skipped_dom_drift"
     | "skipped_cooldown"
+    | "skipped_capacity"
     | "skipped_tos_policy"
     | "skipped_no_keys"
     | "failed_429"
@@ -633,6 +635,7 @@ export class SmartGatewayRouter {
     if (this.jobHistory.length > 200) this.jobHistory.length = 200;
 
     const hops: FallbackHopTrace[] = [];
+    let capacityError: ProviderCapacityError | null = null;
 
     for (let idx = 0; idx < candidates.length; idx++) {
       const step = candidates[idx];
@@ -900,6 +903,15 @@ export class SmartGatewayRouter {
       // default 1,500-character history quote truncation.
       const webPromptText = budgetedWeb.promptText;
 
+      // Runs at the moment of submission, once per prompt actually sent.
+      // The cap is read fresh from the store, as PR #16 did for its setting,
+      // so a heal/retry with a refreshed config counts against the current cap.
+      const onDispatch = () => {
+        if (jobRec.cancelled) throw new DispatchCancelledError();
+        const freshCfg = this.store.get().webProviders[webCfg.id] ?? webCfg;
+        this.resilience.dispatchWindow.reserve(webCfg.id, freshCfg.antiBot.maxRequestsPerMinute);
+      };
+
       const runWebTurn = async (allowRepair = true, cfg = webCfg): Promise<ProviderResult> => {
         jobRec.status = "queued";
         const queueStart = Date.now();
@@ -917,7 +929,7 @@ export class SmartGatewayRouter {
               params.structuredOutput,
               params.requireLiveWeb ?? false,
               Boolean(params.requireLiveWeb && cfg.encryptedStorageState),
-              { promptText: webPromptText, conversationId: params.tabConversationId },
+              { promptText: webPromptText, conversationId: params.tabConversationId, onDispatch },
             );
           },
           callableTools as unknown as Array<{ function?: { name?: string } }>,
@@ -928,7 +940,7 @@ export class SmartGatewayRouter {
             params.structuredOutput,
             params.requireLiveWeb ?? false,
             Boolean(params.requireLiveWeb && cfg.encryptedStorageState),
-            { conversationId: params.tabConversationId, promptText: `${webPromptText}\n\nYour previous response was empty or did not follow the required response protocol. Give a valid user-facing text response now. Do not call tools or repeat any action.` },
+            { conversationId: params.tabConversationId, promptText: `${webPromptText}\n\nYour previous response was empty or did not follow the required response protocol. Give a valid user-facing text response now. Do not call tools or repeat any action.`, onDispatch },
           ) : undefined,
           params.chat.messages.slice(Math.max(0, params.chat.messages.map((message) => message.role).lastIndexOf("user"))).some((message) => message.role === "tool"),
         );
@@ -1005,6 +1017,25 @@ export class SmartGatewayRouter {
         );
       } catch (err) {
         const latencyMs = Date.now() - hopStart;
+        if (err instanceof ProviderCapacityError) {
+          capacityError = err;
+          hops.push({
+            providerId: webCfg.id,
+            modelId: step.modelId,
+            outcome: "skipped_capacity",
+            latencyMs,
+            detail: err.message,
+          });
+          continue;
+        }
+        if (err instanceof HttpError) {
+          if (err.statusCode === 429 || err instanceof DispatchCancelledError) {
+            jobRec.status = err instanceof DispatchCancelledError ? "cancelled" : "failed";
+            jobRec.elapsedMs = Date.now() - startedAtMs;
+            jobRec.errorMessage = err.message;
+            throw err;
+          }
+        }
         this.loadDistributor.recordModelExecution(webCfg.id, step.modelId, latencyMs, false);
 
         if (err instanceof HttpError) throw err;
@@ -1035,6 +1066,7 @@ export class SmartGatewayRouter {
                 this.driver.infer(refreshedCfg, step.modelId, bridgedChat.messages, params.structuredOutput, false, false, {
                   promptText: webPromptText,
                   conversationId: params.tabConversationId,
+                  onDispatch,
                 }),
               callableTools as unknown as Array<{ function?: { name?: string } }>,
             );
@@ -1306,6 +1338,8 @@ export class SmartGatewayRouter {
         point.noResponse += 1;
       }
     });
+    // Nothing was contacted and a web cap was one of the reasons: say so.
+    if (capacityError && !contacted) throw capacityError;
     throw new Error(jobRec.errorMessage);
   }
 

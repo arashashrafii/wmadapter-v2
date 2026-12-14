@@ -38,6 +38,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Optional rolling 60-second cap per web provider (`antiBot.maxRequestsPerMinute`,
+  off by default). It counts submitted prompts, including repairs and admin live
+  checks. A full window returns HTTP 429 with `Retry-After`, or moves on to the
+  next route candidate. Cancelled jobs are not submitted. API-key providers are
+  not affected.
+
 - Qwen Login opens the interactive Chromium session when Playwright is available. Sign in there and select Save session to capture the session without copying cookies.
 
 - Cookie validation challenges now resume against the isolated candidate session, report the result in the original form, and support cancellation/expiry without replacing saved credentials. Reloading the verification link keeps the attempt usable until it expires.

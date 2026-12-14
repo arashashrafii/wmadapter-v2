@@ -36,6 +36,7 @@ export interface AntiBotPolicy {
   maxJitterMs: number;
   maxConsecutiveTurns: number;
   turnCooldownSeconds: number;
+  maxRequestsPerMinute?: number;
 }
 
 export interface ProxySummary {
