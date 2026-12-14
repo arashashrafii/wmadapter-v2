@@ -98,11 +98,23 @@ export function registerOpenAIRoutes(app: Express, ctx: AppContext): void {
 
     const client = detectClientFromHeaders(req.headers as Record<string, string | string[] | undefined>);
     const titleReq = isTitleRequest(payload.messages);
+    // Implicit isolation (#45): the browser tab layer receives the same
+    // stable identity resolved here — explicit conversation_id, else user,
+    // else the fallback hash of the first non-empty user message. A random
+    // per-request id (no user anchor: system-only / empty user) is NOT a
+    // tab identity, so those requests keep the driver's default page
+    // instead of minting an orphan tab per request; title requests are
+    // answered locally below and never dispatch to a tab at all.
     let conversationId = payload.conversation_id || payload.user || null;
+    let tabConversationId: string | undefined;
     if (!conversationId) {
-      conversationId =
-        fallbackConversationId(payload.messages) ?? `auto:${crypto.randomUUID().replace(/-/g, "")}`;
+      const implicitId = fallbackConversationId(payload.messages);
+      conversationId = implicitId ?? `auto:${crypto.randomUUID().replace(/-/g, "")}`;
+      tabConversationId = implicitId ?? undefined;
+    } else {
+      tabConversationId = conversationId.trim() || undefined;
     }
+    if (titleReq) tabConversationId = undefined;
 
     const idempotencyKey = idempotencyKeyFrom(req);
 
@@ -168,7 +180,7 @@ export function registerOpenAIRoutes(app: Express, ctx: AppContext): void {
             chat: { ...payload, model },
             structuredOutput,
             conversationId,
-            tabConversationId: payload.conversation_id?.trim() || undefined,
+            tabConversationId,
             taskHeader,
             requestOriginUrl,
             simulateChallenge,

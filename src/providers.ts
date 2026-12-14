@@ -64,10 +64,18 @@ export function localTitle(messages: ChatMessage[]): string {
   return "New conversation";
 }
 
+/**
+ * Implicit conversation identity (#45): stable hash of the first non-empty
+ * user message, normalized like the Python reference (`" ".join(text.split())`
+ * — trim ends, collapse internal whitespace). Clients that resend full
+ * history therefore keep the same identity on every turn; unrelated clients
+ * whose first user messages normalize to the same text intentionally share
+ * it (documented collision, see docs/PYTHON_PARITY.md).
+ */
 export function fallbackConversationId(messages: ChatMessage[]): string | null {
   for (const message of messages) {
     if (message.role.toLowerCase() !== "user") continue;
-    const text = contentText(message.content).split(/\s+/).join(" ");
+    const text = contentText(message.content).trim().split(/\s+/).join(" ");
     if (text) {
       const digest = crypto.createHash("sha256").update(text, "utf8").digest("hex").slice(0, 24);
       return `auto:${digest}`;
