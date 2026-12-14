@@ -416,9 +416,12 @@ export class ChallengeLinkManager {
     const claims = verifyChallengeToken(token);
     if (!claims) return null;
     if (this.consumedJtis.has(claims.jti)) return null;
+    const sess = this.sessions.get(claims.jti);
+    // A known session that already ended (cancelled/expired/resolved) can
+    // never resolve again, even if its jti was pruned from consumedJtis.
+    if (sess && sess.status !== "pending") return null;
 
     this.consumedJtis.add(claims.jti);
-    const sess = this.sessions.get(claims.jti);
     if (sess) {
       sess.status = "resolved";
       const waiters = [...sess.waiters];
@@ -443,23 +446,28 @@ export class ChallengeLinkManager {
     if (!sess) {
       return Promise.resolve("timeout");
     }
+    this.expirePendingSessionIfDue(sess);
     if (sess.status === "resolved") {
       return Promise.resolve("resolved");
     }
     if (sess.status === "cancelled") {
       return Promise.resolve("cancelled");
     }
+    if (sess.status === "expired") {
+      return Promise.resolve("timeout");
+    }
 
     return new Promise((resolve) => {
       let settled = false;
       const timer = setTimeout(() => {
         if (settled) return;
-        settled = true;
-        if (sess.status === "pending") {
-          sess.status = "expired";
-          this.consumedJtis.add(sess.jti);
+        // Hold timeout: expire the session, waking every waiter (this one
+        // included) instead of leaving other holders hanging on their timers.
+        this.expireSessionRecord(sess);
+        if (!settled) {
+          settled = true;
+          resolve("timeout");
         }
-        resolve("timeout");
       }, Math.max(1000, timeoutMs));
 
       sess.waiters.push((outcome) => {
@@ -473,7 +481,9 @@ export class ChallengeLinkManager {
 
   cancelByJobId(jobId: string): void {
     for (const sess of this.sessions.values()) {
-      if (sess.jobId === jobId && sess.status === "pending") {
+      // Cookie validation (#23) owns its lifecycle/cleanup; a chat job cancel
+      // must never consume those attempts through this generic path.
+      if (sess.jobId === jobId && sess.status === "pending" && sess.purpose !== "cookie_validation") {
         sess.status = "cancelled";
         this.consumedJtis.add(sess.jti);
         const waiters = [...sess.waiters];
@@ -489,13 +499,19 @@ export class ChallengeLinkManager {
   /* purpose so #23 cleanup is never bypassed.                              */
   /* ---------------------------------------------------------------------- */
 
-  private expirePendingSessionIfDue(sess: ChallengeSessionRecord): void {
-    if (sess.status !== "pending" || sess.expiresAtMs > Date.now()) return;
+  /** Ends a pending session as expired and wakes every holder with a timeout. */
+  private expireSessionRecord(sess: ChallengeSessionRecord): void {
+    if (sess.status !== "pending") return;
     sess.status = "expired";
     this.consumedJtis.add(sess.jti);
     const waiters = [...sess.waiters];
     sess.waiters = [];
     for (const wake of waiters) wake("timeout");
+  }
+
+  private expirePendingSessionIfDue(sess: ChallengeSessionRecord): void {
+    if (sess.status !== "pending" || sess.expiresAtMs > Date.now()) return;
+    this.expireSessionRecord(sess);
   }
 
   private manualVerificationSession(jti: string): ChallengeSessionRecord | null {

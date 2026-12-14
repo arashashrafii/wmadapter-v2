@@ -9,11 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Automatic routes try healthy official free API models (Gemini and Z.ai pools)
+  before other candidates, under every category policy, and skip pool keys whose
+  configured `rpmLimit` / `rpdLimit` is used up. Explicit models and combos are unchanged.
 - Live image generation is reported as unavailable: web image models and
   `auto/image_gen` are hidden, and image, image-edit and video requests return
   HTTP 501. The simulated placeholder image now needs
   `WMADAPTER_SIMULATE_MEDIA=true`.
 - Qwen Login and chat now share one independently launched Chromium, reached over CDP. It runs headed (on Xvfb when there is no display) and stays running after the sign-in panel closes.
+
 ### Fixed
 - Chat requests with an explicit conversation ID use separate browser tabs per conversation.
 - Profile maintenance returns HTTP 409 while conversation tabs are active, so maintenance cannot close them.
@@ -36,6 +40,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Remote sign-in now maps pointer movement and release to the displayed image area, excluding the canvas border and clipping to the viewport.
 
 - The remote sign-in viewport forwards manual drag gestures. The test server runs Chromium headless by default, matching VPS operation.
+- API pool key usage counters now reset after 60 seconds and 24 hours. Before, they
+  only grew.
+- Automatic routes recheck a pool key's local quota before every attempt: after a
+  429 rotation, a key whose quota is already spent is skipped instead of being
+  dispatched to, and the request falls back to the next candidate.
 
 ### Removed
 

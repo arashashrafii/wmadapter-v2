@@ -256,6 +256,29 @@ Manage routing in **Routing & Combos**:
 - `coding/balanced` *(Combo, `priority_fallback`, `allowExperimentalWeb: true`)*: `gemini-4-hydrogen` -> `glm-4.7-flash` -> `deepseek-chat`.
 - `reasoning/deep` *(Combo, `priority_fallback`, `allowExperimentalWeb: true`)*: `gemini-4-hydrogen` -> `deepseek-reasoner` -> `qwen3.8-max`.
 
+### Free API priority in automatic routes
+For `auto/*` requests, healthy official free API models come first: the models on the
+built-in free lists of the Gemini and Z.ai pools. A free model only gets this priority
+inside a category whose candidate list includes it — by default those lists are seeded
+from model capabilities (for example a fast-only free model is not a `reasoning`
+candidate), and manual category edits remain authoritative. The category policy then
+orders that group and the remaining models separately. Custom APIs and other pool
+models get no priority, because WMAdapter cannot tell whether they are free. For
+`research` with grounded search preferred, `ai_studio_web` still comes first.
+
+A pool model is left out of an automatic route when its provider is unhealthy (open
+circuit breaker or model lockout) or when no key can serve it: none assigned, all
+cooling down or disabled, or all out of their `rpmLimit` / `rpdLimit`. The next
+candidate is then used, and a dispatch that fails upstream likewise falls through to
+the next candidate. A limit of `0` means no automatic quota.
+
+Explicit model selection and combos are not changed by this priority or by the local
+limits. Usage is counted at dispatch — including an attempt that then fails upstream —
+in fixed 60-second and 24-hour windows that start at first use. They are not aligned
+with the provider's reset time. With environment-based keys, the counters restart when
+the gateway restarts. This local API-pool accounting is separate from the browser
+web-dispatch limiter, which is unchanged.
+
 ### Category Distribution Policies
 | Policy | Behavior |
 | --- | --- |

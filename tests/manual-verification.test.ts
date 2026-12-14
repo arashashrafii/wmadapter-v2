@@ -16,6 +16,11 @@ import {
   toManualVerificationState,
 } from "../src/server/resilience/manualVerification";
 import type { AppContext } from "../src/server/app/context";
+import { encryptSecret } from "../src/server/crypto";
+import { ResilienceManager } from "../src/server/resilience";
+import { FileStoreRepository } from "../src/server/store";
+import { SmartGatewayRouter } from "../src/server/routerV2";
+import type { BrowserDriver } from "../src/server/browserDriver";
 
 /* -------------------------------------------------------------------------- */
 /* Pure contract: classification + state mapping                              */
@@ -156,6 +161,114 @@ test("listActiveHolds carries attempt id and waiting state", () => {
   assert.equal(holds[0].challengeType, "login_wall");
 });
 
+test("two holders wake resolved but only the first claim resumes (axis 1)", async () => {
+  const links = manager();
+  const attempt = links.createChallengeSession({
+    providerId: "deepseek_web", providerName: "DeepSeek", jobId: "job-two-holders", challengeType: "captcha",
+    driverMode: "simulated", purpose: "provider_test_chat",
+  });
+  let reruns = 0;
+  const holder = async () => {
+    const outcome = await links.waitForResolution(attempt.jti, 5_000);
+    if (outcome === "resolved" && links.claimManualVerificationResume(attempt.jti)) reruns += 1;
+  };
+  const first = holder();
+  const second = holder();
+  assert.ok(links.resolveToken(attempt.token));
+  await Promise.all([first, second]);
+  assert.equal(reruns, 1, "exactly one holder may resume the original operation");
+});
+
+test("waitForResolution on an already-expired attempt returns timeout immediately (axis 1)", async () => {
+  const links = manager();
+  const attempt = links.createChallengeSession({
+    providerId: "deepseek_web", providerName: "DeepSeek", jobId: "job-late-waiter", challengeType: "captcha",
+    driverMode: "simulated", purpose: "provider_test_chat",
+  });
+  assert.equal(await links.waitForResolution(attempt.jti, 1_000), "timeout");
+  assert.equal(links.getManualVerificationStatus(attempt.jti)?.state, "expired");
+  const late = await Promise.race([
+    links.waitForResolution(attempt.jti, 60_000),
+    new Promise((resolve) => setTimeout(() => resolve("still-waiting"), 300)),
+  ]);
+  assert.equal(late, "timeout", "an expired attempt must not hold a late waiter for the full timeout");
+});
+
+test("hold timeout wakes every waiter, not only the timing-out holder (axis 1/2)", async () => {
+  const links = manager();
+  const attempt = links.createChallengeSession({
+    providerId: "qwen_web", providerName: "Qwen", jobId: "job-two-waiters-timeout", challengeType: "cloudflare",
+    driverMode: "simulated", purpose: "chat_stream",
+  });
+  const short = links.waitForResolution(attempt.jti, 1_000);
+  const long = links.waitForResolution(attempt.jti, 60_000);
+  assert.equal(await short, "timeout");
+  const longOutcome = await Promise.race([
+    long,
+    new Promise((resolve) => setTimeout(() => resolve("still-waiting"), 300)),
+  ]);
+  assert.equal(longOutcome, "timeout", "expiry must free every holder's slot/waiter");
+  assert.equal(links.listActiveHolds().length, 0);
+});
+
+test("a cancelled attempt's token stays dead after the consumed-jti prune (axis 1/2)", () => {
+  const links = manager();
+  const victim = links.createChallengeSession({
+    providerId: "z_ai_web", providerName: "Z.ai", jobId: "job-prune-victim", challengeType: "captcha",
+    driverMode: "simulated", purpose: "provider_test_chat",
+  });
+  assert.equal(links.cancelManualVerification(victim.jti), true);
+  // Push >1000 consumed jtis so pruneExpired drops the oldest 200 (victim included).
+  for (let i = 0; i < 1100; i++) {
+    const filler = links.createChallengeSession({
+      providerId: "z_ai_web", providerName: "Z.ai", jobId: `job-prune-filler-${i}`, challengeType: "captcha",
+      driverMode: "simulated", purpose: "provider_test_chat",
+    });
+    assert.ok(links.resolveToken(filler.token));
+  }
+  assert.equal(links.resolveToken(victim.token), null, "a cancelled token must never resolve again");
+  assert.equal(links.getManualVerificationStatus(victim.jti)?.state, "cancelled");
+});
+
+test("cancelByJobId (chat job cancel) leaves cookie-validation attempts to #23 (axis 3)", async () => {
+  const links = manager();
+  const attempt = links.createChallengeSession({
+    providerId: "qwen_web", providerName: "Qwen", jobId: "cookie-check-1", challengeType: "captcha",
+    driverMode: "simulated", purpose: "cookie_validation", validationCandidate: "candidate",
+  });
+  links.cancelByJobId("cookie-check-1");
+  assert.equal(links.getCookieValidationCandidate(attempt.token), "candidate");
+  assert.equal(links.cookieValidationStatus(attempt.jti)?.status, "pending");
+  assert.equal(await links.cancelCookieValidation(attempt.jti), true);
+});
+
+test("repeated cancelled/resolved attempts leave no active holds or live tokens (axis 2)", () => {
+  const links = manager();
+  const attempts: Array<{ jti: string; token: string }> = [];
+  for (let i = 0; i < 25; i++) {
+    const attempt = links.createChallengeSession({
+      providerId: "ai_studio_web", providerName: "AI Studio", jobId: `job-repeat-${i}`, challengeType: "captcha",
+      driverMode: "simulated", purpose: "provider_test_chat",
+    });
+    attempts.push(attempt);
+    if (i % 2 === 0) {
+      assert.equal(links.cancelManualVerification(attempt.jti), true);
+    } else {
+      assert.ok(links.resolveToken(attempt.token));
+      assert.equal(links.claimManualVerificationResume(attempt.jti), true);
+    }
+  }
+  assert.equal(links.listActiveHolds().length, 0, "no leaked active holds after repeated attempts");
+  for (const [i, attempt] of attempts.entries()) {
+    assert.equal(links.resolveToken(attempt.token), null, `attempt ${i} token must stay dead`);
+    assert.equal(links.claimManualVerificationResume(attempt.jti), false, `attempt ${i} must not resume again`);
+    assert.equal(
+      links.getManualVerificationStatus(attempt.jti)?.state,
+      i % 2 === 0 ? "cancelled" : "resolved",
+    );
+  }
+});
+
 /* -------------------------------------------------------------------------- */
 /* Admin diagnostics routes: every browser-backed provider, mock driver       */
 /* -------------------------------------------------------------------------- */
@@ -263,7 +376,7 @@ async function setup(
   const tokenOf = (challengeUrl: string) => new URL(challengeUrl).pathname.split("/").pop()!;
   const pollStatus = async (attemptId: string) =>
     (await request(`/admin/manual-verification/${attemptId}`)).body;
-  return { providerId, request, tokenOf, pollStatus, log };
+  return { providerId, request, tokenOf, pollStatus, log, links };
 }
 
 for (const providerId of WEB_PROVIDER_IDS) {
@@ -361,3 +474,195 @@ for (const providerId of ["ai_studio_web", "z_ai_web"] as const) {
     assert.ok(s.log.resumed.includes(providerId));
   });
 }
+
+/* -------------------------------------------------------------------------- */
+/* Race coverage: concurrent verify, verify-vs-cancel (axis 1)                */
+/* -------------------------------------------------------------------------- */
+
+test("concurrent duplicate verify calls succeed exactly once (second is 410)", async (t) => {
+  const s = await setup(t, "qwen_web");
+  const started = await s.request("/admin/providers/qwen_web/test-chat", "POST");
+  assert.equal(started.status, 202, JSON.stringify(started.body));
+  const attemptId = String(started.body.attemptId);
+  const token = s.tokenOf(started.body.challengeUrl);
+  const [a, b] = await Promise.all([
+    s.request(`/api/challenge/${token}/verify`, "POST", {}),
+    s.request(`/api/challenge/${token}/verify`, "POST", {}),
+  ]);
+  assert.deepEqual(
+    [a.status, b.status].sort((x, y) => x - y),
+    [200, 410],
+    "exactly one concurrent verify may consume the one-time token",
+  );
+  await until(async () => (await s.pollStatus(attemptId)).result === "OK", "resumed once");
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(s.log.inferCalls, 2, "the held turn re-ran exactly once despite concurrent verifies");
+});
+
+test("verify racing cancel has exactly one winner and a consistent outcome (axis 1)", async (t) => {
+  const s = await setup(t, "z_ai_web");
+  const started = await s.request("/admin/providers/z_ai_web/test-chat", "POST");
+  assert.equal(started.status, 202, JSON.stringify(started.body));
+  const attemptId = String(started.body.attemptId);
+  const token = s.tokenOf(started.body.challengeUrl);
+  const [verified, cancelled] = await Promise.all([
+    s.request(`/api/challenge/${token}/verify`, "POST", {}),
+    s.request(`/admin/manual-verification/${attemptId}`, "DELETE"),
+  ]);
+  const verifyWon = verified.status === 200;
+  const cancelWon = cancelled.body.cancelled === true;
+  assert.notEqual(
+    verifyWon,
+    cancelWon,
+    `verify status=${verified.status} cancel body=${JSON.stringify(cancelled.body)}`,
+  );
+  if (verifyWon) {
+    await until(async () => (await s.pollStatus(attemptId)).result === "OK", "verify-won resume");
+    assert.equal(s.log.inferCalls, 2);
+  } else {
+    assert.equal(verified.status, 410);
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(s.log.inferCalls, 1, "cancelled attempt must not resume");
+    assert.equal((await s.pollStatus(attemptId)).state, "cancelled");
+  }
+});
+
+test("generic manual-verification endpoints refuse cookie-validation attempts (#23 separation)", async (t) => {
+  const s = await setup(t, "qwen_web");
+  const attempt = s.links.createChallengeSession({
+    providerId: "qwen_web", providerName: "Qwen", jobId: "cookie-check-http", challengeType: "captcha",
+    driverMode: "simulated", purpose: "cookie_validation", validationCandidate: "candidate",
+  });
+  const status = await s.request(`/admin/manual-verification/${attempt.jti}`);
+  assert.equal(status.status, 404, "cookie-validation attempts are invisible to the generic status endpoint");
+  const del = await s.request(`/admin/manual-verification/${attempt.jti}`, "DELETE");
+  assert.equal(del.body.cancelled, false, "generic cancel must not consume a #23 attempt");
+  assert.equal(s.links.cookieValidationStatus(attempt.jti)?.status, "pending");
+  assert.equal(await s.links.cancelCookieValidation(attempt.jti), true);
+});
+
+/* -------------------------------------------------------------------------- */
+/* Chat stream (router) races: snapshot classification + resumed failure     */
+/* -------------------------------------------------------------------------- */
+
+function setupChallengeRouter(driver: BrowserDriver) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "manual-verification-router-"));
+  const prev = {
+    data: process.env.WMADAPTER_DATA_DIR,
+    profiles: process.env.WMADAPTER_PROFILES_DIR,
+    key: process.env.WMADAPTER_MASTER_KEY,
+    secret: process.env.WMADAPTER_SESSION_SECRET,
+  };
+  process.env.WMADAPTER_DATA_DIR = path.join(root, "data");
+  process.env.WMADAPTER_PROFILES_DIR = path.join(root, "profiles");
+  process.env.WMADAPTER_MASTER_KEY = "manual-verification-router-key";
+  process.env.WMADAPTER_SESSION_SECRET = "manual-verification-router-secret";
+  fs.mkdirSync(process.env.WMADAPTER_DATA_DIR, { recursive: true });
+  fs.mkdirSync(process.env.WMADAPTER_PROFILES_DIR, { recursive: true });
+  const store = new FileStoreRepository();
+  store.update((draft) => {
+    draft.webProviders.deepseek_web.enabled = true;
+    draft.webProviders.deepseek_web.antiBot.minJitterMs = 0;
+    draft.webProviders.deepseek_web.antiBot.maxJitterMs = 0;
+    draft.webProviders.deepseek_web.encryptedStorageState = encryptSecret("{}");
+    draft.settings.challengeHoldTimeoutSeconds = 30;
+    draft.settings.challengeFallbackStatus = 503;
+  });
+  const resilience = new ResilienceManager(store);
+  const router = new SmartGatewayRouter(store, resilience, driver);
+  const cleanup = () => {
+    store.close();
+    fs.rmSync(root, { recursive: true, force: true });
+    for (const [name, value] of [
+      ["WMADAPTER_DATA_DIR", prev.data],
+      ["WMADAPTER_PROFILES_DIR", prev.profiles],
+      ["WMADAPTER_MASTER_KEY", prev.key],
+      ["WMADAPTER_SESSION_SECRET", prev.secret],
+    ] as const) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  };
+  return { router, cleanup };
+}
+
+function challengeRouterDriver(infer: () => Promise<{ content: string; finish_reason: string }>) {
+  const driver = {
+    mode: "playwright",
+    failedChallenge: null as { type: string; detail: string } | null,
+    infer,
+    checkHealth: async () => ({ ok: true, challengeType: null, detail: "ok", driverMode: "playwright" }),
+    discoverModels: async () => [],
+    verifySelectors: async () => [],
+    extractInteractiveSnapshot: async () => ({ nodes: [], byteLength: 0 }),
+    generateImage: async () => ({ buffer: Buffer.alloc(0), mimeType: "image/png" }),
+    openInteractiveStream: async () => {
+      throw new Error("not used");
+    },
+  };
+  return driver as unknown as BrowserDriver & { failedChallenge: typeof driver.failedChallenge };
+}
+
+test("chat stream holds on a snapshot-only driver classification and resumes once (axis 4)", async (t) => {
+  let calls = 0;
+  const driver = challengeRouterDriver(async () => {
+    calls += 1;
+    if (calls === 1) {
+      // Snapshot-only classification: the thrown error carries no challengeType.
+      driver.failedChallenge = { type: "captcha", detail: "snapshot challenge" };
+      throw new Error("snapshot challenge");
+    }
+    driver.failedChallenge = null;
+    return { content: "OK", finish_reason: "stop" };
+  });
+  const { router, cleanup } = setupChallengeRouter(driver);
+  t.after(cleanup);
+  let linkInfo: { token: string; attemptId: string; state: string; challengeType: string } | undefined;
+  const result = await router.executeChat({
+    jobId: "job-snapshot-only",
+    idempotencyKey: null,
+    client: "API",
+    chat: { model: "deepseek_web/deepseek-chat", messages: [{ role: "user", content: "hi" }] } as never,
+    structuredOutput: null,
+    conversationId: "conv-snapshot-only",
+    onChallengeLink: (info) => {
+      linkInfo = info;
+      setTimeout(() => router.challengeLinks.resolveToken(info.token), 0);
+    },
+  });
+  assert.equal(result.result.content, "OK");
+  assert.equal(calls, 2, "original turn re-ran exactly once after verification");
+  assert.equal(linkInfo?.state, "waiting");
+  assert.equal(linkInfo?.challengeType, "captcha", "chat stream uses the same driver classification as diagnostics");
+  assert.ok(linkInfo?.attemptId);
+  assert.equal(router.challengeLinks.resolveToken(linkInfo!.token), null, "token stays one-time after resume");
+});
+
+test("a failing resumed chat turn marks the job failed, not stuck awaiting verification (axis 2)", async (t) => {
+  let calls = 0;
+  const driver = challengeRouterDriver(async () => {
+    calls += 1;
+    if (calls === 1) throw Object.assign(new Error("challenge"), { challengeType: "captcha" });
+    throw new Error("resumed boom");
+  });
+  const { router, cleanup } = setupChallengeRouter(driver);
+  t.after(cleanup);
+  await assert.rejects(
+    router.executeChat({
+      jobId: "job-resumed-fails",
+      idempotencyKey: null,
+      client: "API",
+      chat: { model: "deepseek_web/deepseek-chat", messages: [{ role: "user", content: "hi" }] } as never,
+      structuredOutput: null,
+      conversationId: "conv-resumed-fails",
+      onChallengeLink: (info) => {
+        setTimeout(() => router.challengeLinks.resolveToken(info.token), 0);
+      },
+    }),
+    /resumed boom/,
+  );
+  assert.equal(calls, 2, "resume attempted the original turn exactly once");
+  const job = router.listJobs().jobs.find((j) => j.id === "job-resumed-fails");
+  assert.equal(job?.status, "failed", "job record must not stay active (awaiting/running) after a failed resume");
+  assert.match(job?.errorMessage ?? "", /resumed boom/);
+});
