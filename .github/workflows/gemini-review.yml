@@ -72,7 +72,7 @@ jobs:
           settings: |-
             {
               "model": {
-                "maxSessionTurns": 25
+                "maxSessionTurns": 10
               },
               "telemetry": {
                 "enabled": true,
@@ -112,6 +112,8 @@ jobs:
             }
           prompt: >-
             Review pull request #${{ github.event.pull_request.number }} in ${{ github.repository }}.
-            Inspect the changes and relevant surrounding code. Report concrete bugs and risks
-            through the configured GitHub pull request review tools. If there are no findings,
-            submit an approval review with a concise summary.
+            Use only the GitHub MCP tools. Read the PR diff with pull_request_read (method get_diff).
+            Report the most important concrete findings in a concise summary. Then submit exactly
+            one formal review with pull_request_review_write (method create, event COMMENT, body
+            containing the summary). If there are no findings, say so in that review. Avoid shell
+            and local file tools, inline comments, pending reviews, and separate PR comments.
