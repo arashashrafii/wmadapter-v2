@@ -1,4 +1,9 @@
-import type { ChatMessage, ProviderResult, StructuredOutputSpec } from "../../contract";
+import {
+  type ChatMessage,
+  type ProviderResult,
+  type StructuredOutputSpec,
+  structuredOutputInstruction,
+} from "../../contract";
 import {
   attachResponseInterceptor,
   type PlaywrightLikePage,
@@ -156,6 +161,7 @@ export class AiStudioWebAdapter {
     model: string,
     messages: ChatMessage[],
     onDispatch?: () => void,
+    structuredOutput?: StructuredOutputSpec | null,
   ): Promise<ProviderResult> {
     const playground = cfg.playgroundConfig ?? createDefaultAiStudioPlaygroundConfig();
     const selectors = cfg.selectorProfile.selectors;
@@ -214,10 +220,17 @@ export class AiStudioWebAdapter {
 
     await this.applyPlaygroundTogglesOnPage(page, playground);
 
-    const promptText = messages
+    const basePrompt = messages
       .map((m) => `[${m.role.toUpperCase()}]\n${messageToPlain(m.content)}`)
       .join("\n\n")
       .trim();
+    // This adapter renders the prompt itself (it ignores the router's
+    // budgeted promptText), so a structured-output instruction must be added
+    // here too — once, unless the messages already carry it.
+    const instruction = structuredOutput ? structuredOutputInstruction(structuredOutput) : null;
+    const promptText = instruction && !basePrompt.includes(instruction)
+      ? `${basePrompt}\n\n${instruction}`
+      : basePrompt;
 
     const tap = attachResponseInterceptor(page, "ai_studio_web");
     try {

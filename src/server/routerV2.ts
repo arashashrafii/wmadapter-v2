@@ -1,6 +1,7 @@
 import { HttpError } from "../validation";
 import crypto from "node:crypto";
 import type { ChatRequest, ProviderResult, StructuredOutputSpec } from "../contract";
+import { structuredOutputRepairPrompt } from "../contract";
 import { type HealSelectorsResult, SelectorHealerService } from "./browser/selectorHealer";
 import { type BrowserDriver, PlaywrightDriver } from "./browserDriver";
 import { ModelDiscoveryService } from "./discovery/modelDiscovery";
@@ -29,6 +30,7 @@ import {
 } from "./resilience";
 import { ChallengeHoldExpiredError, ChallengeLinkManager } from "./resilience/challengeLinks";
 import { classifyChallengeFailure, type ManualVerificationState } from "./resilience/manualVerification";
+import { providerFailureHttpError } from "./http/errors";
 import { mediaNotSupported } from "./http/media";
 import { DispatchCancelledError, ProviderCapacityError } from "./resilience/dispatchWindow";
 import { currentUsage } from "./routing/apiQuota";
@@ -666,6 +668,7 @@ export class SmartGatewayRouter {
 
     const hops: FallbackHopTrace[] = [];
     let capacityError: ProviderCapacityError | null = null;
+    let lastProviderError: unknown = null;
 
     for (let idx = 0; idx < candidates.length; idx++) {
       const step = candidates[idx];
@@ -734,6 +737,7 @@ export class SmartGatewayRouter {
           this.loadDistributor.recordModelExecution(step.providerId, step.modelId, latencyMs, false);
           const is429 =
             err instanceof Error && (err.message.includes("429") || err.message.includes("cooldown"));
+          if (!(err instanceof BreakerOpenError)) lastProviderError = err;
           this.telemetry.record({
             outcome: is429 ? "rate_limit_429" : "error",
             clientName: params.client,
@@ -812,6 +816,7 @@ export class SmartGatewayRouter {
           this.loadDistributor.recordModelExecution(step.providerId, step.modelId, latencyMs, false);
           const is429 =
             err instanceof Error && (err.message.includes("429") || err.message.includes("cooldown"));
+          if (!(err instanceof BreakerOpenError)) lastProviderError = err;
           this.telemetry.record({
             outcome: is429 ? "rate_limit_429" : "error",
             clientName: params.client,
@@ -879,6 +884,7 @@ export class SmartGatewayRouter {
           const latencyMs = Date.now() - hopStart;
           this.loadDistributor.recordModelExecution(step.providerId, step.modelId, latencyMs, false);
           const is429 = err instanceof Error && err.message.includes("429");
+          if (!(err instanceof BreakerOpenError)) lastProviderError = err;
           this.telemetry.record({
             outcome: is429 ? "rate_limit_429" : "error",
             clientName: params.client,
@@ -921,6 +927,7 @@ export class SmartGatewayRouter {
         tool_choice: params.chat.tool_choice,
         budgetChars: webBudget,
         promptSuffix: data.settings.webToolBridgePromptSuffix,
+        structuredOutput: params.structuredOutput,
       });
       const webMessages = budgetedWeb.messages;
       budgeted.promptChars = budgetedWeb.promptChars;
@@ -965,16 +972,23 @@ export class SmartGatewayRouter {
             );
           },
           callableTools as unknown as Array<{ function?: { name?: string } }>,
-          allowRepair ? async () => this.driver.infer(
+          allowRepair ? async (feedback) => this.driver.infer(
             cfg,
             step.modelId,
             bridgedChat.messages,
             params.structuredOutput,
             params.requireLiveWeb ?? false,
             Boolean(params.requireLiveWeb && cfg.encryptedStorageState),
-            { conversationId: params.tabConversationId, promptText: `${webPromptText}\n\nYour previous response was empty or did not follow the required response protocol. Give a valid user-facing text response now. Do not call tools or repeat any action.`, onDispatch },
+            {
+              conversationId: params.tabConversationId,
+              promptText: feedback && params.structuredOutput
+                ? `${webPromptText}\n\n${structuredOutputRepairPrompt(params.structuredOutput, feedback.originalContent, feedback.validationError)}`
+                : `${webPromptText}\n\nYour previous response was empty or did not follow the required response protocol. Give a valid user-facing text response now. Do not call tools or repeat any action.`,
+              onDispatch,
+            },
           ) : undefined,
           params.chat.messages.slice(Math.max(0, params.chat.messages.map((message) => message.role).lastIndexOf("user"))).some((message) => message.role === "tool"),
+          params.structuredOutput,
         );
       };
 
@@ -1101,6 +1115,9 @@ export class SmartGatewayRouter {
                   onDispatch,
                 }),
               callableTools as unknown as Array<{ function?: { name?: string } }>,
+              undefined,
+              false,
+              params.structuredOutput,
             );
             hops.push({
               providerId: webCfg.id,
@@ -1339,6 +1356,7 @@ export class SmartGatewayRouter {
             detail: drift.reason,
           });
         } else {
+          lastProviderError = err;
           this.telemetry.record({
             outcome: "error",
             clientName: params.client,
@@ -1398,6 +1416,9 @@ export class SmartGatewayRouter {
     });
     // Nothing was contacted and a web cap was one of the reasons: say so.
     if (capacityError && !contacted) throw capacityError;
+    // A contacted provider failed: surface its public error kind (429/504/502),
+    // with internal detail suppressed by the mapper.
+    if (contacted && lastProviderError !== null) throw providerFailureHttpError(lastProviderError);
     throw new Error(jobRec.errorMessage);
   }
 
