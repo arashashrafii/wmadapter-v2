@@ -517,6 +517,7 @@ export class SmartGatewayRouter {
     chat: ChatRequest;
     structuredOutput: StructuredOutputSpec | null;
     conversationId: string;
+    tabConversationId?: string;
     taskHeader?: string | null;
     requestOriginUrl?: string;
     simulateChallenge?: boolean;
@@ -903,9 +904,12 @@ export class SmartGatewayRouter {
       const webPromptText = budgetedWeb.promptText;
 
       // Runs at the moment of submission, once per prompt actually sent.
+      // The cap is read fresh from the store, as PR #16 did for its setting,
+      // so a heal/retry with a refreshed config counts against the current cap.
       const onDispatch = () => {
         if (jobRec.cancelled) throw new DispatchCancelledError();
-        this.resilience.dispatchWindow.reserve(webCfg.id, webCfg.antiBot.maxRequestsPerMinute);
+        const freshCfg = this.store.get().webProviders[webCfg.id] ?? webCfg;
+        this.resilience.dispatchWindow.reserve(webCfg.id, freshCfg.antiBot.maxRequestsPerMinute);
       };
 
       const runWebTurn = async (allowRepair = true, cfg = webCfg): Promise<ProviderResult> => {
@@ -925,7 +929,7 @@ export class SmartGatewayRouter {
               params.structuredOutput,
               params.requireLiveWeb ?? false,
               Boolean(params.requireLiveWeb && cfg.encryptedStorageState),
-              { promptText: webPromptText, onDispatch },
+              { promptText: webPromptText, conversationId: params.tabConversationId, onDispatch },
             );
           },
           callableTools as unknown as Array<{ function?: { name?: string } }>,
@@ -936,7 +940,7 @@ export class SmartGatewayRouter {
             params.structuredOutput,
             params.requireLiveWeb ?? false,
             Boolean(params.requireLiveWeb && cfg.encryptedStorageState),
-            { promptText: `${webPromptText}\n\nYour previous response was empty or did not follow the required response protocol. Give a valid user-facing text response now. Do not call tools or repeat any action.`, onDispatch },
+            { conversationId: params.tabConversationId, promptText: `${webPromptText}\n\nYour previous response was empty or did not follow the required response protocol. Give a valid user-facing text response now. Do not call tools or repeat any action.`, onDispatch },
           ) : undefined,
           params.chat.messages.slice(Math.max(0, params.chat.messages.map((message) => message.role).lastIndexOf("user"))).some((message) => message.role === "tool"),
         );
@@ -1061,6 +1065,7 @@ export class SmartGatewayRouter {
               async () =>
                 this.driver.infer(refreshedCfg, step.modelId, bridgedChat.messages, params.structuredOutput, false, false, {
                   promptText: webPromptText,
+                  conversationId: params.tabConversationId,
                   onDispatch,
                 }),
               callableTools as unknown as Array<{ function?: { name?: string } }>,

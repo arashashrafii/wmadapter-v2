@@ -1,4 +1,4 @@
-import type { BrowserDriver } from "../browserDriver";
+import type { BrowserDriver, DiscoveredModelCandidate } from "../browserDriver";
 import { defaultOutboundClient, type OutboundClient } from "../outbound";
 import { isValidOutboundEndpoint, decryptSecret } from "../crypto";
 import { GEMINI_FREE_MODELS, ZAI_FREE_MODELS } from "../providersV2";
@@ -13,11 +13,27 @@ import {
   type WebProviderId,
 } from "../store";
 
+export type DiscoveryObservation = "live" | "live+default" | "cached" | "default";
+
 export interface DiscoveryResult {
   providerId: string;
   discovered: DiscoveredModelRecord[];
   newlyAddedCount: number;
+  /**
+   * What the returned catalog actually came from: models observed live on the
+   * provider during this run, the previously cached catalog, or the
+   * configured default catalog.
+   */
+  observation: DiscoveryObservation;
 }
+
+type SourcedCandidate = {
+  id: string;
+  displayName: string;
+  capabilities: ModelCapability[];
+  latency: number;
+  source: NonNullable<DiscoveredModelCandidate["source"]>;
+};
 
 const GEMINI_DISPLAY_NAMES: Record<
   string,
@@ -79,14 +95,13 @@ export class ModelDiscoveryService {
     this.getDriver = getDriver;
   }
 
-  private async fetchGeminiModels(): Promise<
-    Array<{ id: string; displayName: string; capabilities: ModelCapability[]; latency: number }>
-  > {
-    const fallback = GEMINI_FREE_MODELS.map((id) => ({
+  private async fetchGeminiModels(): Promise<SourcedCandidate[]> {
+    const fallback: SourcedCandidate[] = GEMINI_FREE_MODELS.map((id) => ({
       id,
       displayName: GEMINI_DISPLAY_NAMES[id]?.displayName ?? `${id} (Gemini Free API)`,
       capabilities: GEMINI_DISPLAY_NAMES[id]?.capabilities ?? inferCapabilitiesFromModelId(id),
       latency: GEMINI_DISPLAY_NAMES[id]?.latency ?? 420,
+      source: "default",
     }));
 
     const data = this.store.get();
@@ -112,21 +127,22 @@ export class ModelDiscoveryService {
       const body = (await res.json()) as { data?: Array<{ id?: string }> };
       if (!Array.isArray(body.data) || body.data.length === 0) return fallback;
 
-      const merged = new Map<
-        string,
-        { id: string; displayName: string; capabilities: ModelCapability[]; latency: number }
-      >(fallback.map((m) => [m.id, m]));
+      const merged = new Map<string, SourcedCandidate>(fallback.map((m) => [m.id, m]));
       for (const item of body.data) {
         const rawId = String(item.id ?? "")
           .replace(/^models\//, "")
           .trim();
         if (!rawId || !rawId.includes("gemini")) continue;
-        if (!merged.has(rawId)) {
+        const existing = merged.get(rawId);
+        if (existing) {
+          merged.set(rawId, { ...existing, source: "live" });
+        } else {
           merged.set(rawId, {
             id: rawId,
             displayName: `${rawId} (Gemini API)`,
             capabilities: inferCapabilitiesFromModelId(rawId),
             latency: 450,
+            source: "live",
           });
         }
       }
@@ -136,14 +152,13 @@ export class ModelDiscoveryService {
     }
   }
 
-  private async fetchZaiModels(): Promise<
-    Array<{ id: string; displayName: string; capabilities: ModelCapability[]; latency: number }>
-  > {
-    const fallback = ZAI_FREE_MODELS.map((id) => ({
+  private async fetchZaiModels(): Promise<SourcedCandidate[]> {
+    const fallback: SourcedCandidate[] = ZAI_FREE_MODELS.map((id) => ({
       id,
       displayName: ZAI_DISPLAY_NAMES[id]?.displayName ?? `${id} (Z.ai Free API)`,
       capabilities: ZAI_DISPLAY_NAMES[id]?.capabilities ?? inferCapabilitiesFromModelId(id),
       latency: ZAI_DISPLAY_NAMES[id]?.latency ?? 320,
+      source: "default",
     }));
 
     const data = this.store.get();
@@ -167,19 +182,20 @@ export class ModelDiscoveryService {
       const body = (await res.json()) as { data?: Array<{ id?: string }> };
       if (!Array.isArray(body.data) || body.data.length === 0) return fallback;
 
-      const merged = new Map<
-        string,
-        { id: string; displayName: string; capabilities: ModelCapability[]; latency: number }
-      >(fallback.map((m) => [m.id, m]));
+      const merged = new Map<string, SourcedCandidate>(fallback.map((m) => [m.id, m]));
       for (const item of body.data) {
         const rawId = String(item.id ?? "").trim();
         if (!rawId) continue;
-        if (!merged.has(rawId)) {
+        const existing = merged.get(rawId);
+        if (existing) {
+          merged.set(rawId, { ...existing, source: "live" });
+        } else {
           merged.set(rawId, {
             id: rawId,
             displayName: `${rawId} (Z.ai API)`,
             capabilities: inferCapabilitiesFromModelId(rawId),
             latency: 360,
+            source: "live",
           });
         }
       }
@@ -189,24 +205,20 @@ export class ModelDiscoveryService {
     }
   }
 
-  private async fetchCustomApiModels(
-    providerId: string,
-  ): Promise<Array<{ id: string; displayName: string; capabilities: ModelCapability[]; latency: number }>> {
+  private async fetchCustomApiModels(providerId: string): Promise<SourcedCandidate[]> {
     const custom = this.store.get().customApis.find((c) => c.id === providerId);
     if (!custom) {
       throw new Error(`Unknown provider: ${providerId}`);
     }
 
-    const merged = new Map<
-      string,
-      { id: string; displayName: string; capabilities: ModelCapability[]; latency: number }
-    >();
+    const merged = new Map<string, SourcedCandidate>();
     for (const id of custom.models) {
       merged.set(id, {
         id,
         displayName: `${id} (${custom.name})`,
         capabilities: inferCapabilitiesFromModelId(id),
         latency: custom.avgLatencyMs || 600,
+        source: "default",
       });
     }
 
@@ -227,12 +239,17 @@ export class ModelDiscoveryService {
           if (Array.isArray(body.data)) {
             for (const item of body.data) {
               const id = String(item.id ?? "").trim();
-              if (id && !merged.has(id)) {
+              if (!id) continue;
+              const existing = merged.get(id);
+              if (existing) {
+                merged.set(id, { ...existing, source: "live" });
+              } else {
                 merged.set(id, {
                   id,
                   displayName: `${id} (${custom.name})`,
                   capabilities: inferCapabilitiesFromModelId(id),
                   latency: custom.avgLatencyMs || 600,
+                  source: "live",
                 });
               }
             }
@@ -249,12 +266,7 @@ export class ModelDiscoveryService {
   async discoverForProvider(providerId: string): Promise<DiscoveryResult> {
     const data = this.store.get();
     let tosRisk: TosRiskClass = "safe";
-    let candidates: Array<{
-      id: string;
-      displayName: string;
-      capabilities: ModelCapability[];
-      latency: number;
-    }> = [];
+    let candidates: SourcedCandidate[] = [];
 
     if (providerId === "gemini_api") {
       tosRisk = "safe";
@@ -266,16 +278,43 @@ export class ModelDiscoveryService {
       tosRisk = "experimental/web";
       const webCfg = data.webProviders[providerId as WebProviderId];
       const found = await this.getDriver().discoverModels(webCfg);
-      candidates = found.map((c) => ({
-        id: c.id,
-        displayName: c.displayName,
-        capabilities: c.capabilities.length > 0 ? c.capabilities : inferCapabilitiesFromModelId(c.id),
-        latency: webCfg.avgLatencyMs || 2400,
-      }));
+      // No live observation this run: prefer the previously cached catalog
+      // over presenting the default catalog as a fresh discovery.
+      const cached = this.store.get().discoveredModels.filter((model) => model.providerId === providerId);
+      const hasPreviousLiveObservation = cached.some(
+        (model) => model.source === "discovered" && model.lastDiscoveredAt != null,
+      );
+      const selected =
+        !found.some((model) => model.source === "live") && hasPreviousLiveObservation
+          ? cached.map((model) => ({
+              id: model.id,
+              displayName: model.displayName,
+              capabilities: model.capabilities,
+              latency: webCfg.avgLatencyMs || 2400,
+              source: "cached" as const,
+            }))
+          : found.map((c) => ({
+              id: c.id,
+              displayName: c.displayName,
+              capabilities: c.capabilities.length > 0 ? c.capabilities : inferCapabilitiesFromModelId(c.id),
+              latency: webCfg.avgLatencyMs || 2400,
+              source: c.source ?? ("default" as const),
+            }));
+      candidates = selected;
     } else {
       tosRisk = "safe";
       candidates = await this.fetchCustomApiModels(providerId);
     }
+
+    const sources = new Set(candidates.map((cand) => cand.source));
+    const observation: DiscoveryObservation =
+      sources.has("live") && sources.has("default")
+        ? "live+default"
+        : sources.has("live")
+          ? "live"
+          : sources.has("cached")
+            ? "cached"
+            : "default";
 
     const nowIso = new Date().toISOString();
     const nowMs = Date.now();
@@ -289,8 +328,12 @@ export class ModelDiscoveryService {
         if (existing) {
           existing.displayName = cand.displayName;
           existing.capabilities = cand.capabilities;
-          existing.source = "discovered";
-          existing.lastDiscoveredAt = nowIso;
+          // Only a live observation may claim a discovery timestamp; cached
+          // and default rows keep whatever provenance they already had.
+          if (cand.source === "live") {
+            existing.source = "discovered";
+            existing.lastDiscoveredAt = nowIso;
+          }
         } else {
           newlyAddedCount += 1;
           draft.discoveredModels.push({
@@ -300,8 +343,8 @@ export class ModelDiscoveryService {
             capabilities: cand.capabilities,
             tosRisk,
             isEnabled: true,
-            source: "discovered",
-            lastDiscoveredAt: nowIso,
+            source: cand.source === "live" ? "discovered" : "builtin",
+            lastDiscoveredAt: cand.source === "live" ? nowIso : null,
             stats: {
               requestsLastHour: 0,
               requestsLastHourResetAt: nowMs,
@@ -347,7 +390,7 @@ export class ModelDiscoveryService {
     );
 
     const updated = this.store.get().discoveredModels.filter((m) => m.providerId === providerId);
-    return { providerId, discovered: updated, newlyAddedCount };
+    return { providerId, discovered: updated, newlyAddedCount, observation };
   }
 
   toggleModelEnabled(providerId: string, modelId: string): DiscoveredModelRecord {

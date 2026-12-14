@@ -293,6 +293,8 @@ test(
         [{ role: "user", content: "Reply with OK" }],
         null,
         true,
+        false,
+        { conversationId: "fixture-a" },
       );
       assert.equal(reply.content, "OK");
       const second = await driver.infer(
@@ -301,11 +303,59 @@ test(
         [{ role: "user", content: "Second turn" }],
         null,
         true,
+        false,
+        { conversationId: "fixture-a" },
       );
       assert.equal(second.content, "OK");
       // One load for checkHealth, one for the first turn; the second turn must
       // reuse the warm page instead of opening a new Chromium/chat.
       assert.equal(pageLoads, 2, `expected warm session reuse, saw ${pageLoads} page loads`);
+
+      const run = (conversationId: string) => driver.infer(
+        provider as never, "deepseek-chat", [{ role: "user", content: "Fixture turn" }],
+        null, true, false, { conversationId },
+      );
+      await Promise.all([run("fixture-a"), run("fixture-b")]);
+      const { sessions } = driver as unknown as {
+        sessions: Map<string, { conversationPages: Map<string, { close(): Promise<void>; isClosed(): boolean }> }>;
+      };
+      const pages = sessions.get(provider.profileDir)!.conversationPages;
+      const a = pages.get("fixture-a")!;
+      const b = pages.get("fixture-b")!;
+      assert.notEqual(a, b);
+      assert.equal(pageLoads, 3);
+      const busy = { statusCode: 409, message: /active conversations/i };
+      for (const maintain of [
+        () => driver.checkHealth(provider as never),
+        () => driver.discoverModels(provider as never),
+        () => driver.extractInteractiveSnapshot(provider as never),
+        () => driver.verifySelectors(provider as never, provider.selectorProfile.selectors),
+        () => driver.openInteractiveStream(provider as never, () => {}),
+      ]) {
+        await assert.rejects(maintain, busy);
+      }
+
+      // Preserve the old #22 branch's cross-profile isolation case using local health checks.
+      const qwenProvider = {
+        ...provider,
+        id: "qwen_web" as const,
+        name: "Qwen Web",
+        loginUrl: `${origin}/qwen`,
+        profileDir: path.join(tmpRoot, "qwen-profile"),
+        selectorProfile: createDefaultSelectorProfile("qwen_web"),
+        encryptedStorageState: "",
+      };
+      assert.equal((await driver.checkHealth(qwenProvider as never)).ok, true);
+      assert.equal(a.isClosed(), false);
+      assert.equal(b.isClosed(), false);
+      assert.equal(pages.get("fixture-a"), a);
+      assert.equal(pages.get("fixture-b"), b);
+
+      await a.close();
+      await run("fixture-b");
+      assert.equal(pages.get("fixture-b"), b);
+      assert.equal(b.isClosed(), false);
+      assert.equal(pageLoads, 3);
 
       // UI submission alone is not acceptance evidence. The server receives
       // one request but deliberately never responds; there must be no second
@@ -461,4 +511,213 @@ test("Enter request starting during the composer check suppresses fallback click
   tap.detach();
   assert.equal(clicks, 0);
   assert.equal(requests, 1);
+});
+
+/* -------------------------------------------------------------------------- */
+/* Model discovery vs. per-profile ownership (issue #8)                       */
+/* -------------------------------------------------------------------------- */
+
+test("model discovery waits for the profile owner and reuses its active page without navigation", async () => {
+  const { PlaywrightDriver } = await import("../src/server/browserDriver");
+  const driver = new PlaywrightDriver() as any;
+  const profileDir = "/tmp/wmadapter-discovery-fixture";
+  const cfg = {
+    id: "qwen_web",
+    name: "Qwen",
+    profileDir,
+    loginUrl: "https://example.invalid/qwen",
+    encryptedStorageState: "",
+    proxy: undefined,
+  };
+  const order: string[] = [];
+  let evaluations = 0;
+  let navigations = 0;
+  let contextCloses = 0;
+  driver.loadPlaywright = async () => ({});
+  driver.fallback.discoverModels = async () => [
+    { id: "qwen-chat", displayName: "Qwen Chat", capabilities: ["coding"] },
+  ];
+  driver.sessions.set(profileDir, {
+    context: { close: async () => { contextCloses++; } },
+    page: {
+      goto: async () => { navigations++; throw new Error("active page must not navigate"); },
+      evaluate: async () => { evaluations++; order.push("discovery"); return ["qwen3.8-max"]; },
+      locator: () => ({ count: async () => 0, first: () => ({ isVisible: async () => false }) }),
+      isClosed: () => false,
+      url: () => cfg.loginUrl,
+    },
+    conversationPages: new Map(),
+    fingerprint: JSON.stringify([cfg.encryptedStorageState, cfg.loginUrl, cfg.proxy]),
+    ready: true,
+    lastUsedMs: Date.now(),
+  });
+
+  let releaseChat!: () => void;
+  let startedChat!: () => void;
+  const chatGate = new Promise<void>((resolve) => (releaseChat = resolve));
+  const chatStarted = new Promise<void>((resolve) => (startedChat = resolve));
+  const chat = driver.queueProfileOperation(profileDir, async () => {
+    order.push("chat");
+    startedChat();
+    await chatGate;
+  });
+  await chatStarted;
+
+  const discovery = driver.discoverModels(cfg);
+  const followup = driver.queueProfileOperation(profileDir, async () => { order.push("followup"); });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(evaluations, 0, "discovery must wait while chat owns the profile");
+  assert.deepEqual(order, ["chat"]);
+
+  releaseChat();
+  await chat;
+  const result = await discovery;
+  await followup;
+
+  assert.equal(evaluations, 1);
+  assert.equal(navigations, 0, "warm discovery must not navigate the active page");
+  assert.equal(contextCloses, 0, "warm discovery must not close the active context");
+  assert.ok(driver.sessions.has(profileDir), "warm profile remains open");
+  assert.deepEqual(order, ["chat", "discovery", "followup"]);
+  assert.ok(result.some((model: { id: string; source?: string }) => model.id === "qwen3.8-max" && model.source === "live"));
+  assert.ok(result.some((model: { id: string; source?: string }) => model.id === "qwen-chat" && model.source === "default"));
+});
+
+test("failed discovery releases the profile queue and a retry succeeds on the warm page", async () => {
+  const { PlaywrightDriver } = await import("../src/server/browserDriver");
+  const driver = new PlaywrightDriver() as any;
+  const profileDir = "/tmp/wmadapter-discovery-retry-fixture";
+  const cfg = {
+    id: "qwen_web",
+    name: "Qwen",
+    profileDir,
+    loginUrl: "https://example.invalid/qwen",
+    encryptedStorageState: "",
+    proxy: undefined,
+  };
+  let failEvaluation = true;
+  let navigations = 0;
+  let contextCloses = 0;
+  driver.loadPlaywright = async () => ({});
+  driver.fallback.discoverModels = async () => [
+    { id: "qwen-chat", displayName: "Qwen Chat", capabilities: ["coding"] },
+  ];
+  driver.sessions.set(profileDir, {
+    context: { close: async () => { contextCloses++; } },
+    page: {
+      goto: async () => { navigations++; },
+      evaluate: async () => {
+        if (failEvaluation) throw new Error("local evaluation fixture failed");
+        return ["qwen3.8-max"];
+      },
+      locator: () => ({ count: async () => 0, first: () => ({ isVisible: async () => false }) }),
+      isClosed: () => false,
+      url: () => cfg.loginUrl,
+    },
+    conversationPages: new Map(),
+    fingerprint: JSON.stringify([cfg.encryptedStorageState, cfg.loginUrl, cfg.proxy]),
+    ready: true,
+    lastUsedMs: Date.now(),
+  });
+
+  await assert.rejects(
+    driver.discoverModels(cfg),
+    /page evaluation failed.*local evaluation fixture failed/i,
+  );
+  assert.equal(driver.chatTurns.has(profileDir), false, "failed discovery must release the profile queue slot");
+  assert.ok(driver.sessions.has(profileDir), "warm session survives a failed discovery");
+
+  const marker = await driver.queueProfileOperation(profileDir, async () => "ran-after-error");
+  assert.equal(marker, "ran-after-error");
+
+  failEvaluation = false;
+  const retry = await driver.discoverModels(cfg);
+  assert.ok(retry.some((model: { id: string; source?: string }) => model.id === "qwen3.8-max" && model.source === "live"));
+  assert.equal(navigations, 0, "retry reuses the warm page without navigation");
+  assert.equal(contextCloses, 0, "retry does not close the warm context");
+});
+
+test("warm-profile discovery reports login walls explicitly and releases the queue", async () => {
+  const { PlaywrightDriver } = await import("../src/server/browserDriver");
+  const driver = new PlaywrightDriver() as any;
+  const profileDir = "/tmp/wmadapter-discovery-login-fixture";
+  const cfg = {
+    id: "qwen_web",
+    name: "Qwen",
+    profileDir,
+    loginUrl: "https://example.invalid/qwen",
+    encryptedStorageState: "",
+    proxy: undefined,
+  };
+  let evaluations = 0;
+  driver.loadPlaywright = async () => ({});
+  driver.sessions.set(profileDir, {
+    context: { close: async () => {} },
+    page: {
+      evaluate: async () => { evaluations++; return []; },
+      locator: () => ({ count: async () => 1, first: () => ({ isVisible: async () => true }) }),
+      isClosed: () => false,
+      url: () => cfg.loginUrl,
+    },
+    conversationPages: new Map(),
+    fingerprint: JSON.stringify([cfg.encryptedStorageState, cfg.loginUrl, cfg.proxy]),
+    ready: true,
+    lastUsedMs: Date.now(),
+  });
+
+  await assert.rejects(driver.discoverModels(cfg), (error: Error & { challengeType?: string }) => {
+    assert.match(error.message, /login required/i);
+    assert.equal(error.challengeType, "login_wall");
+    return true;
+  });
+  assert.equal(evaluations, 0, "login wall must stop discovery before page evaluation");
+  assert.equal(driver.chatTurns.has(profileDir), false, "login-wall failure releases the profile queue");
+  assert.equal(await driver.queueProfileOperation(profileDir, async () => "next"), "next");
+});
+
+test("cold discovery reports browser failures explicitly, releases the queue, and retries", async () => {
+  const { PlaywrightDriver } = await import("../src/server/browserDriver");
+  const driver = new PlaywrightDriver() as any;
+  const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), "wmadapter-discovery-cold-"));
+  try {
+    const cfg = {
+      id: "qwen_web",
+      name: "Qwen",
+      profileDir,
+      loginUrl: "https://example.invalid/qwen",
+      encryptedStorageState: "",
+      proxy: undefined,
+    };
+    let openAttempts = 0;
+    let contextCloses = 0;
+    driver.loadPlaywright = async () => ({});
+    driver.restoreSession = async () => {};
+    driver.fallback.discoverModels = async () => [
+      { id: "qwen-chat", displayName: "Qwen Chat", capabilities: ["coding"] },
+    ];
+    driver.openContext = async () => {
+      openAttempts++;
+      if (openAttempts === 1) throw new Error("chromium launch fixture failed");
+      return {
+        pages: () => [{
+          goto: async () => {},
+          evaluate: async () => ["qwen3.8-max"],
+          locator: () => ({ count: async () => 0, first: () => ({ isVisible: async () => false }) }),
+        }],
+        newPage: async () => { throw new Error("pages() must provide the cold page"); },
+        close: async () => { contextCloses++; },
+      };
+    };
+
+    await assert.rejects(driver.discoverModels(cfg), /Model discovery failed for Qwen: chromium launch fixture failed/);
+    assert.equal(driver.chatTurns.has(profileDir), false, "cold failure releases the profile queue");
+
+    const retry = await driver.discoverModels(cfg);
+    assert.equal(openAttempts, 2);
+    assert.equal(contextCloses, 1, "cold retry closes its one-off context");
+    assert.ok(retry.some((model: { id: string; source?: string }) => model.id === "qwen3.8-max" && model.source === "live"));
+    assert.ok(retry.some((model: { id: string; source?: string }) => model.id === "qwen-chat" && model.source === "default"));
+  } finally {
+    fs.rmSync(profileDir, { recursive: true, force: true });
+  }
 });

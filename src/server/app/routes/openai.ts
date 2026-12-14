@@ -153,6 +153,7 @@ export function registerOpenAIRoutes(app: Express, ctx: AppContext): void {
             chat: { ...payload, model },
             structuredOutput,
             conversationId,
+            tabConversationId: payload.conversation_id?.trim() || undefined,
             taskHeader,
             requestOriginUrl,
             simulateChallenge,
@@ -390,6 +391,7 @@ export function registerOpenAIRoutes(app: Express, ctx: AppContext): void {
       chat: { model, messages: [{ role: "user", content: body.input }], stream: false },
       structuredOutput: null,
       conversationId,
+      tabConversationId: conversationId,
       taskHeader,
     });
     responseState.remember(exec.jobId, conversationId);

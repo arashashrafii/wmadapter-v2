@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import os from "node:os";
 
 import type { Express } from "express";
 
@@ -437,6 +438,17 @@ export function registerProviderRoutes(app: Express, ctx: AppContext): void {
     res.json({ storageStateJson: stateJson });
   });
 
+  app.get("/admin/cookie-validation/:attemptId", (req, res) => {
+    const status = gatewayRouter.challengeLinks.cookieValidationStatus(req.params.attemptId);
+    if (!status) throw new HttpError(404, "Cookie validation attempt not found or expired.");
+    res.json(status);
+  });
+
+  app.delete("/admin/cookie-validation/:attemptId", async (req, res) => {
+    const cancelled = await gatewayRouter.challengeLinks.cancelCookieValidation(req.params.attemptId);
+    res.json({ ok: true, cancelled });
+  });
+
   app.post("/admin/providers/:id/storage-state", async (req, res) => {
     const providerId = req.params.id as WebProviderId;
     const wp = store.get().webProviders[providerId];
@@ -550,9 +562,11 @@ export function registerProviderRoutes(app: Express, ctx: AppContext): void {
       const driver = gatewayRouter.getBrowserDriver();
       if (driver.mode !== "playwright")
         throw new HttpError(503, "Live checking requires Chrome. No session was saved.");
+      const validationProfileDir = fs.mkdtempSync(path.join(os.tmpdir(), "wmadapter-validation-"));
+      const validationProvider = { ...wp, encryptedStorageState, profileDir: validationProfileDir };
       try {
         await driver.infer(
-          { ...wp, encryptedStorageState },
+          validationProvider,
           wp.models[0] ?? wp.id,
           [{ role: "user", content: "Reply with OK." }],
           null,
@@ -567,10 +581,15 @@ export function registerProviderRoutes(app: Express, ctx: AppContext): void {
           ok: true,
           verificationNote: "The provider returned a live chat response. The session has not been saved.",
         });
+        await driver.closeProfile?.(validationProfileDir);
+        fs.rmSync(validationProfileDir, { recursive: true, force: true });
       } catch (error) {
         if (error instanceof HttpError) throw error;
         const message = error instanceof Error ? error.message : "";
-        const failedChallenge = (driver as PlaywrightDriver).failedChallenge;
+        const challengeType = (error as { challengeType?: string } | null)?.challengeType;
+        const failedChallenge = challengeType
+          ? { type: challengeType, detail: message }
+          : null;
         if (failedChallenge) {
           const challenge = gatewayRouter.challengeLinks.createChallengeSession({
             providerId,
@@ -579,14 +598,25 @@ export function registerProviderRoutes(app: Express, ctx: AppContext): void {
             challengeType: failedChallenge.type,
             driverMode: driver.mode,
             originBaseUrl: `${req.protocol}://${req.get("host")}`,
+            purpose: "cookie_validation",
+            validationCandidate: encryptedStorageState,
+            validationProfileDir,
           });
-          const challengeError = new HttpError(
-            409,
-            `${failedChallenge.detail} Complete human verification and validate cookies again.`,
-          );
-          challengeError.challengeUrl = challenge.challengeUrl;
-          throw challengeError;
+          gatewayRouter.challengeLinks.bindCookieValidationCleanup(challenge.token, async () => {
+            await driver.closeProfile?.(validationProfileDir);
+            fs.rmSync(validationProfileDir, { recursive: true, force: true });
+          });
+          res.status(202).json({
+            ok: true,
+            pending: true,
+            attemptId: challenge.jti,
+            challengeUrl: challenge.challengeUrl,
+            verificationNote: `${failedChallenge.detail} Complete human verification to resume this cookie validation.`,
+          });
+          return;
         }
+        await driver.closeProfile?.(validationProfileDir);
+        fs.rmSync(validationProfileDir, { recursive: true, force: true });
         const detail =
           /^(Provider page returned HTTP \d+\.|Provider login required|The provider page timed out in Chrome\.|Could not open the provider page in Chrome\.)$/.test(
             message,
@@ -675,7 +705,11 @@ export function registerProviderRoutes(app: Express, ctx: AppContext): void {
       const result = await gatewayRouter.discovery.discoverForProvider(providerId);
       res.json({ ok: true, ...result });
     } catch (err) {
-      throw new HttpError(404, err instanceof Error ? err.message : `Discovery failed for ${providerId}`);
+      if (err instanceof HttpError) throw err;
+      const message = err instanceof Error ? err.message : `Discovery failed for ${providerId}`;
+      const challengeType = (err as { challengeType?: string } | null)?.challengeType;
+      const status = challengeType === "login_wall" ? 409 : /unknown provider/i.test(message) ? 404 : 502;
+      throw new HttpError(status, message);
     }
   });
 

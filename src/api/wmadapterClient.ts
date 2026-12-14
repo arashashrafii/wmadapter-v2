@@ -71,6 +71,8 @@ export type TaskCategory = ModelCapability;
 
 export type DistributionPolicy = "least-loaded" | "sticky-spillover" | "round-robin" | "api-first-then-web";
 
+export type DiscoveryObservation = "live" | "live+default" | "cached" | "default";
+
 export interface DiscoveredModel {
   id: string;
   displayName: string;
@@ -79,7 +81,7 @@ export interface DiscoveredModel {
   tosRisk: TosRiskClass;
   isEnabled: boolean;
   source: "discovered" | "builtin";
-  lastDiscoveredAt: string;
+  lastDiscoveredAt: string | null;
   stats: {
     requestsLastHour: number;
     requestsLastHourResetAt: number;
@@ -468,6 +470,7 @@ export interface PublicChallengeInfo {
   expiresInSeconds: number;
   pinRequired: boolean;
   status: "pending" | "resolved" | "expired" | "cancelled";
+  purpose?: "cookie_validation";
 }
 
 export interface ActiveChallengeHold {
@@ -755,11 +758,19 @@ export class WMAdapterClient {
       | { storageStateJson: string }
       | { cookieHeader: string; checkOnly?: boolean }
       | { sessionToken: string; checkOnly?: boolean },
-  ): Promise<{ ok: boolean; verificationNote?: string }> {
-    return this.requestJson<{ ok: boolean; verificationNote?: string }>(
+  ): Promise<{ ok: boolean; verificationNote?: string; pending?: boolean; attemptId?: string; challengeUrl?: string }> {
+    return this.requestJson<{ ok: boolean; verificationNote?: string; pending?: boolean; attemptId?: string; challengeUrl?: string }>(
       `/admin/providers/${encodeURIComponent(providerId)}/storage-state`,
       { method: "POST", body: JSON.stringify(state) },
     );
+  }
+
+  getCookieValidationStatus(attemptId: string): Promise<{ status: string; challengeUrl?: string; result?: string }> {
+    return this.requestJson(`/admin/cookie-validation/${encodeURIComponent(attemptId)}`);
+  }
+
+  cancelCookieValidation(attemptId: string): Promise<{ ok: boolean; cancelled: boolean }> {
+    return this.requestJson(`/admin/cookie-validation/${encodeURIComponent(attemptId)}`, { method: "DELETE" });
   }
 
   addCustomApi(payload: {
@@ -898,9 +909,13 @@ export class WMAdapterClient {
     });
   }
 
-  discoverModels(
-    providerId: string,
-  ): Promise<{ ok: boolean; providerId: string; discovered: DiscoveredModel[]; newlyAddedCount: number }> {
+  discoverModels(providerId: string): Promise<{
+    ok: boolean;
+    providerId: string;
+    discovered: DiscoveredModel[];
+    newlyAddedCount: number;
+    observation: DiscoveryObservation;
+  }> {
     return this.requestJson(`/admin/providers/${encodeURIComponent(providerId)}/discover`, {
       method: "POST",
     });

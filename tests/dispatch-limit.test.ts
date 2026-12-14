@@ -115,9 +115,16 @@ test("window rolls over 60 seconds on a fake clock", () => {
   now += 20_000;
   window.reserve("p", 2);
   assert.throws(() => window.reserve("p", 2), (error: unknown) => {
-    assert.equal((error as ProviderCapacityError).headers?.["Retry-After"], "40");
+    const capacity = error as ProviderCapacityError;
+    assert.equal(capacity.headers?.["Retry-After"], "40");
+    // Capacity is reported explicitly, as in PR #16's used/capacity detail.
+    assert.equal(capacity.used, 2);
+    assert.equal(capacity.capacity, 2);
+    assert.match(capacity.message, /2\/2 requests per 60s used/);
     return true;
   });
+  assert.equal(window.usage("p"), 2);
+  assert.equal(window.usage("other"), 0);
   window.reserve("other", 2);
   now += 39_999;
   assert.throws(() => window.assertCapacity("p", 2), ProviderCapacityError);
@@ -303,4 +310,175 @@ test("HTTP clients get 429 even when the cap is hit after queueing", async (t) =
   const responses = await Promise.all([post("one"), post("two")]);
   assert.deepEqual(responses.map((r) => r.status).sort(), [200, 429]);
   assert.ok(responses.find((r) => r.status === 429)!.headers.get("retry-after"));
+});
+
+test("the actual post-tool repair submission consumes web dispatch capacity", async (t) => {
+  // Ported from PR #16 (tests/router-web-budget.test.ts): the empty post-tool
+  // repair path is a separate trigger from the unresolved-marker repair above.
+  const ctx = capped(1);
+  t.after(ctx.cleanup);
+  ctx.replies.push({ content: "", finish_reason: "stop", submissionConfirmed: true });
+  const messages: ChatMessage[] = [
+    { role: "user", content: "Find the result." },
+    {
+      role: "assistant",
+      content: "",
+      tool_calls: [{ id: "call-1", type: "function", function: { name: "lookup", arguments: "{}" } }],
+    } as ChatMessage,
+    { role: "tool", content: "42" } as ChatMessage,
+  ];
+  (messages[2] as { tool_call_id?: string }).tool_call_id = "call-1";
+  const tool = { type: "function", function: { name: "lookup", parameters: { type: "object" } } };
+  await assert.rejects(execute(ctx.router, messages, [tool]), isCapacity);
+  assert.equal(ctx.sent(), 1, "the repair was blocked before a second browser dispatch");
+  assert.equal(ctx.router.resilience.dispatchWindow.usage("deepseek_web"), 1);
+});
+
+test("AI Studio checks web capacity at the adapter send after waiting for the profile", async (t) => {
+  // Ported and adapted from PR #16 (tests/humanized-browser.test.ts): the mock
+  // session gains conversationPages, which main's warm-session shape requires.
+  const { PlaywrightDriver } = await import("../src/server/browserDriver");
+  const { createDefaultSelectorProfile } = await import("../src/server/store");
+  const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), "wm-ai-studio-"));
+  const driver = new PlaywrightDriver() as any;
+  t.after(async () => {
+    await driver.shutdown().catch(() => {});
+    fs.rmSync(profileDir, { recursive: true, force: true });
+  });
+  const cfg = {
+    id: "ai_studio_web",
+    profileDir,
+    loginUrl: "http://localhost/",
+    selectorProfile: createDefaultSelectorProfile("ai_studio_web"),
+  };
+  const listeners = new Map<string, (response: unknown) => void>();
+  let sends = 0;
+  let hold = false;
+  let started!: () => void;
+  let release!: () => void;
+  const activeSend = new Promise<void>((resolve) => { started = resolve; });
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const page = {
+    url: () => cfg.loginUrl,
+    evaluate: async () => {},
+    on: (event: string, handler: (response: unknown) => void) => listeners.set(event, handler),
+    off: (event: string) => listeners.delete(event),
+    locator: () => ({
+      count: async () => 1,
+      first: () => ({
+        isVisible: async () => true,
+        isEnabled: async () => true,
+        fill: async () => {},
+        innerText: async () => "fixture-model",
+        click: async () => {
+          sends++;
+          if (hold) { started(); await gate; }
+          listeners.get("response")?.({
+            url: () => "http://localhost/generateContent",
+            status: () => 200,
+            text: async () => '{"text":"fixture reply"}',
+          });
+        },
+      }),
+    }),
+  };
+  driver.loadPlaywright = async () => ({});
+  driver.sessions.set(profileDir, {
+    context: { close: async () => {} },
+    page,
+    conversationPages: new Map(),
+    ready: true,
+    lastUsedMs: Date.now(),
+    fingerprint: JSON.stringify([null, cfg.loginUrl, null]),
+  });
+  const window = new RollingDispatchWindow(() => 0);
+  const infer = (capacity: number, cancelled = () => false) =>
+    driver.infer(cfg, "fixture-model", [{ role: "user", content: "fixture" }], null, true, false, {
+      onDispatch: () => {
+        if (cancelled()) throw new DispatchCancelledError();
+        window.reserve(cfg.id, capacity);
+      },
+    });
+
+  assert.equal((await infer(1)).content, "fixture reply");
+  assert.equal(sends, 1);
+  assert.equal(window.usage(cfg.id), 1);
+  await assert.rejects(infer(1), (error: unknown) => {
+    assert.equal((error as { statusCode?: number }).statusCode, 429);
+    return true;
+  });
+  assert.equal(sends, 1, "a full window stops the send click");
+  assert.equal(window.usage(cfg.id), 1);
+
+  hold = true;
+  const active = infer(3);
+  await activeSend;
+  const before = window.usage(cfg.id);
+  let cancelled = false;
+  const queued = infer(3, () => cancelled);
+  cancelled = true;
+  hold = false;
+  release();
+  await active;
+  await assert.rejects(queued, DispatchCancelledError);
+  assert.equal(sends, 2);
+  assert.equal(window.usage(cfg.id), before, "cancellation while queued for the profile counts nothing");
+});
+
+test("cancellation while waiting in the PlaywrightDriver profile queue consumes no web capacity", async (t) => {
+  // Ported and adapted from PR #16 (tests/router-web-budget.test.ts): profile
+  // ownership (queueProfileOperation on main) precedes the dispatch hook, so a
+  // job cancelled while queued there is never submitted or counted.
+  const ctx = setupRouter(5_000);
+  t.after(ctx.cleanup);
+  const { PlaywrightDriver } = await import("../src/server/browserDriver");
+  const driver = new PlaywrightDriver() as BrowserDriver & Record<string, any>;
+  ctx.router.setBrowserDriver(driver);
+  const cfg = ctx.store.get().webProviders.deepseek_web;
+  let releaseActive!: () => void;
+  let activeStarted!: () => void;
+  let queuedInferStarted!: () => void;
+  const activeGate = new Promise<void>((resolve) => { releaseActive = resolve; });
+  const activeSignal = new Promise<void>((resolve) => { activeStarted = resolve; });
+  const queuedSignal = new Promise<void>((resolve) => { queuedInferStarted = resolve; });
+  let runCount = 0;
+  let submissions = 0;
+  driver.runChatTurn = async (...args: unknown[]) => {
+    runCount++;
+    if (runCount === 1) {
+      activeStarted();
+      await activeGate;
+      return success("active chat finished");
+    }
+    const options = args[6] as InferOptions | undefined;
+    options?.onDispatch?.();
+    submissions++;
+    return success("queued chat dispatched");
+  };
+  const originalInfer = driver.infer.bind(driver);
+  driver.infer = ((...args: Parameters<BrowserDriver["infer"]>) => {
+    if (args[6]?.promptText?.includes("queued profile cancellation")) queuedInferStarted();
+    return originalInfer(...args);
+  }) as BrowserDriver["infer"];
+
+  const activeChat = driver.infer(cfg, "deepseek-chat", [{ role: "user", content: "occupy profile" }], null);
+  await activeSignal;
+  const before = ctx.router.resilience.dispatchWindow.usage(cfg.id);
+  const queuedChat = ctx.router.executeChat({
+    jobId: "queued-profile-cancel",
+    idempotencyKey: null,
+    client: "API",
+    chat: { model: "deepseek_web/deepseek-chat", messages: [{ role: "user", content: "queued profile cancellation" }] } as never,
+    structuredOutput: null,
+    conversationId: "queued-profile-cancel",
+  });
+  await queuedSignal;
+  ctx.router.cancelJob("queued-profile-cancel");
+  assert.equal(ctx.router.resilience.dispatchWindow.usage(cfg.id), before, "queued request must not consume capacity before profile ownership");
+  releaseActive();
+  await activeChat;
+  await assert.rejects(queuedChat, DispatchCancelledError);
+  assert.equal(submissions, 0, "cancelled profile-queued request must not submit to the provider");
+  assert.equal(ctx.router.resilience.dispatchWindow.usage(cfg.id), before);
+  await driver.shutdown().catch(() => {});
 });

@@ -6,13 +6,18 @@ export const DISPATCH_WINDOW_MS = 60_000;
 export class DispatchRefusedError extends HttpError {}
 
 export class ProviderCapacityError extends DispatchRefusedError {
-  constructor(providerId: string, limit: number, retryAfterSeconds: number) {
+  readonly capacity: number;
+  readonly used: number;
+
+  constructor(providerId: string, limit: number, retryAfterSeconds: number, used?: number) {
     super(
       429,
-      `${providerId} is at capacity (${limit} requests per 60s); retry after ${retryAfterSeconds}s`,
+      `${providerId} is at capacity (${used ?? limit}/${limit} requests per 60s used); retry after ${retryAfterSeconds}s`,
       { "Retry-After": String(retryAfterSeconds) },
     );
     this.name = "ProviderCapacityError";
+    this.capacity = limit;
+    this.used = used ?? limit;
   }
 }
 
@@ -38,7 +43,7 @@ export class RollingDispatchWindow {
     if (!limit || limit <= 0 || times.length < limit) return;
     // The slot frees up when enough of the oldest dispatches leave the window.
     const freesAt = times[times.length - limit] + DISPATCH_WINDOW_MS;
-    throw new ProviderCapacityError(providerId, limit, Math.max(1, Math.ceil((freesAt - this.now()) / 1000)));
+    throw new ProviderCapacityError(providerId, limit, Math.max(1, Math.ceil((freesAt - this.now()) / 1000)), times.length);
   }
 
   /** Counts one dispatch, or throws without counting when the cap is reached. */
@@ -46,6 +51,11 @@ export class RollingDispatchWindow {
     this.assertCapacity(providerId, limit);
     // Counted even without a cap, so a newly set cap sees the last 60 seconds.
     this.recent(providerId).push(this.now());
+  }
+
+  /** Dispatches counted for this provider in the current rolling window. */
+  usage(providerId: string): number {
+    return this.recent(providerId).length;
   }
 
   private recent(providerId: string): number[] {
