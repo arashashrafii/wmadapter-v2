@@ -13,6 +13,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `auto/image_gen` are hidden, and image, image-edit and video requests return
   HTTP 501. The simulated placeholder image now needs
   `WMADAPTER_SIMULATE_MEDIA=true`.
+- Qwen Login and chat now share one independently launched Chromium, reached over CDP. It runs headed (on Xvfb when there is no display) and stays running after the sign-in panel closes.
+### Fixed
+- Chat requests with an explicit conversation ID use separate browser tabs per conversation.
+- Profile maintenance returns HTTP 409 while conversation tabs are active, so maintenance cannot close them.
+
+- Browser idle cleanup and shutdown wait for queued chat, health, discovery, and selector operations.
+
+- Model discovery on a profile with an eligible warm session now reads the
+  active page in place — without closing the context or navigating — instead
+  of tearing the warm session down for a one-off context. Discovery still
+  waits for the operation ahead of it on the same profile, a failed discovery
+  (login wall, page evaluation, or browser launch) releases the queue slot so
+  a retry can run, and those failures are reported (`409`/`502`) instead of
+  silently falling back to the default catalog. Discovery responses now carry
+  an `observation` (`live`, `live+default`, `cached`, or `default`, shown in
+  the admin UI) distinguishing live observations from the cached catalog and
+  the configured defaults; only live observations stamp `lastDiscoveredAt`.
+
+- Remote browser previews show an initial image when reconnecting to an unchanged tab that has not sent a fresh frame.
+
+- Remote sign-in now maps pointer movement and release to the displayed image area, excluding the canvas border and clipping to the viewport.
+
+- The remote sign-in viewport forwards manual drag gestures. The test server runs Chromium headless by default, matching VPS operation.
 
 ### Removed
 
@@ -21,9 +44,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Optional rolling 60-second cap per web provider (`antiBot.maxRequestsPerMinute`,
+  off by default). It counts submitted prompts, including repairs and admin live
+  checks. A full window returns HTTP 429 with `Retry-After`, or moves on to the
+  next route candidate. Cancelled jobs are not submitted. API-key providers are
+  not affected.
+
+- Qwen Login opens the interactive Chromium session when Playwright is available. Sign in there and select Save session to capture the session without copying cookies.
+
+- Cookie validation challenges now resume against the isolated candidate session, report the result in the original form, and support cancellation/expiry without replacing saved credentials. Reloading the verification link keeps the attempt usable until it expires.
+
 - Temporary environment-backed provider profiles: `.env` can configure Gemini/Z.ai key pools, custom OpenAI-compatible APIs, all four web providers, their models and proxies. Environment mode clears provider credentials loaded from the store when a variable is empty; `.env.example` lists the complete profile.
 
-- Provider cookie validation reuses the persistent browser profile so it shares the provider tab with chat tests. Human verification links open a separate browser tab, and Qwen CAPTCHA checks retain their correct challenge type. Test mode launches headed Chromium when a display is available.
+- Provider cookie validation reuses the persistent browser profile so it shares the provider tab with chat tests. Human verification links open a separate browser tab, and Qwen CAPTCHA checks retain their correct challenge type.
 
 - Qwen Test chat streams a human verification link and resumes the same test after confirmation. The verification viewport accepts manual drag gestures.
 

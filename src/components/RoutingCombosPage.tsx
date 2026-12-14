@@ -624,6 +624,16 @@ export const RoutingCombosPage: React.FC<RoutingCombosPageProps> = ({
                     }))
                   }
                 />
+                <Field
+                  label="Max per 60s (0 = off)"
+                  value={pacing.maxRequestsPerMinute ?? 0}
+                  onChange={(value) =>
+                    setPacingDrafts((drafts) => ({
+                      ...drafts,
+                      [provider.id]: { ...pacing, maxRequestsPerMinute: value },
+                    }))
+                  }
+                />
                 <button
                   type="button"
                   onClick={() => void onUpdateAntiBot(provider.id, pacing)}

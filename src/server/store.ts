@@ -26,7 +26,8 @@ export interface DiscoveredModelRecord {
   tosRisk: TosRiskClass;
   isEnabled: boolean;
   source: "discovered" | "builtin";
-  lastDiscoveredAt: string;
+  /** Set only when a live discovery actually observed this model. */
+  lastDiscoveredAt: string | null;
   stats: {
     requestsLastHour: number;
     requestsLastHourResetAt: number;
@@ -105,6 +106,8 @@ export interface StoredAntiBotConfig {
   maxJitterMs: number;
   maxConsecutiveTurns: number;
   turnCooldownSeconds: number;
+  /** Rolling 60-second cap on submitted web prompts. 0 or unset: no cap. */
+  maxRequestsPerMinute?: number;
 }
 
 export type SelectorSlotKey =
@@ -467,7 +470,7 @@ export function createDefaultDiscoveredModels(): DiscoveredModelRecord[] {
     tosRisk,
     isEnabled: true,
     source: "builtin",
-    lastDiscoveredAt: nowIso,
+    lastDiscoveredAt: null,
     stats: {
       requestsLastHour: 0,
       requestsLastHourResetAt: nowMs,

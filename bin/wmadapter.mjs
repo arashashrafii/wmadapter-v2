@@ -130,9 +130,6 @@ async function serve(test) {
     ...(test ? {
       WMADAPTER_DATA_DIR: resolve(stateRoot, "data"),
       WMADAPTER_PROFILES_DIR: resolve(stateRoot, "profiles"),
-      ...(process.env.WMADAPTER_BROWSER_HEADLESS === undefined && process.env.DISPLAY
-        ? { WMADAPTER_BROWSER_HEADLESS: "false" }
-        : {}),
       ...(process.env.WMADAPTER_BROWSER_EXECUTABLE ? {} : chromeForTest()),
     } : {}),
   };
