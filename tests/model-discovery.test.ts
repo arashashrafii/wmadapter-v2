@@ -88,6 +88,20 @@ test("live-only and default-only observations are reported distinctly", async ()
   assert.equal(defaultRun.state.discoveredModels[0].lastDiscoveredAt, null);
 });
 
+test("persisted defaults remain default across discovery runs", async () => {
+  const { service, state } = makeService([
+    { id: "qwen-default", displayName: "Qwen Default", capabilities: ["coding"], source: "default" },
+  ]);
+
+  assert.equal((await service.discoverForProvider("qwen_web")).observation, "default");
+  assert.equal(state.discoveredModels[0].source, "builtin");
+
+  const repeated = await service.discoverForProvider("qwen_web");
+  assert.equal(repeated.observation, "default");
+  assert.equal(repeated.newlyAddedCount, 0);
+  assert.equal(repeated.discovered[0].lastDiscoveredAt, null);
+});
+
 test("unlabeled driver candidates are treated as the default catalog", async () => {
   const { service, state } = makeService([
     { id: "qwen-plain", displayName: "Qwen Plain", capabilities: ["coding"] },

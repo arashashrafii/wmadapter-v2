@@ -280,9 +280,12 @@ export class ModelDiscoveryService {
       const found = await this.getDriver().discoverModels(webCfg);
       // No live observation this run: prefer the previously cached catalog
       // over presenting the default catalog as a fresh discovery.
-      const cached = data.discoveredModels.filter((model) => model.providerId === providerId);
+      const cached = this.store.get().discoveredModels.filter((model) => model.providerId === providerId);
+      const hasPreviousLiveObservation = cached.some(
+        (model) => model.source === "discovered" && model.lastDiscoveredAt != null,
+      );
       const selected =
-        !found.some((model) => model.source === "live") && cached.length > 0
+        !found.some((model) => model.source === "live") && hasPreviousLiveObservation
           ? cached.map((model) => ({
               id: model.id,
               displayName: model.displayName,

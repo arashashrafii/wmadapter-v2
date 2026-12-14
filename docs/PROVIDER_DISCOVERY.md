@@ -55,8 +55,8 @@ Every discovery response carries an `observation` field describing where the
 returned catalog came from: `live` when every model was observed during this
 run, `live+default` when live observations were merged with the configured
 default catalog, `cached` when no live observation was made and the
-previously persisted catalog was returned instead, and `default` when only
-the configured catalog was available. Only live observations stamp a model
+persisted catalog contains at least one previously observed model and was
+returned instead, and `default` when only the configured catalog was available. Only live observations stamp a model
 row as `discovered` with a `lastDiscoveredAt` timestamp; cached and default
 rows stay `builtin` with a `null` timestamp unless they were genuinely
 observed.
