@@ -6,6 +6,7 @@ import path from "node:path";
 import { once } from "node:events";
 import { createServer } from "node:http";
 import { loadConfig } from "../src/config";
+import { StubWebProvider } from "../src/providers";
 import { InferenceJobStore } from "../src/jobs";
 import { createApp, registerErrorHandler } from "../src/server/app";
 import { SimulatedBrowserDriver } from "../src/server/browserDriver";
@@ -109,6 +110,27 @@ test("image input stays a separate 400, not a generation error", async (t) => {
     messages: [{ role: "user", content: [{ type: "image_url", image_url: { url: "data:image/png;base64,AAAA" } }] }],
   });
   assert.equal(response.status, 400);
+});
+
+test("legacy stub provider never advertises or returns simulated image output", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "wmadapter-media-stub-"));
+  const env = { data: process.env.WMADAPTER_DATA_DIR, profiles: process.env.WMADAPTER_PROFILES_DIR };
+  process.env.WMADAPTER_DATA_DIR = path.join(root, "data");
+  process.env.WMADAPTER_PROFILES_DIR = path.join(root, "profiles");
+  fs.mkdirSync(process.env.WMADAPTER_DATA_DIR);
+  fs.mkdirSync(process.env.WMADAPTER_PROFILES_DIR);
+  t.after(() => {
+    fs.rmSync(root, { recursive: true, force: true });
+    if (env.data === undefined) delete process.env.WMADAPTER_DATA_DIR;
+    else process.env.WMADAPTER_DATA_DIR = env.data;
+    if (env.profiles === undefined) delete process.env.WMADAPTER_PROFILES_DIR;
+    else process.env.WMADAPTER_PROFILES_DIR = env.profiles;
+  });
+  for (const name of ["qwen", "deepseek"] as const) {
+    const stub = new StubWebProvider(name, loadConfig());
+    assert.equal(stub.capabilitiesForModel("qwen-image-3.0").image_generation, false);
+    await assert.rejects(stub.generateImage(), /image_generation_unavailable/);
+  }
 });
 
 test("an explicitly simulated test can still generate a placeholder", async (t) => {
