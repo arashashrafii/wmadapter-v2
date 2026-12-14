@@ -16,41 +16,6 @@
    "sessions": 1
   }
  },
- "so-instruction": {
-  "reason": "missing: the web prompt never asks for JSON or includes the schema",
-  "v2": {
-   "steps": [
-    {
-     "status": 200,
-     "content": "{\"answer\":\"ok\"}"
-    }
-   ],
-   "calls": 1,
-   "asksJson": false
-  }
- },
- "so-repair": {
-  "reason": "missing: no repair turn for invalid structured output",
-  "v2": {
-   "steps": [
-    {
-     "status": 503
-    }
-   ],
-   "calls": 1
-  }
- },
- "so-invalid": {
-  "reason": "missing: invalid structured output returns 503, not 502",
-  "v2": {
-   "steps": [
-    {
-     "status": 503
-    }
-   ],
-   "calls": 1
-  }
- },
  "idem-order": {
   "reason": "missing: reordered JSON keys cause a 409 conflict",
   "v2": {

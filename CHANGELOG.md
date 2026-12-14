@@ -19,6 +19,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Qwen Login and chat now share one independently launched Chromium, reached over CDP. It runs headed (on Xvfb when there is no display) and stays running after the sign-in panel closes.
 
 ### Fixed
+- Structured output on web providers now asks for valid JSON in the prompt
+  (including the expected schema shape), gets exactly one bounded repair
+  resend with the validation feedback — counted by the rolling dispatch cap —
+  and returns HTTP 502 `structured_output_invalid` when still invalid (#44).
 - Chat requests with an explicit conversation ID use separate browser tabs per conversation.
 - Profile maintenance returns HTTP 409 while conversation tabs are active, so maintenance cannot close them.
 

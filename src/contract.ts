@@ -234,6 +234,46 @@ function validateJsonValue(value: unknown, schema: Record<string, unknown>, path
   }
 }
 
+/**
+ * Instruction appended to web-provider prompts when `response_format` is set.
+ * API providers send the native `response_format` instead; a browser chat box
+ * has no such field, so the expectation has to be stated in the prompt itself
+ * (mirrors the Python `_structured_instruction`).
+ */
+export function structuredOutputInstruction(spec: StructuredOutputSpec): string {
+  if (spec.type === "json_object") {
+    return "Return only one valid JSON object. Do not include markdown fences or commentary.";
+  }
+  return (
+    "Return only one valid JSON value matching this schema, without markdown fences or commentary: " +
+    JSON.stringify(spec.schema ?? {})
+  );
+}
+
+/** Original outputs longer than this are not resent for repair (prompt bound). */
+export const STRUCTURED_REPAIR_MAX_OUTPUT_CHARS = 4096;
+
+/** Page-safe error detail for exhausted structured-output repair. */
+export const STRUCTURED_OUTPUT_INVALID = "structured_output_invalid";
+
+/**
+ * The single bounded repair prompt: the invalid output plus the validation
+ * feedback, asking for corrected JSON only.
+ */
+export function structuredOutputRepairPrompt(
+  spec: StructuredOutputSpec,
+  original: string,
+  validationError: string,
+): string {
+  return (
+    "Repair the following provider output into valid JSON matching the requested format. " +
+    "Return only the corrected JSON and no explanation.\n" +
+    `Validation error: ${validationError}\n` +
+    `${structuredOutputInstruction(spec)}\n\n` +
+    original
+  );
+}
+
 export function validateStructuredOutput(text: string, spec: StructuredOutputSpec): unknown {
   let parsed: unknown;
   try {

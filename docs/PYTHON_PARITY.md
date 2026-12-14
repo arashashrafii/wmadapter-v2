@@ -23,12 +23,12 @@ differing cases. CI asserts these results and fails on an unexpected change,
 including a resolved difference. Re-run both adapters before updating a
 fixture or removing a resolved entry. `PARITY_PRINT=1` prints v2 observations.
 
-## Matched (13)
+## Matched (16)
 
 | Area | Cases |
 | --- | --- |
 | Conversation | `iso-explicit`, `iso-prompt`, `resp-unknown` |
-| Structured output | `so-valid`, `so-tools`, `so-badtype` |
+| Structured output | `so-valid`, `so-instruction`, `so-repair`, `so-invalid`, `so-tools`, `so-badtype` |
 | Jobs and idempotency | `idem-replay`, `idem-conflict`, `job-async`, `job-unknown` |
 | Streaming | `sse-ok`, `sse-error`, `sse-usage` |
 
@@ -39,14 +39,11 @@ The prompt-only check is independent. The stream cases compare event order,
 including `[DONE]`. The short simulated stream emits a usage event with
 `usage: null` in both gateways.
 
-## Missing Python behavior in v2 (10)
+## Missing Python behavior in v2 (7)
 
 | Case | Python | v2 |
 | --- | --- | --- |
 | `iso-implicit` | Two inferred provider session IDs from distinct first messages | One default provider session when Chat Completions has no explicit `conversation_id` |
-| `so-instruction` | Provider prompt asks for valid JSON | No JSON instruction in the captured prompt |
-| `so-repair` | Repairs once and returns 200 | One submission and HTTP 503 |
-| `so-invalid` | HTTP 502 after the repair | One submission and HTTP 503 |
 | `idem-order` | Replays after a JSON key reorder | HTTP 409 |
 | `idem-legacy` | One submission for two requests with the same key | Two submissions on `/v1/completions` |
 | `job-failed-poll` | HTTP 429 when polling the rate-limited job | HTTP 500 |

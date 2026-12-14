@@ -1,5 +1,14 @@
 import crypto from "node:crypto";
-import type { ChatMessage, ChatRequest, ProviderResult, StructuredOutputSpec, ToolCall } from "../contract";
+import {
+  type ChatMessage,
+  type ChatRequest,
+  type ProviderResult,
+  STRUCTURED_OUTPUT_INVALID,
+  STRUCTURED_REPAIR_MAX_OUTPUT_CHARS,
+  type StructuredOutputSpec,
+  type ToolCall,
+  validateStructuredOutput,
+} from "../contract";
 import { decryptSecret, isValidOutboundEndpoint } from "./crypto";
 import { defaultOutboundClient, type OutboundClient } from "./outbound";
 import { DispatchRefusedError, ProviderCapacityError } from "./resilience/dispatchWindow";
@@ -658,14 +667,21 @@ export class CustomApiService {
   }
 }
 
+/** Feedback handed to the bounded repair callback after an invalid reply. */
+export interface WebRepairFeedback {
+  validationError: string;
+  originalContent: string;
+}
+
 export function buildWebProviderInferenceWrapper(
   cfg: StoredWebProviderConfig,
   store: StoreRepository,
   resilience: ResilienceManager,
   driverInfer: () => Promise<ProviderResult>,
   tools?: ToolSchemaEntry[],
-  repair?: () => Promise<ProviderResult>,
+  repair?: (feedback?: WebRepairFeedback) => Promise<ProviderResult>,
   repairAfterToolResult = false,
+  structuredOutput?: StructuredOutputSpec | null,
 ): Promise<ProviderResult> {
   // Reject before queueing: a full window should not grow the queue.
   try {
@@ -678,8 +694,38 @@ export function buildWebProviderInferenceWrapper(
     try {
       resilience.markHalfOpenProbeStart(cfg.id);
       let result = await driverInfer();
+      let structuredRepaired = false;
+      if (structuredOutput) {
+        let validationError: string | null = null;
+        try {
+          validateStructuredOutput(result.content ?? "", structuredOutput);
+        } catch (err) {
+          validationError = err instanceof Error ? err.message : "Provider output is not valid JSON";
+        }
+        if (validationError !== null) {
+          const original = result.content ?? "";
+          // Safe-repair guard (WM-03 pattern): resubmit only when a submission
+          // is known to have happened. A returned non-empty reply proves the
+          // prompt was sent even for drivers that do not set the flag.
+          const confirmed = result.submissionConfirmed === true || original.trim() !== "";
+          if (!repair || !confirmed || original.length > STRUCTURED_REPAIR_MAX_OUTPUT_CHARS) {
+            throw new HttpError(502, STRUCTURED_OUTPUT_INVALID);
+          }
+          const repaired = await repair({ validationError, originalContent: original }).catch((err) => {
+            if (err instanceof ProviderCapacityError) throw new HttpError(429, err.message, err.headers);
+            throw err;
+          });
+          try {
+            validateStructuredOutput(repaired.content ?? "", structuredOutput);
+          } catch {
+            throw new HttpError(502, STRUCTURED_OUTPUT_INVALID);
+          }
+          result = repaired;
+          structuredRepaired = true;
+        }
+      }
       const protocol = result.content == null ? null : extractToolCallStatus(result.content, tools);
-      const repairable = result.submissionConfirmed === true && Boolean(repair) &&
+      const repairable = !structuredRepaired && result.submissionConfirmed === true && Boolean(repair) &&
         ((repairAfterToolResult && !result.content?.trim()) || protocol?.status === "unresolved_marker");
       if (repairable && repair) {
         const repaired = await repair().catch((err) => {

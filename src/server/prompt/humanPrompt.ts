@@ -1,4 +1,9 @@
-import type { ChatMessage, ChatRequest } from "../../contract";
+import {
+  type ChatMessage,
+  type ChatRequest,
+  type StructuredOutputSpec,
+  structuredOutputInstruction,
+} from "../../contract";
 import { HttpError } from "../../validation";
 
 /**
@@ -59,6 +64,8 @@ export interface HumanPromptOptions {
   forceStructured?: boolean;
   /** Allow quote() to truncate long history blocks. Defaults to true. */
   truncate?: boolean;
+  /** When set, append the explicit valid-JSON instruction for web prompts. */
+  structuredOutput?: StructuredOutputSpec | null;
 }
 
 export interface HumanPromptResult {
@@ -137,10 +144,13 @@ export function buildHumanPrompt(
   const mentionsImages = toolNames(messages).some((name) => NATIVE_CAPABILITY.test(name));
   const structured =
     Boolean(options.forceStructured) || Boolean(options.hasTools) || hasToolTurn || mentionsImages;
+  const suffix = options.structuredOutput
+    ? `\n\n${structuredOutputInstruction(options.structuredOutput)}`
+    : "";
 
   // 1. A single user message: send it exactly as written.
   if (!structured && messages.length === 1 && lastIndex === 0) {
-    return { text: contentText(lastUser), mode: "verbatim" };
+    return { text: contentText(lastUser) + suffix, mode: "verbatim" };
   }
 
   // 2. Plain conversation: natural closing turn, history as quoted context.
@@ -154,7 +164,7 @@ export function buildHumanPrompt(
   });
 
   if (!structured && lastText && proseHistoryOk && historyIsConversational && history.length <= 12) {
-    if (history.length === 0) return { text: lastText, mode: "verbatim" };
+    if (history.length === 0) return { text: lastText + suffix, mode: "verbatim" };
     const quoted = history
       .map((message) => {
         const text = contentText(message);
@@ -164,7 +174,7 @@ export function buildHumanPrompt(
       })
       .filter(Boolean)
       .join("\n\n");
-    return { text: `${quoted}\n\n${lastText}`, mode: "conversational" };
+    return { text: `${quoted}\n\n${lastText}${suffix}`, mode: "conversational" };
   }
 
   // 3. Structured ladder: tools, tool results, system instructions, non-prose.
@@ -181,7 +191,7 @@ export function buildHumanPrompt(
     const resultId = message.role === "tool" ? message.tool_call_id : undefined;
     if (text || resultId) lines.push(`${label}: ${resultId ? `[tool_call_id=${JSON.stringify(resultId)}] ` : ""}${text}`);
   }
-  return { text: lines.join("\n\n").trim(), mode: "structured" };
+  return { text: lines.join("\n\n").trim() + suffix, mode: "structured" };
 }
 
 /**
@@ -242,12 +252,14 @@ function normalizeWebPromptBudgetArgs(args: unknown[]): {
   tool_choice: unknown;
   budgetChars: number;
   promptSuffix?: string;
+  structuredOutput?: StructuredOutputSpec | null;
 } {
   let messages: ChatMessage[] = [];
   let tools: Array<Record<string, unknown>> | null | undefined;
   let tool_choice: unknown;
   let budgetChars: number | undefined;
   let promptSuffix: string | undefined;
+  let structuredOutput: StructuredOutputSpec | null | undefined;
 
   if (Array.isArray(args[0])) {
     messages = args[0] as ChatMessage[];
@@ -262,6 +274,7 @@ function normalizeWebPromptBudgetArgs(args: unknown[]): {
       (o.webBudget as number | undefined) ??
       (o.maxChars as number | undefined);
     promptSuffix = (o.promptSuffix as string | undefined) ?? (o.suffix as string | undefined);
+    structuredOutput = o.structuredOutput as StructuredOutputSpec | null | undefined;
   }
 
   for (let i = 1; i < args.length; i++) {
@@ -291,6 +304,7 @@ function normalizeWebPromptBudgetArgs(args: unknown[]): {
       if (b !== undefined) budgetChars = b;
       const s = (o.promptSuffix as string | undefined) ?? (o.suffix as string | undefined);
       if (s !== undefined) promptSuffix = s;
+      if (o.structuredOutput !== undefined) structuredOutput = o.structuredOutput as StructuredOutputSpec | null;
     }
   }
 
@@ -300,6 +314,7 @@ function normalizeWebPromptBudgetArgs(args: unknown[]): {
     tool_choice,
     budgetChars: budgetChars ?? 12_000,
     promptSuffix,
+    structuredOutput,
   };
 }
 
@@ -319,7 +334,9 @@ export function applyWebPromptBudget(...args: unknown[]): {
   droppedCount: number;
   mode: string;
 } {
-  const { messages, tools, tool_choice, budgetChars, promptSuffix } = normalizeWebPromptBudgetArgs(args);
+  const { messages, tools, tool_choice, budgetChars, promptSuffix, structuredOutput } =
+    normalizeWebPromptBudgetArgs(args);
+  const structuredSuffix = structuredOutput ? `\n\n${structuredOutputInstruction(structuredOutput)}` : "";
   const effectiveTools =
     tool_choice === "none" ? [] : (stripNativeOnlyTools(tools as Array<{ function?: { name?: string } }> | undefined) ?? []);
   const budget = budgetChars;
@@ -402,7 +419,7 @@ export function applyWebPromptBudget(...args: unknown[]): {
       promptSuffix,
     ).messages;
     const hp = buildHumanPrompt(bridged, { hasTools: effectiveTools.length > 0, truncate: false });
-    const composed = effectiveTools.length > 0 ? `${hp.text}\n\n${WEB_TOOL_HINT}` : hp.text;
+    const composed = (effectiveTools.length > 0 ? `${hp.text}\n\n${WEB_TOOL_HINT}` : hp.text) + structuredSuffix;
     return composed.length;
   };
 
@@ -429,7 +446,7 @@ export function applyWebPromptBudget(...args: unknown[]): {
     promptSuffix,
   ).messages;
   const hp = buildHumanPrompt(bridged, { hasTools: effectiveTools.length > 0, truncate: false });
-  const composed = effectiveTools.length > 0 ? `${hp.text}\n\n${WEB_TOOL_HINT}` : hp.text;
+  const composed = (effectiveTools.length > 0 ? `${hp.text}\n\n${WEB_TOOL_HINT}` : hp.text) + structuredSuffix;
 
   return {
     messages: candidateMessages,

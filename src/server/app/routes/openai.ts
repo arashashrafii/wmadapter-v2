@@ -19,6 +19,7 @@ import {
   normalizeStructuredOutput,
   QWEN_IMAGE_MODEL,
   qwenImageAspectForSize,
+  STRUCTURED_OUTPUT_INVALID,
   type StructuredOutputSpec,
   validateStructuredOutput,
 } from "../../../contract";
@@ -169,7 +170,14 @@ export function registerOpenAIRoutes(app: Express, ctx: AppContext): void {
               : undefined,
           });
           if (structuredOutput) {
-            validateStructuredOutput(exec.result.content ?? "", structuredOutput);
+            // Web turns already had their single bounded repair inside the
+            // router; anything still invalid here (e.g. a native API provider
+            // reply) fails as 502 with the private validation detail suppressed.
+            try {
+              validateStructuredOutput(exec.result.content ?? "", structuredOutput);
+            } catch {
+              throw new HttpError(502, STRUCTURED_OUTPUT_INVALID);
+            }
           }
           return exec;
         },
