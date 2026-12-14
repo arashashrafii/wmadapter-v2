@@ -16,41 +16,6 @@
    "sessions": 1
   }
  },
- "so-instruction": {
-  "reason": "missing: the web prompt never asks for JSON or includes the schema",
-  "v2": {
-   "steps": [
-    {
-     "status": 200,
-     "content": "{\"answer\":\"ok\"}"
-    }
-   ],
-   "calls": 1,
-   "asksJson": false
-  }
- },
- "so-repair": {
-  "reason": "missing: no repair turn for invalid structured output (status now 502 like Python, but one submission instead of two)",
-  "v2": {
-   "steps": [
-    {
-     "status": 502
-    }
-   ],
-   "calls": 1
-  }
- },
- "so-invalid": {
-  "reason": "missing: invalid structured output gets no repair turn (status now 502 like Python, but one submission instead of two)",
-  "v2": {
-   "steps": [
-    {
-     "status": 502
-    }
-   ],
-   "calls": 1
-  }
- },
  "web-dispatch-cap": {
   "reason": "Intentional v2 extension: the configured web dispatch cap rejects the second request.",
   "v2": {

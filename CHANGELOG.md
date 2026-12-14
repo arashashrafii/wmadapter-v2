@@ -19,6 +19,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Qwen Login and chat now share one independently launched Chromium, reached over CDP. It runs headed (on Xvfb when there is no display) and stays running after the sign-in panel closes.
 
 ### Fixed
+- Structured output on web providers now asks for valid JSON in the prompt
+  (including the expected schema shape), gets exactly one bounded repair
+  resend with the validation feedback — counted by the rolling dispatch cap —
+  and returns HTTP 502 `structured_output_invalid` when still invalid (#44).
 - Provider errors now follow the Python parity contract: rate limits return
   HTTP 429 (with `Retry-After` when the provider reports a delay), timeouts
   HTTP 504, and unexpected failures HTTP 502 with internal detail suppressed.

@@ -1968,7 +1968,14 @@ export class PlaywrightDriver implements BrowserDriver {
 
       try {
         if (cfg.id === "ai_studio_web") {
-          return await this.aiStudioAdapter.inferOnPlaywrightPage(page, cfg, model, messages, options.onDispatch);
+          return await this.aiStudioAdapter.inferOnPlaywrightPage(
+            page,
+            cfg,
+            model,
+            messages,
+            options.onDispatch,
+            structuredOutput,
+          );
         }
 
         const selectors = cfg.selectorProfile.selectors;
@@ -1980,7 +1987,8 @@ export class PlaywrightDriver implements BrowserDriver {
         // working with a large clipboard payload.
         // Talk like a person: labels and tool protocol only appear when the turn
         // actually needs them (see prompt/humanPrompt.ts).
-        const promptText = options.promptText?.trim() || buildHumanPrompt(messages).text;
+        const promptText =
+          options.promptText?.trim() || buildHumanPrompt(messages, { structuredOutput }).text;
         const pacing = this.pacingFor(cfg);
         const humanPage = page as unknown as PlaywrightLikePage & HumanPointerPage & HumanKeyboardPage;
 
