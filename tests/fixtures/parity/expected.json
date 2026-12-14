@@ -1,0 +1,289 @@
+{
+ "iso-explicit": {
+  "steps": [
+   {
+    "status": 200,
+    "content": "done"
+   },
+   {
+    "status": 200,
+    "content": "done"
+   }
+  ],
+  "calls": 2,
+  "sessions": 2,
+  "transcriptLeak": false
+ },
+ "iso-implicit": {
+  "steps": [
+   {
+    "status": 200,
+    "content": "done"
+   },
+   {
+    "status": 200,
+    "content": "done"
+   }
+  ],
+  "calls": 2,
+  "sessions": 2
+ },
+ "iso-prompt": {
+  "steps": [
+   {
+    "status": 200,
+    "content": "done"
+   },
+   {
+    "status": 200,
+    "content": "done"
+   }
+  ],
+  "calls": 2,
+  "leak": false
+ },
+ "resp-unknown": {
+  "steps": [
+   {
+    "status": 400
+   }
+  ],
+  "calls": 0
+ },
+ "so-valid": {
+  "steps": [
+   {
+    "status": 200,
+    "content": "{\"answer\":\"ok\"}"
+   }
+  ],
+  "calls": 1
+ },
+ "so-instruction": {
+  "steps": [
+   {
+    "status": 200,
+    "content": "{\"answer\":\"ok\"}"
+   }
+  ],
+  "calls": 1,
+  "asksJson": true
+ },
+ "so-repair": {
+  "steps": [
+   {
+    "status": 200,
+    "content": "{\"answer\":\"repaired\"}"
+   }
+  ],
+  "calls": 2
+ },
+ "so-invalid": {
+  "steps": [
+   {
+    "status": 502
+   }
+  ],
+  "calls": 2
+ },
+ "so-tools": {
+  "steps": [
+   {
+    "status": 400
+   }
+  ],
+  "calls": 0
+ },
+ "so-badtype": {
+  "steps": [
+   {
+    "status": 400
+   }
+  ],
+  "calls": 0
+ },
+ "idem-replay": {
+  "steps": [
+   {
+    "status": 200,
+    "content": "done"
+   },
+   {
+    "status": 200,
+    "content": "done"
+   }
+  ],
+  "calls": 1,
+  "sameId": true
+ },
+ "idem-conflict": {
+  "steps": [
+   {
+    "status": 200,
+    "content": "done"
+   },
+   {
+    "status": 409
+   }
+  ],
+  "calls": 1
+ },
+ "idem-order": {
+  "steps": [
+   {
+    "status": 200,
+    "content": "done"
+   },
+   {
+    "status": 200,
+    "content": "done"
+   }
+  ],
+  "calls": 1,
+  "sameId": true
+ },
+ "idem-legacy": {
+  "steps": [
+   {
+    "status": 200,
+    "content": "done"
+   },
+   {
+    "status": 200,
+    "content": "done"
+   }
+  ],
+  "calls": 1
+ },
+ "job-async": {
+  "steps": [
+   {
+    "status": 202
+   },
+   {
+    "status": 200,
+    "content": "done"
+   }
+  ],
+  "calls": 1
+ },
+ "job-failed-poll": {
+  "steps": [
+   {
+    "status": 202
+   },
+   {
+    "status": 429
+   }
+  ],
+  "calls": 1
+ },
+ "job-unknown": {
+  "steps": [
+   {
+    "status": 404
+   }
+  ],
+  "calls": 0
+ },
+ "sse-ok": {
+  "steps": [
+   {
+    "status": 200,
+    "events": [
+     "content:done",
+     "finish:stop",
+     "done"
+    ]
+   }
+  ],
+  "calls": 1
+ },
+ "sse-error": {
+  "steps": [
+   {
+    "status": 200,
+    "events": [
+     "error",
+     "done"
+    ]
+   }
+  ],
+  "calls": 1
+ },
+ "sse-usage": {
+  "steps": [
+   {
+    "status": 200,
+    "events": [
+     "content:done",
+     "finish:stop",
+     "usage:null",
+     "done"
+    ]
+   }
+  ],
+  "calls": 1
+ },
+ "err-rate": {
+  "steps": [
+   {
+    "status": 429
+   }
+  ],
+  "calls": 1
+ },
+ "err-timeout": {
+  "steps": [
+   {
+    "status": 504
+   }
+  ],
+  "calls": 1
+ },
+ "err-crash": {
+  "steps": [
+   {
+    "status": 502
+   }
+  ],
+  "calls": 1,
+  "leak": false
+ },
+ "web-dispatch-cap": {
+  "steps": [
+   {
+    "status": 200,
+    "retryAfter": false,
+    "content": "done"
+   },
+   {
+    "status": 200,
+    "retryAfter": false,
+    "content": "done"
+   }
+  ],
+  "calls": 2
+ },
+ "media-boundaries": {
+  "steps": [
+   {
+    "status": 501,
+    "errorCode": "image_generation_unverified"
+   },
+   {
+    "status": 501,
+    "errorCode": "image_editing_not_supported"
+   },
+   {
+    "status": 501,
+    "errorCode": "video_generation_not_supported"
+   },
+   {
+    "status": 501,
+    "errorCode": "video_generation_not_supported"
+   }
+  ],
+  "calls": 0
+ }
+}

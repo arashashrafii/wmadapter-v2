@@ -1,0 +1,175 @@
+{
+ "iso-implicit": {
+  "reason": "Without an explicit conversation_id, Chat Completions forwards no dedicated web tab identity.",
+  "v2": {
+   "steps": [
+    {
+     "status": 200,
+     "content": "done"
+    },
+    {
+     "status": 200,
+     "content": "done"
+    }
+   ],
+   "calls": 2,
+   "sessions": 1
+  }
+ },
+ "so-instruction": {
+  "reason": "missing: the web prompt never asks for JSON or includes the schema",
+  "v2": {
+   "steps": [
+    {
+     "status": 200,
+     "content": "{\"answer\":\"ok\"}"
+    }
+   ],
+   "calls": 1,
+   "asksJson": false
+  }
+ },
+ "so-repair": {
+  "reason": "missing: no repair turn for invalid structured output",
+  "v2": {
+   "steps": [
+    {
+     "status": 503
+    }
+   ],
+   "calls": 1
+  }
+ },
+ "so-invalid": {
+  "reason": "missing: invalid structured output returns 503, not 502",
+  "v2": {
+   "steps": [
+    {
+     "status": 503
+    }
+   ],
+   "calls": 1
+  }
+ },
+ "idem-order": {
+  "reason": "missing: reordered JSON keys cause a 409 conflict",
+  "v2": {
+   "steps": [
+    {
+     "status": 200,
+     "content": "done"
+    },
+    {
+     "status": 409
+    }
+   ],
+   "calls": 1,
+   "sameId": false
+  }
+ },
+ "idem-legacy": {
+  "reason": "missing: /v1/completions ignores Idempotency-Key and submits again",
+  "v2": {
+   "steps": [
+    {
+     "status": 200,
+     "content": "done"
+    },
+    {
+     "status": 200,
+     "content": "done"
+    }
+   ],
+   "calls": 2
+  }
+ },
+ "job-failed-poll": {
+  "reason": "missing: polling a failed job returns 500",
+  "v2": {
+   "steps": [
+    {
+     "status": 202
+    },
+    {
+     "status": 500
+    }
+   ],
+   "calls": 1
+  }
+ },
+ "err-rate": {
+  "reason": "missing: provider rate limit returns 503, not 429",
+  "v2": {
+   "steps": [
+    {
+     "status": 503
+    }
+   ],
+   "calls": 1
+  }
+ },
+ "err-timeout": {
+  "reason": "missing: provider timeout returns 503, not 504",
+  "v2": {
+   "steps": [
+    {
+     "status": 503
+    }
+   ],
+   "calls": 1
+  }
+ },
+ "err-crash": {
+  "reason": "missing: unexpected provider failure returns 503, not 502",
+  "v2": {
+   "steps": [
+    {
+     "status": 503
+    }
+   ],
+   "calls": 1,
+   "leak": false
+  }
+ },
+ "web-dispatch-cap": {
+  "reason": "Intentional v2 extension: the configured web dispatch cap rejects the second request.",
+  "v2": {
+   "steps": [
+    {
+     "status": 200,
+     "retryAfter": false,
+     "content": "done"
+    },
+    {
+     "status": 429,
+     "retryAfter": true
+    }
+   ],
+   "calls": 1
+  }
+ },
+ "media-boundaries": {
+  "reason": "Intentional WM-06 contract difference: the image generation error code differs.",
+  "v2": {
+   "steps": [
+    {
+     "status": 501,
+     "errorCode": "image_generation_not_supported"
+    },
+    {
+     "status": 501,
+     "errorCode": "image_editing_not_supported"
+    },
+    {
+     "status": 501,
+     "errorCode": "video_generation_not_supported"
+    },
+    {
+     "status": 501,
+     "errorCode": "video_generation_not_supported"
+    }
+   ],
+   "calls": 0
+  }
+ }
+}
