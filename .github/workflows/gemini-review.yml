@@ -54,7 +54,7 @@ jobs:
           delimiter=$(uuidgen)
           {
             echo "patch<<$delimiter"
-            head -c 160000 "$diff"
+            head -c 100000 "$diff"
             echo
             echo "$delimiter"
           } >> "$GITHUB_OUTPUT"
@@ -93,7 +93,7 @@ jobs:
       - name: 'Publish Gemini review'
         env:
           GH_TOKEN: '${{ steps.mint_identity_token.outputs.token || github.token }}'
-          REVIEW_BODY: '${{ steps.gemini_pr_review.outputs.gemini_response }}'
+          REVIEW_BODY: '${{ steps.gemini_pr_review.outputs.summary }}'
         run: |
           if [[ -z "${REVIEW_BODY//[[:space:]]/}" ]]; then
             echo "Gemini returned an empty review" >&2
