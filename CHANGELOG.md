@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Live image generation is reported as unavailable: web image models and
+  `auto/image_gen` are hidden, and image, image-edit and video requests return
+  HTTP 501. The simulated placeholder image now needs
+  `WMADAPTER_SIMULATE_MEDIA=true`.
 - Qwen Login and chat now share one independently launched Chromium, reached over CDP. It runs headed (on Xvfb when there is no display) and stays running after the sign-in panel closes.
 ### Fixed
 - Chat requests with an explicit conversation ID use separate browser tabs per conversation.

@@ -123,6 +123,8 @@ export interface BrowserDriver {
   /** Closes a warm profile context before temporary profile storage is removed. */
   closeProfile?(profileDir: string): Promise<void>;
   readonly mode: BrowserDriverMode;
+  /** True only when generateImage returns output this process may serve. */
+  readonly supportsImageGeneration?: boolean;
   checkHealth(cfg: StoredWebProviderConfig): Promise<BrowserHealthResult>;
   discoverModels(cfg: StoredWebProviderConfig): Promise<DiscoveredModelCandidate[]>;
   extractInteractiveSnapshot(cfg: StoredWebProviderConfig): Promise<CompactDomSnapshot>;
@@ -199,7 +201,13 @@ function synthesizeSchema(schema: Record<string, unknown> | undefined): unknown 
  */
 export class SimulatedBrowserDriver implements BrowserDriver {
   readonly mode: BrowserDriverMode = "simulated";
+  /** Placeholder images are off unless a simulated test asks for them. */
+  readonly supportsImageGeneration: boolean;
   private readonly aiStudioAdapter = new AiStudioWebAdapter();
+
+  constructor(options: { simulateMedia?: boolean } = {}) {
+    this.supportsImageGeneration = options.simulateMedia === true;
+  }
 
   async checkHealth(cfg: StoredWebProviderConfig): Promise<BrowserHealthResult> {
     const hasState = Boolean(cfg.encryptedStorageState);
@@ -353,6 +361,7 @@ export class SimulatedBrowserDriver implements BrowserDriver {
     _cfg: StoredWebProviderConfig,
     _prompt: string,
   ): Promise<{ buffer: Buffer; mimeType: string }> {
+    if (!this.supportsImageGeneration) throw new Error("Simulated image output is disabled.");
     return { buffer: Buffer.from(MOCK_PNG_BASE64, "base64"), mimeType: "image/png" };
   }
 
@@ -2313,6 +2322,8 @@ export class PlaywrightDriver implements BrowserDriver {
 }
 
 export async function createAutoBrowserDriver(): Promise<BrowserDriver> {
+  const simulated = () =>
+    new SimulatedBrowserDriver({ simulateMedia: process.env.WMADAPTER_SIMULATE_MEDIA === "true" });
   try {
     const importer = new Function("specifier", "return import(specifier)") as (
       s: string,
@@ -2322,8 +2333,8 @@ export async function createAutoBrowserDriver(): Promise<BrowserDriver> {
     if (exePath && fs.existsSync(exePath)) {
       return new PlaywrightDriver();
     }
-    return new SimulatedBrowserDriver();
+    return simulated();
   } catch {
-    return new SimulatedBrowserDriver();
+    return simulated();
   }
 }

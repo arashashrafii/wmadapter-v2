@@ -71,6 +71,8 @@ test("WMAdapter v2 full end-to-end audit suite", { timeout: 60_000 }, async (t) 
       WMADAPTER_SESSION_SECRET: "",
       WMADAPTER_PUBLIC_BASE_URL: "",
       WMADAPTER_BROWSER_EXECUTABLE: path.join(tmpRoot, "no-browser"),
+      // This suite exercises the simulated image flow on purpose.
+      WMADAPTER_SIMULATE_MEDIA: "true",
     },
     stdio: ["ignore", "pipe", "pipe"],
   });

@@ -28,6 +28,7 @@ import {
   ResilienceManager,
 } from "./resilience";
 import { ChallengeHoldExpiredError, ChallengeLinkManager } from "./resilience/challengeLinks";
+import { mediaNotSupported } from "./http/media";
 import { DispatchCancelledError, ProviderCapacityError } from "./resilience/dispatchWindow";
 import { LoadDistributor } from "./routing/loadDistributor";
 import { AUTO_CATEGORY_MODELS, type ClassificationResult, classifyTask } from "./routing/taskClassifier";
@@ -38,6 +39,7 @@ import {
   type TaskCategory,
   WEB_PROVIDER_IDS,
   type WebProviderId,
+  inferCapabilitiesFromModelId,
 } from "./store";
 
 export type JobStatusV2 =
@@ -324,12 +326,25 @@ export class SmartGatewayRouter {
     return views;
   }
 
+  get imageGenerationAvailable(): boolean {
+    return this.driver.supportsImageGeneration === true;
+  }
+
+  /** A web image generator that the current driver cannot run. */
+  private isUnavailableImageModel(providerId: string, modelId: string): boolean {
+    if (this.imageGenerationAvailable || !WEB_PROVIDER_IDS.includes(providerId as WebProviderId)) return false;
+    const record = this.store.get().discoveredModels.find((m) => m.providerId === providerId && m.id === modelId);
+    const capabilities = record?.capabilities ?? inferCapabilitiesFromModelId(modelId);
+    return capabilities.length === 1 && capabilities[0] === "image_gen";
+  }
+
   getAvailableModels(): Array<{ id: string; providerId: string; tosClass: string }> {
     const data = this.store.get();
     const out: Array<{ id: string; providerId: string; tosClass: string }> = [];
 
     // Smart Task-Category Auto-Routes first
     for (const alias of AUTO_CATEGORY_MODELS) {
+      if (alias === "auto/image_gen" && !this.imageGenerationAvailable) continue;
       out.push({ id: alias, providerId: "task_router", tosClass: "mixed" });
     }
 
@@ -387,7 +402,7 @@ export class SmartGatewayRouter {
       const snap = this.resilience.getSnapshot(wp.id, true, wp.enabled);
       if (wp.enabled && snap.state !== "DISABLED") {
         for (const m of wp.models) {
-          if (isDiscoveredEnabled(wp.id, m)) {
+          if (isDiscoveredEnabled(wp.id, m) && !this.isUnavailableImageModel(wp.id, m)) {
             out.push({ id: m, providerId: wp.id, tosClass: "experimental/web" });
           }
         }
@@ -551,6 +566,10 @@ export class SmartGatewayRouter {
       ? undefined
       : data.combos.find((c) => c.enabled && (c.alias === params.chat.model || c.id === params.chat.model));
 
+    if (classification.category === "image_gen" && !this.imageGenerationAvailable) {
+      throw mediaNotSupported("image_generation_not_supported");
+    }
+
     let distributionPolicy: DistributionPolicy | null = null;
     let candidates: Array<{
       providerId: string;
@@ -574,6 +593,12 @@ export class SmartGatewayRouter {
     } else {
       candidates = this.resolveDirectCandidates(params.chat.model);
     }
+
+    const usable = candidates.filter((c) => !this.isUnavailableImageModel(c.providerId, c.modelId));
+    if (usable.length === 0 && candidates.length > 0) {
+      throw mediaNotSupported("image_generation_not_supported");
+    }
+    candidates = usable;
 
     if (candidates.length === 0) {
       throw new Error(

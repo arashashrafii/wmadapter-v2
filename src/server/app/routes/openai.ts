@@ -12,6 +12,7 @@ import {
   sse,
 } from "../../http/helpers";
 import { HttpError, validateChat } from "../../../validation";
+import { mediaNotSupported } from "../../http/media";
 import {
   type ChatRequest,
   normalizeQwenImageSize,
@@ -428,6 +429,8 @@ export function registerOpenAIRoutes(app: Express, ctx: AppContext): void {
       });
       qwenImageAspectForSize(normalizedSize);
     }
+    // Before provider selection, so an unsupported request never counts as a provider failure.
+    if (!gatewayRouter.imageGenerationAvailable) throw mediaNotSupported("image_generation_not_supported");
     const dist = gatewayRouter.loadDistributor.selectCandidatesForCategory("image_gen", "images");
     const candidates =
       dist.candidates.length > 0 ? dist.candidates : [{ providerId: "qwen_web", modelId: model }];
@@ -517,4 +520,18 @@ export function registerOpenAIRoutes(app: Express, ctx: AppContext): void {
 
   app.post("/v1/images", handleImages);
   app.post("/v1/images/generations", handleImages);
+
+  // No driver implements these; answer explicitly instead of a bare 404.
+  const unsupported =
+    (code: Parameters<typeof mediaNotSupported>[0]) =>
+    (req: Request): never => {
+      authorizeGateway(store, req);
+      throw mediaNotSupported(code);
+    };
+  app.post("/v1/images/edits", unsupported("image_editing_not_supported"));
+  app.post("/v1/videos", unsupported("video_generation_not_supported"));
+  for (const route of ["/v1/videos/:id", "/v1/videos/:id/content"]) {
+    app.get(route, unsupported("video_generation_not_supported"));
+  }
+  app.delete("/v1/videos/:id", unsupported("video_generation_not_supported"));
 }

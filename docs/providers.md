@@ -47,7 +47,7 @@ Browser providers run inside isolated persistent Playwright Chromium profiles (`
 | Provider ID | Login URL | Default Models | Capabilities / Special Features |
 | --- | --- | --- | --- |
 | `deepseek_web` | `https://chat.deepseek.com/` | `deepseek-chat`, `deepseek-reasoner` | Coding, reasoning, DeepThink / web chat |
-| `qwen_web` | `https://chat.qwen.ai/` | `qwen-chat`, `qwen3.7-plus`, `qwen3.8-max`, `qwen3.8-omni-flash`, `qwen-image-3.0` | Multimodal vision + native image generation (`/v1/images`) |
+| `qwen_web` | `https://chat.qwen.ai/` | `qwen-chat`, `qwen3.7-plus`, `qwen3.8-max`, `qwen3.8-omni-flash` | Vision-labelled chat models; live image generation is not implemented |
 | `z_ai_web` | `https://chat.z.ai/` | `glm-5.3`, `glm-5.3-flash`, `glm-5.2` | Coding, reasoning, fast chat |
 | `ai_studio_web` | `https://aistudio.google.com/` | `gemini-4-hydrogen-web`, `gemini-3.8-pro-web`, `gemini-3.8-flash-web`, `gemini-4-pro-preview-web` | **Google AI Studio Playground Controls** (disabled by default until configured) |
 
