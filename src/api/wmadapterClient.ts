@@ -70,6 +70,8 @@ export type TaskCategory = ModelCapability;
 
 export type DistributionPolicy = "least-loaded" | "sticky-spillover" | "round-robin" | "api-first-then-web";
 
+export type DiscoveryObservation = "live" | "live+default" | "cached" | "default";
+
 export interface DiscoveredModel {
   id: string;
   displayName: string;
@@ -78,7 +80,7 @@ export interface DiscoveredModel {
   tosRisk: TosRiskClass;
   isEnabled: boolean;
   source: "discovered" | "builtin";
-  lastDiscoveredAt: string;
+  lastDiscoveredAt: string | null;
   stats: {
     requestsLastHour: number;
     requestsLastHourResetAt: number;
@@ -906,9 +908,13 @@ export class WMAdapterClient {
     });
   }
 
-  discoverModels(
-    providerId: string,
-  ): Promise<{ ok: boolean; providerId: string; discovered: DiscoveredModel[]; newlyAddedCount: number }> {
+  discoverModels(providerId: string): Promise<{
+    ok: boolean;
+    providerId: string;
+    discovered: DiscoveredModel[];
+    newlyAddedCount: number;
+    observation: DiscoveryObservation;
+  }> {
     return this.requestJson(`/admin/providers/${encodeURIComponent(providerId)}/discover`, {
       method: "POST",
     });
