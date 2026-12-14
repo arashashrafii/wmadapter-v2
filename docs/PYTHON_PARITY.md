@@ -1,10 +1,10 @@
 # Python parity (WM-07)
 
 The shared fixtures compare the Python checkout `arashashrafii/wmadapter` at
-`447d7e3` with v2 based on `main` at `13862b5`, including the web dispatch cap
-(#9) and media capability boundaries (#10). Both runners exercise gateway HTTP
-routes with mocked providers and temporary state. Live provider behavior remains
-unverified.
+`447d7e3` with v2 based on `main` at `e4d8c68`, including the web dispatch cap
+(#9), media capability boundaries (#10) and the error/idempotency alignment
+(#43). Both runners exercise gateway HTTP routes with mocked providers and
+temporary state. Live provider behavior remains unverified.
 
 ## Run
 
@@ -23,14 +23,15 @@ differing cases. CI asserts these results and fails on an unexpected change,
 including a resolved difference. Re-run both adapters before updating a
 fixture or removing a resolved entry. `PARITY_PRINT=1` prints v2 observations.
 
-## Matched (13)
+## Matched (19)
 
 | Area | Cases |
 | --- | --- |
 | Conversation | `iso-explicit`, `iso-prompt`, `resp-unknown` |
 | Structured output | `so-valid`, `so-tools`, `so-badtype` |
-| Jobs and idempotency | `idem-replay`, `idem-conflict`, `job-async`, `job-unknown` |
+| Jobs and idempotency | `idem-replay`, `idem-conflict`, `idem-order`, `idem-legacy`, `job-async`, `job-failed-poll`, `job-unknown` |
 | Streaming | `sse-ok`, `sse-error`, `sse-usage` |
+| Errors | `err-rate`, `err-timeout`, `err-crash` |
 
 The explicit conversation fixture uses a stateful mock that retains transcripts
 under the session identity received from the gateway. It checks that the second
@@ -39,20 +40,21 @@ The prompt-only check is independent. The stream cases compare event order,
 including `[DONE]`. The short simulated stream emits a usage event with
 `usage: null` in both gateways.
 
-## Missing Python behavior in v2 (10)
+## Missing Python behavior in v2 (4)
 
 | Case | Python | v2 |
 | --- | --- | --- |
 | `iso-implicit` | Two inferred provider session IDs from distinct first messages | One default provider session when Chat Completions has no explicit `conversation_id` |
 | `so-instruction` | Provider prompt asks for valid JSON | No JSON instruction in the captured prompt |
-| `so-repair` | Repairs once and returns 200 | One submission and HTTP 503 |
-| `so-invalid` | HTTP 502 after the repair | One submission and HTTP 503 |
-| `idem-order` | Replays after a JSON key reorder | HTTP 409 |
-| `idem-legacy` | One submission for two requests with the same key | Two submissions on `/v1/completions` |
-| `job-failed-poll` | HTTP 429 when polling the rate-limited job | HTTP 500 |
-| `err-rate` | HTTP 429 for the provider error | HTTP 503 |
-| `err-timeout` | HTTP 504 | HTTP 503 |
-| `err-crash` | HTTP 502 | HTTP 503. Both suppress the private error detail in this fixture. |
+| `so-repair` | Repairs once and returns 200 | One submission and HTTP 502 |
+| `so-invalid` | HTTP 502 after the repair | One submission and HTTP 502 |
+
+Provider failures now share the Python HTTP contract (#43): rate limits return
+429 (with `Retry-After` when the provider reports a delay), timeouts 504,
+unexpected failures 502 with internal detail suppressed, polling a failed job
+replays that mapping, `Idempotency-Key` is honoured on `/v1/completions`, and
+the idempotency fingerprint is canonical so JSON key order does not matter
+while a genuinely different payload under the same key still returns 409.
 
 ## Intentional exclusions and behavior differences
 

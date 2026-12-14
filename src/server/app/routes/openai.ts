@@ -26,7 +26,7 @@ import { fallbackConversationId, isTitleRequest, localTitle } from "../../../pro
 import { classifyTask } from "../../routing/taskClassifier";
 import { detectClientFromHeaders } from "../../providersV2";
 import { JobIdempotencyConflict } from "../../../jobs";
-import { errorEnvelope } from "../../http/errors";
+import { errorEnvelope, providerFailureHttpError } from "../../http/errors";
 import { type WebProviderId, WEB_PROVIDER_IDS } from "../../store";
 import { ConversationStateConflict, GatewayState, UnknownResponseId } from "../../../state";
 import type { InferenceJob } from "../../../jobs";
@@ -59,6 +59,23 @@ export function registerOpenAIRoutes(app: Express, ctx: AppContext): void {
     });
   });
 
+  function idempotencyKeyFrom(req: Request): string | null {
+    return (
+      (typeof req.headers["idempotency-key"] === "string" && req.headers["idempotency-key"]) ||
+      (typeof req.headers["x-wmadapter-request-key"] === "string" &&
+        req.headers["x-wmadapter-request-key"]) ||
+      null
+    );
+  }
+
+  /** Maps a failed job error to the public HTTP contract, preserving typed errors. */
+  function throwJobFailure(err: unknown): never {
+    if (err instanceof ChallengeHoldExpiredError) {
+      throw new HttpError(err.httpStatus, err.message);
+    }
+    throw providerFailureHttpError(err);
+  }
+
   async function handleChatCompletion(req: Request, res: Response, payload: ChatRequest): Promise<void> {
     authorizeGateway(store, req);
     const requestId = `chatcmpl-${crypto.randomUUID().replace(/-/g, "")}`;
@@ -86,11 +103,7 @@ export function registerOpenAIRoutes(app: Express, ctx: AppContext): void {
         fallbackConversationId(payload.messages) ?? `auto:${crypto.randomUUID().replace(/-/g, "")}`;
     }
 
-    const idempotencyKey =
-      (typeof req.headers["idempotency-key"] === "string" && req.headers["idempotency-key"]) ||
-      (typeof req.headers["x-wmadapter-request-key"] === "string" &&
-        req.headers["x-wmadapter-request-key"]) ||
-      null;
+    const idempotencyKey = idempotencyKeyFrom(req);
 
     const taskHeader =
       typeof req.headers["x-wmadapter-task"] === "string" ? req.headers["x-wmadapter-task"] : null;
@@ -185,17 +198,18 @@ export function registerOpenAIRoutes(app: Express, ctx: AppContext): void {
 
     await new Promise((r) => setTimeout(r, 0));
     if (job.done && job.error !== undefined) {
-      if (job.error instanceof ChallengeHoldExpiredError) {
-        throw new HttpError(job.error.httpStatus, job.error.message);
-      }
-      if (job.error instanceof HttpError) throw job.error;
-      throw new HttpError(503, job.error instanceof Error ? job.error.message : "provider_unavailable");
+      throwJobFailure(job.error);
     }
 
     const asyncHeader = String(req.headers["x-wmadapter-async"] ?? "").toLowerCase();
     if (asyncHeader === "1" || asyncHeader === "true" || asyncHeader === "yes") {
       if (job.done) {
-        const exec = await job.wait();
+        let exec: RoutedExecutionResult;
+        try {
+          exec = await job.wait();
+        } catch (err) {
+          throwJobFailure(err);
+        }
         res.json(completedChatResponse(job.jobId, exec.resolvedModel, exec.result));
         return;
       }
@@ -287,11 +301,7 @@ export function registerOpenAIRoutes(app: Express, ctx: AppContext): void {
       const exec = await job.wait();
       res.json(completedChatResponse(job.jobId, exec.resolvedModel, exec.result));
     } catch (err) {
-      if (err instanceof ChallengeHoldExpiredError) {
-        throw new HttpError(err.httpStatus, err.message);
-      }
-      if (err instanceof HttpError) throw err;
-      throw new HttpError(503, err instanceof Error ? err.message : "provider_unavailable");
+      throwJobFailure(err);
     }
   }
 
@@ -320,7 +330,12 @@ export function registerOpenAIRoutes(app: Express, ctx: AppContext): void {
       sendJobStatus(config, res, req, job);
       return;
     }
-    const exec = await job.wait();
+    let exec: RoutedExecutionResult;
+    try {
+      exec = await job.wait();
+    } catch (err) {
+      throwJobFailure(err);
+    }
     res.json(completedChatResponse(job.jobId, exec.resolvedModel, exec.result));
   }
 
@@ -336,15 +351,38 @@ export function registerOpenAIRoutes(app: Express, ctx: AppContext): void {
     const model = typeof body.model === "string" ? body.model : "auto/coding-free";
     const taskHeader =
       typeof req.headers["x-wmadapter-task"] === "string" ? req.headers["x-wmadapter-task"] : null;
-    const exec = await gatewayRouter.executeChat({
-      jobId: `cmpl-${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`,
-      idempotencyKey: null,
-      client: detectClientFromHeaders(req.headers as Record<string, string | string[] | undefined>),
-      chat: { model, messages: [{ role: "user", content: body.prompt }], stream: false },
-      structuredOutput: null,
-      conversationId: `cmpl:${Date.now()}`,
-      taskHeader,
-    });
+    const idempotencyKey = idempotencyKeyFrom(req);
+    const requestId = `cmpl-${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`;
+    let job: InferenceJob<RoutedExecutionResult>;
+    try {
+      job = inferenceJobs.create<RoutedExecutionResult>(
+        requestId,
+        model,
+        requestFingerprint(body),
+        async () =>
+          gatewayRouter.executeChat({
+            jobId: requestId,
+            idempotencyKey,
+            client: detectClientFromHeaders(req.headers as Record<string, string | string[] | undefined>),
+            chat: { model, messages: [{ role: "user", content: body.prompt as string }], stream: false },
+            structuredOutput: null,
+            conversationId: `cmpl:${Date.now()}`,
+            taskHeader,
+          }),
+        idempotencyKey,
+      ).job;
+    } catch (err) {
+      if (err instanceof JobIdempotencyConflict) {
+        throw new HttpError(409, err.message);
+      }
+      throw err;
+    }
+    let exec: RoutedExecutionResult;
+    try {
+      exec = await job.wait();
+    } catch (err) {
+      throwJobFailure(err);
+    }
     res.json({
       id: exec.jobId,
       object: "text_completion",
