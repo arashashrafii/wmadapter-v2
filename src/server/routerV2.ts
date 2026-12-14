@@ -30,6 +30,7 @@ import {
 } from "./resilience";
 import { ChallengeHoldExpiredError, ChallengeLinkManager } from "./resilience/challengeLinks";
 import { classifyChallengeFailure, type ManualVerificationState } from "./resilience/manualVerification";
+import { providerFailureHttpError } from "./http/errors";
 import { mediaNotSupported } from "./http/media";
 import { DispatchCancelledError, ProviderCapacityError } from "./resilience/dispatchWindow";
 import { currentUsage } from "./routing/apiQuota";
@@ -667,6 +668,7 @@ export class SmartGatewayRouter {
 
     const hops: FallbackHopTrace[] = [];
     let capacityError: ProviderCapacityError | null = null;
+    let lastProviderError: unknown = null;
 
     for (let idx = 0; idx < candidates.length; idx++) {
       const step = candidates[idx];
@@ -735,6 +737,7 @@ export class SmartGatewayRouter {
           this.loadDistributor.recordModelExecution(step.providerId, step.modelId, latencyMs, false);
           const is429 =
             err instanceof Error && (err.message.includes("429") || err.message.includes("cooldown"));
+          if (!(err instanceof BreakerOpenError)) lastProviderError = err;
           this.telemetry.record({
             outcome: is429 ? "rate_limit_429" : "error",
             clientName: params.client,
@@ -813,6 +816,7 @@ export class SmartGatewayRouter {
           this.loadDistributor.recordModelExecution(step.providerId, step.modelId, latencyMs, false);
           const is429 =
             err instanceof Error && (err.message.includes("429") || err.message.includes("cooldown"));
+          if (!(err instanceof BreakerOpenError)) lastProviderError = err;
           this.telemetry.record({
             outcome: is429 ? "rate_limit_429" : "error",
             clientName: params.client,
@@ -880,6 +884,7 @@ export class SmartGatewayRouter {
           const latencyMs = Date.now() - hopStart;
           this.loadDistributor.recordModelExecution(step.providerId, step.modelId, latencyMs, false);
           const is429 = err instanceof Error && err.message.includes("429");
+          if (!(err instanceof BreakerOpenError)) lastProviderError = err;
           this.telemetry.record({
             outcome: is429 ? "rate_limit_429" : "error",
             clientName: params.client,
@@ -1351,6 +1356,7 @@ export class SmartGatewayRouter {
             detail: drift.reason,
           });
         } else {
+          lastProviderError = err;
           this.telemetry.record({
             outcome: "error",
             clientName: params.client,
@@ -1410,6 +1416,9 @@ export class SmartGatewayRouter {
     });
     // Nothing was contacted and a web cap was one of the reasons: say so.
     if (capacityError && !contacted) throw capacityError;
+    // A contacted provider failed: surface its public error kind (429/504/502),
+    // with internal detail suppressed by the mapper.
+    if (contacted && lastProviderError !== null) throw providerFailureHttpError(lastProviderError);
     throw new Error(jobRec.errorMessage);
   }
 

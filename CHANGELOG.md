@@ -23,6 +23,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (including the expected schema shape), gets exactly one bounded repair
   resend with the validation feedback — counted by the rolling dispatch cap —
   and returns HTTP 502 `structured_output_invalid` when still invalid (#44).
+- Provider errors now follow the Python parity contract: rate limits return
+  HTTP 429 (with `Retry-After` when the provider reports a delay), timeouts
+  HTTP 504, and unexpected failures HTTP 502 with internal detail suppressed.
+  Polling a failed async job replays the same mapping, `Idempotency-Key` is
+  honoured on the legacy `/v1/completions` route, and the idempotency
+  fingerprint ignores JSON key order (a different payload under the same key
+  still returns HTTP 409).
 - Chat requests with an explicit conversation ID use separate browser tabs per conversation.
 - Profile maintenance returns HTTP 409 while conversation tabs are active, so maintenance cannot close them.
 
