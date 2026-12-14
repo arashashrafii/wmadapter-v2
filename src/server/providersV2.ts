@@ -136,19 +136,25 @@ export class GeminiApiPoolService {
 
   private rrCursor = 0;
 
-  private selectAvailableKey(store: StoreRepository, model: string): StoredGeminiKey | null {
+  private selectAvailableKey(store: StoreRepository, model: string, requireQuota: boolean): StoredGeminiKey | null {
     const now = Date.now();
-    const keys = store.get().geminiPool.keys;
-    const eligible = keys.filter(
-      (k) =>
-        k.status !== "DISABLED" &&
-        (k.cooldownUntilMs <= now || k.status !== "COOLDOWN") &&
-        (k.assignedModels.length === 0 || k.assignedModels.includes(model)),
-    );
-    if (eligible.length === 0) return null;
-    const idx = this.rrCursor % eligible.length;
+    const usable = store.get().geminiPool.keys.filter((k) => keyServesModel(k, model, now));
+    if (usable.length === 0) return null;
+    // Quota is re-read from the store on every attempt, so a key that spent
+    // its quota (or cooled down on a 429) earlier in this call is never
+    // re-dispatched to. An automatic route must not dispatch at all when no
+    // usable key has quota left; an explicit request still reaches the
+    // provider, where its 429 stays authoritative.
+    const withQuota = usable.filter((k) => hasQuota(k, now));
+    if (withQuota.length === 0 && requireQuota) return null;
+    const eligible = withQuota.length > 0 ? withQuota : usable;
+    const selected = eligible[this.rrCursor % eligible.length];
     this.rrCursor += 1;
-    return eligible[idx];
+    store.update((draft) => {
+      const target = draft.geminiPool.keys.find((k) => k.id === selected.id);
+      if (target) reserveQuota(target, now);
+    });
+    return selected;
   }
 
   async infer(
@@ -157,6 +163,7 @@ export class GeminiApiPoolService {
     chat: ChatRequest,
     structuredOutput: StructuredOutputSpec | null,
     onStreamDelta?: (delta: { content?: string; tool_calls?: unknown[] }) => void,
+    options: { requireQuota?: boolean } = {},
   ): Promise<ProviderResult> {
     const keysCount = store.get().geminiPool.keys.length;
     if (keysCount === 0) {
@@ -165,7 +172,7 @@ export class GeminiApiPoolService {
 
     let lastError: Error | null = null;
     for (let attempt = 0; attempt < keysCount; attempt++) {
-      const selected = this.selectAvailableKey(store, chat.model);
+      const selected = this.selectAvailableKey(store, chat.model, options.requireQuota ?? false);
       if (!selected) break;
 
       const apiKey = decryptSecret(selected.encryptedKey);
@@ -217,6 +224,7 @@ export class GeminiApiPoolService {
             target.status = "COOLDOWN";
             target.cooldownUntilMs = Date.now() + 60_000;
             target.rpmUsed = target.rpmLimit;
+            target.rpmWindowStartedAt = Date.now();
           }
         });
         store.appendLog(
@@ -243,8 +251,6 @@ export class GeminiApiPoolService {
         if (target) {
           target.status = "ACTIVE";
           target.cooldownUntilMs = 0;
-          target.rpmUsed = Math.min(target.rpmLimit, target.rpmUsed + 1);
-          target.rpdUsed += 1;
           target.lastUsedAt = new Date().toISOString();
         }
       });
@@ -337,19 +343,25 @@ export class ZAiApiPoolService {
 
   private rrCursor = 0;
 
-  private selectAvailableKey(store: StoreRepository, model: string): StoredGeminiKey | null {
+  private selectAvailableKey(store: StoreRepository, model: string, requireQuota: boolean): StoredGeminiKey | null {
     const now = Date.now();
-    const keys = store.get().zaiPool.keys;
-    const eligible = keys.filter(
-      (k) =>
-        k.status !== "DISABLED" &&
-        (k.cooldownUntilMs <= now || k.status !== "COOLDOWN") &&
-        (k.assignedModels.length === 0 || k.assignedModels.includes(model)),
-    );
-    if (eligible.length === 0) return null;
-    const idx = this.rrCursor % eligible.length;
+    const usable = store.get().zaiPool.keys.filter((k) => keyServesModel(k, model, now));
+    if (usable.length === 0) return null;
+    // Quota is re-read from the store on every attempt, so a key that spent
+    // its quota (or cooled down on a 429) earlier in this call is never
+    // re-dispatched to. An automatic route must not dispatch at all when no
+    // usable key has quota left; an explicit request still reaches the
+    // provider, where its 429 stays authoritative.
+    const withQuota = usable.filter((k) => hasQuota(k, now));
+    if (withQuota.length === 0 && requireQuota) return null;
+    const eligible = withQuota.length > 0 ? withQuota : usable;
+    const selected = eligible[this.rrCursor % eligible.length];
     this.rrCursor += 1;
-    return eligible[idx];
+    store.update((draft) => {
+      const target = draft.zaiPool.keys.find((k) => k.id === selected.id);
+      if (target) reserveQuota(target, now);
+    });
+    return selected;
   }
 
   async infer(
@@ -358,6 +370,7 @@ export class ZAiApiPoolService {
     chat: ChatRequest,
     structuredOutput: StructuredOutputSpec | null,
     onStreamDelta?: (delta: { content?: string; tool_calls?: unknown[] }) => void,
+    options: { requireQuota?: boolean } = {},
   ): Promise<ProviderResult> {
     const keysCount = store.get().zaiPool.keys.length;
     if (keysCount === 0) {
@@ -371,7 +384,7 @@ export class ZAiApiPoolService {
 
     let lastError: Error | null = null;
     for (let attempt = 0; attempt < keysCount; attempt++) {
-      const selected = this.selectAvailableKey(store, chat.model);
+      const selected = this.selectAvailableKey(store, chat.model, options.requireQuota ?? false);
       if (!selected) break;
 
       const apiKey = decryptSecret(selected.encryptedKey);
@@ -423,6 +436,7 @@ export class ZAiApiPoolService {
             target.status = "COOLDOWN";
             target.cooldownUntilMs = Date.now() + 60_000;
             target.rpmUsed = target.rpmLimit;
+            target.rpmWindowStartedAt = Date.now();
           }
         });
         store.appendLog(
@@ -448,8 +462,6 @@ export class ZAiApiPoolService {
         if (target) {
           target.status = "ACTIVE";
           target.cooldownUntilMs = 0;
-          target.rpmUsed = Math.min(target.rpmLimit, target.rpmUsed + 1);
-          target.rpdUsed += 1;
           target.lastUsedAt = new Date().toISOString();
         }
       });
@@ -746,3 +758,4 @@ export {
   applyWholeBlockBudget,
   keepWebPromptBudget,
 } from "./prompt/humanPrompt";
+import { hasQuota, keyServesModel, reserveQuota } from "./routing/apiQuota";

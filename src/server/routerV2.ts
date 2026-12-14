@@ -31,6 +31,7 @@ import { ChallengeHoldExpiredError, ChallengeLinkManager } from "./resilience/ch
 import { classifyChallengeFailure, type ManualVerificationState } from "./resilience/manualVerification";
 import { mediaNotSupported } from "./http/media";
 import { DispatchCancelledError, ProviderCapacityError } from "./resilience/dispatchWindow";
+import { currentUsage } from "./routing/apiQuota";
 import { LoadDistributor } from "./routing/loadDistributor";
 import { AUTO_CATEGORY_MODELS, type ClassificationResult, classifyTask } from "./routing/taskClassifier";
 import {
@@ -202,9 +203,9 @@ export class SmartGatewayRouter {
         projectLabel: k.projectLabel,
         maskedKey: k.maskedKey,
         status: k.cooldownUntilMs > now ? "COOLDOWN" : k.status,
-        rpmUsed: k.rpmUsed,
+        rpmUsed: currentUsage(k, now).rpmUsed,
         rpmLimit: k.rpmLimit,
-        rpdUsed: k.rpdUsed,
+        rpdUsed: currentUsage(k, now).rpdUsed,
         rpdLimit: k.rpdLimit,
         cooldownRemainingSeconds: k.cooldownUntilMs > now ? Math.ceil((k.cooldownUntilMs - now) / 1000) : 0,
         assignedModels: k.assignedModels,
@@ -243,9 +244,9 @@ export class SmartGatewayRouter {
         projectLabel: k.projectLabel,
         maskedKey: k.maskedKey,
         status: k.cooldownUntilMs > now ? "COOLDOWN" : k.status,
-        rpmUsed: k.rpmUsed,
+        rpmUsed: currentUsage(k, now).rpmUsed,
         rpmLimit: k.rpmLimit,
-        rpdUsed: k.rpdUsed,
+        rpdUsed: currentUsage(k, now).rpdUsed,
         rpdLimit: k.rpdLimit,
         cooldownRemainingSeconds: k.cooldownUntilMs > now ? Math.ceil((k.cooldownUntilMs - now) / 1000) : 0,
         assignedModels: k.assignedModels,
@@ -711,6 +712,7 @@ export class SmartGatewayRouter {
                   params.onStreamDelta?.(delta);
                 }
               : undefined,
+            { requireQuota: classification.isAutoRoute },
           );
           const latencyMs = Date.now() - hopStart;
           hops.push({ providerId: step.providerId, modelId: step.modelId, outcome: "served", latencyMs });
@@ -788,6 +790,7 @@ export class SmartGatewayRouter {
                   params.onStreamDelta?.(delta);
                 }
               : undefined,
+            { requireQuota: classification.isAutoRoute },
           );
           const latencyMs = Date.now() - hopStart;
           hops.push({ providerId: step.providerId, modelId: step.modelId, outcome: "served", latencyMs });

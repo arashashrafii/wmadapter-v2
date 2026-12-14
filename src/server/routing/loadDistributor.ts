@@ -1,3 +1,4 @@
+import { GEMINI_FREE_MODELS, ZAI_FREE_MODELS } from "../providersV2";
 import type { ResilienceManager } from "../resilience";
 import {
   type DiscoveredModelRecord,
@@ -8,6 +9,12 @@ import {
   WEB_PROVIDER_IDS,
   type WebProviderId,
 } from "../store";
+import { hasQuota, keyServesModel } from "./apiQuota";
+
+const FREE_API_MODELS: Record<string, readonly string[]> = {
+  gemini_api: GEMINI_FREE_MODELS,
+  z_ai_api: ZAI_FREE_MODELS,
+};
 
 export interface DistributedCandidate {
   providerId: string;
@@ -124,6 +131,15 @@ export class LoadDistributor {
     return true;
   }
 
+  /** Official API pools need a usable key with configured quota left. */
+  private hasApiQuota(providerId: string, modelId: string): boolean {
+    const data = this.store.get();
+    const pool = providerId === "gemini_api" ? data.geminiPool : providerId === "z_ai_api" ? data.zaiPool : null;
+    if (!pool) return true;
+    const now = Date.now();
+    return pool.keys.some((k) => keyServesModel(k, modelId, now) && hasQuota(k, now));
+  }
+
   private effectiveHourCount(model: DiscoveredModelRecord, nowMs: number): number {
     if (nowMs - model.stats.requestsLastHourResetAt >= 3_600_000) {
       return 0;
@@ -151,6 +167,7 @@ export class LoadDistributor {
       );
       if (!rec || !rec.isEnabled) continue;
       if (!this.isModelHealthy(providerId, modelId)) continue;
+      if (!this.hasApiQuota(providerId, modelId)) continue;
 
       eligible.push({
         providerId,
@@ -185,62 +202,56 @@ export class LoadDistributor {
       return c.requestsLastHour * 10 + snap.activeRequests * 25 + snap.queueDepth * 15 + c.avgLatencyMs / 1000;
     };
 
-    const sortedLeastLoaded = [...eligible].sort((a, b) => loadScore(a) - loadScore(b));
+    // Free official API models come first; the category policy orders each group.
+    const isFreeApi = (c: DistributedCandidate) => Boolean(FREE_API_MODELS[c.providerId]?.includes(c.modelId));
+    const groups = [eligible.filter(isFreeApi), eligible.filter((c) => !isFreeApi(c))];
+    const leastLoaded = (list: DistributedCandidate[]) => [...list].sort((a, b) => loadScore(a) - loadScore(b));
+    const result = (order: (list: DistributedCandidate[]) => DistributedCandidate[]) => ({
+      category,
+      policy: bucket.policy,
+      candidates: applyGroundedPreference(groups.flatMap(order)),
+    });
 
     if (bucket.policy === "least-loaded") {
-      return { category, policy: bucket.policy, candidates: applyGroundedPreference(sortedLeastLoaded) };
+      return result(leastLoaded);
     }
 
     if (bucket.policy === "round-robin") {
       const cursor = this.rrCursors.get(category) ?? 0;
       this.rrCursors.set(category, cursor + 1);
-      const idx = cursor % eligible.length;
-      return {
-        category,
-        policy: bucket.policy,
-        candidates: applyGroundedPreference([...eligible.slice(idx), ...eligible.slice(0, idx)]),
-      };
+      return result((list) => {
+        const idx = list.length > 0 ? cursor % list.length : 0;
+        return [...list.slice(idx), ...list.slice(0, idx)];
+      });
     }
 
     if (bucket.policy === "api-first-then-web") {
-      const safe = sortedLeastLoaded.filter((c) => c.tosClass === "safe");
-      const web = sortedLeastLoaded.filter((c) => c.tosClass !== "safe");
-      return {
-        category,
-        policy: bucket.policy,
-        candidates: applyGroundedPreference([...safe, ...web]),
-      };
+      return result((list) => {
+        const sorted = leastLoaded(list);
+        return [...sorted.filter((c) => c.tosClass === "safe"), ...sorted.filter((c) => c.tosClass !== "safe")];
+      });
     }
 
-    // sticky-spillover: pin to current provider/model for the conversation until max turns or unhealthy
+    // sticky-spillover: pin to current provider/model for the conversation until max turns or unhealthy.
+    // A pin never moves a paid or web model ahead of an available free API model.
     const pinKey = `${category}:${conversationKey}`;
     const existingPin = this.stickyPins.get(pinKey);
-    if (existingPin) {
-      const matched = eligible.find(
-        (c) => c.providerId === existingPin.providerId && c.modelId === existingPin.modelId,
+    const pinned = existingPin
+      ? eligible.find((c) => c.providerId === existingPin.providerId && c.modelId === existingPin.modelId)
+      : undefined;
+    if (existingPin && pinned && existingPin.turns < this.getProviderMeta(existingPin.providerId).maxTurns) {
+      return result((list) =>
+        list.includes(pinned) ? [pinned, ...leastLoaded(list).filter((c) => c !== pinned)] : leastLoaded(list),
       );
-      const meta = this.getProviderMeta(existingPin.providerId);
-      if (matched && existingPin.turns < meta.maxTurns) {
-        return {
-          category,
-          policy: bucket.policy,
-          candidates: applyGroundedPreference([
-            matched,
-            ...sortedLeastLoaded.filter(
-              (c) => !(c.providerId === matched.providerId && c.modelId === matched.modelId),
-            ),
-          ]),
-        };
-      }
     }
 
-    const chosen = sortedLeastLoaded[0];
+    const fresh = result(leastLoaded);
     this.stickyPins.set(pinKey, {
-      providerId: chosen.providerId,
-      modelId: chosen.modelId,
+      providerId: fresh.candidates[0].providerId,
+      modelId: fresh.candidates[0].modelId,
       turns: 0,
     });
-    return { category, policy: bucket.policy, candidates: applyGroundedPreference(sortedLeastLoaded) };
+    return fresh;
   }
 
   recordModelExecution(
