@@ -7,6 +7,7 @@ import type {
   PlaygroundChatResponse,
   RoutingCombo,
 } from "../api/wmadapterClient";
+import { ManualVerificationLink } from "./ManualVerificationLink";
 import { HelpTip } from "./ui/HelpTip";
 
 interface ClientsHubPageProps {
@@ -398,9 +399,7 @@ export const ClientsHubPage: React.FC<ClientsHubPageProps> = ({
             <div className="rounded border border-rose-500/40 bg-rose-500/10 p-3 text-xs text-rose-100">
               {testError}
               {challengeUrl && (
-                <a href={challengeUrl} className="ml-2 underline" target="_blank" rel="noreferrer">
-                  Open verification
-                </a>
+                <ManualVerificationLink url={challengeUrl} label="Open verification" className="ml-2 underline" />
               )}
             </div>
           )}

@@ -33,6 +33,7 @@ import {
   type SelectorVerificationSummary,
   wmadapterClient,
 } from "../api/wmadapterClient";
+import { ManualVerificationLink } from "./ManualVerificationLink";
 import { CircuitBreakerBadge, ProviderStateBadge, TosClassTag } from "./StatusBadge";
 import { HelpTip } from "./ui/HelpTip";
 
@@ -1175,14 +1176,10 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
                         : ""}
                   </span>
                   {doctorVerifications[provider.id].state === "waiting" && (
-                    <a
-                      href={doctorVerifications[provider.id].challengeUrl}
+                    <ManualVerificationLink
+                      url={doctorVerifications[provider.id].challengeUrl}
                       className="underline text-amber-200"
-                      target="_blank"
-                      rel="noreferrer"
-                    >
-                      Open human verification
-                    </a>
+                    />
                   )}
                 </div>
               )}
@@ -2296,9 +2293,7 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
                   >
                     {stateImportNote}
                     {testChallengeUrl && (
-                      <a href={testChallengeUrl} className="ml-2 underline" target="_blank" rel="noreferrer">
-                        Open human verification
-                      </a>
+                      <ManualVerificationLink url={testChallengeUrl} className="ml-2 underline" />
                     )}
                     {cookieValidationAttempt && (
                       <button className="ml-3 underline" onClick={() => {
