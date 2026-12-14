@@ -60,8 +60,18 @@ export function sse(data: unknown): string {
   return `data: ${payload}\n\n`;
 }
 
+/** JSON with object keys sorted recursively, so key order never changes identity. */
+export function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== "object") return JSON.stringify(value) ?? "null";
+  if (Array.isArray(value)) return `[${value.map((entry) => canonicalJson(entry)).join(",")}]`;
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(([, entry]) => entry !== undefined)
+    .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0));
+  return `{${entries.map(([key, entry]) => `${JSON.stringify(key)}:${canonicalJson(entry)}`).join(",")}}`;
+}
+
 export function requestFingerprint(payload: unknown): string {
-  return crypto.createHash("sha256").update(JSON.stringify(payload)).digest("hex");
+  return crypto.createHash("sha256").update(canonicalJson(payload)).digest("hex");
 }
 
 /** Public origin for this request, honouring reverse-proxy headers. */
