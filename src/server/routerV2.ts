@@ -28,6 +28,8 @@ import {
   ResilienceManager,
 } from "./resilience";
 import { ChallengeHoldExpiredError, ChallengeLinkManager } from "./resilience/challengeLinks";
+import { mediaNotSupported } from "./http/media";
+import { DispatchCancelledError, ProviderCapacityError } from "./resilience/dispatchWindow";
 import { currentUsage } from "./routing/apiQuota";
 import { LoadDistributor } from "./routing/loadDistributor";
 import { AUTO_CATEGORY_MODELS, type ClassificationResult, classifyTask } from "./routing/taskClassifier";
@@ -38,6 +40,7 @@ import {
   type TaskCategory,
   WEB_PROVIDER_IDS,
   type WebProviderId,
+  inferCapabilitiesFromModelId,
 } from "./store";
 
 export type JobStatusV2 =
@@ -95,6 +98,7 @@ export interface FallbackHopTrace {
     | "skipped_challenge_paused"
     | "skipped_dom_drift"
     | "skipped_cooldown"
+    | "skipped_capacity"
     | "skipped_tos_policy"
     | "skipped_no_keys"
     | "failed_429"
@@ -323,12 +327,25 @@ export class SmartGatewayRouter {
     return views;
   }
 
+  get imageGenerationAvailable(): boolean {
+    return this.driver.supportsImageGeneration === true;
+  }
+
+  /** A web image generator that the current driver cannot run. */
+  private isUnavailableImageModel(providerId: string, modelId: string): boolean {
+    if (this.imageGenerationAvailable || !WEB_PROVIDER_IDS.includes(providerId as WebProviderId)) return false;
+    const record = this.store.get().discoveredModels.find((m) => m.providerId === providerId && m.id === modelId);
+    const capabilities = record?.capabilities ?? inferCapabilitiesFromModelId(modelId);
+    return capabilities.length === 1 && capabilities[0] === "image_gen";
+  }
+
   getAvailableModels(): Array<{ id: string; providerId: string; tosClass: string }> {
     const data = this.store.get();
     const out: Array<{ id: string; providerId: string; tosClass: string }> = [];
 
     // Smart Task-Category Auto-Routes first
     for (const alias of AUTO_CATEGORY_MODELS) {
+      if (alias === "auto/image_gen" && !this.imageGenerationAvailable) continue;
       out.push({ id: alias, providerId: "task_router", tosClass: "mixed" });
     }
 
@@ -386,7 +403,7 @@ export class SmartGatewayRouter {
       const snap = this.resilience.getSnapshot(wp.id, true, wp.enabled);
       if (wp.enabled && snap.state !== "DISABLED") {
         for (const m of wp.models) {
-          if (isDiscoveredEnabled(wp.id, m)) {
+          if (isDiscoveredEnabled(wp.id, m) && !this.isUnavailableImageModel(wp.id, m)) {
             out.push({ id: m, providerId: wp.id, tosClass: "experimental/web" });
           }
         }
@@ -516,6 +533,7 @@ export class SmartGatewayRouter {
     chat: ChatRequest;
     structuredOutput: StructuredOutputSpec | null;
     conversationId: string;
+    tabConversationId?: string;
     taskHeader?: string | null;
     requestOriginUrl?: string;
     simulateChallenge?: boolean;
@@ -549,6 +567,10 @@ export class SmartGatewayRouter {
       ? undefined
       : data.combos.find((c) => c.enabled && (c.alias === params.chat.model || c.id === params.chat.model));
 
+    if (classification.category === "image_gen" && !this.imageGenerationAvailable) {
+      throw mediaNotSupported("image_generation_not_supported");
+    }
+
     let distributionPolicy: DistributionPolicy | null = null;
     let candidates: Array<{
       providerId: string;
@@ -572,6 +594,12 @@ export class SmartGatewayRouter {
     } else {
       candidates = this.resolveDirectCandidates(params.chat.model);
     }
+
+    const usable = candidates.filter((c) => !this.isUnavailableImageModel(c.providerId, c.modelId));
+    if (usable.length === 0 && candidates.length > 0) {
+      throw mediaNotSupported("image_generation_not_supported");
+    }
+    candidates = usable;
 
     if (candidates.length === 0) {
       throw new Error(
@@ -633,6 +661,7 @@ export class SmartGatewayRouter {
     if (this.jobHistory.length > 200) this.jobHistory.length = 200;
 
     const hops: FallbackHopTrace[] = [];
+    let capacityError: ProviderCapacityError | null = null;
 
     for (let idx = 0; idx < candidates.length; idx++) {
       const step = candidates[idx];
@@ -900,6 +929,15 @@ export class SmartGatewayRouter {
       // default 1,500-character history quote truncation.
       const webPromptText = budgetedWeb.promptText;
 
+      // Runs at the moment of submission, once per prompt actually sent.
+      // The cap is read fresh from the store, as PR #16 did for its setting,
+      // so a heal/retry with a refreshed config counts against the current cap.
+      const onDispatch = () => {
+        if (jobRec.cancelled) throw new DispatchCancelledError();
+        const freshCfg = this.store.get().webProviders[webCfg.id] ?? webCfg;
+        this.resilience.dispatchWindow.reserve(webCfg.id, freshCfg.antiBot.maxRequestsPerMinute);
+      };
+
       const runWebTurn = async (allowRepair = true, cfg = webCfg): Promise<ProviderResult> => {
         jobRec.status = "queued";
         const queueStart = Date.now();
@@ -917,7 +955,7 @@ export class SmartGatewayRouter {
               params.structuredOutput,
               params.requireLiveWeb ?? false,
               Boolean(params.requireLiveWeb && cfg.encryptedStorageState),
-              { promptText: webPromptText },
+              { promptText: webPromptText, conversationId: params.tabConversationId, onDispatch },
             );
           },
           callableTools as unknown as Array<{ function?: { name?: string } }>,
@@ -928,7 +966,7 @@ export class SmartGatewayRouter {
             params.structuredOutput,
             params.requireLiveWeb ?? false,
             Boolean(params.requireLiveWeb && cfg.encryptedStorageState),
-            { promptText: `${webPromptText}\n\nYour previous response was empty or did not follow the required response protocol. Give a valid user-facing text response now. Do not call tools or repeat any action.` },
+            { conversationId: params.tabConversationId, promptText: `${webPromptText}\n\nYour previous response was empty or did not follow the required response protocol. Give a valid user-facing text response now. Do not call tools or repeat any action.`, onDispatch },
           ) : undefined,
           params.chat.messages.slice(Math.max(0, params.chat.messages.map((message) => message.role).lastIndexOf("user"))).some((message) => message.role === "tool"),
         );
@@ -1005,6 +1043,25 @@ export class SmartGatewayRouter {
         );
       } catch (err) {
         const latencyMs = Date.now() - hopStart;
+        if (err instanceof ProviderCapacityError) {
+          capacityError = err;
+          hops.push({
+            providerId: webCfg.id,
+            modelId: step.modelId,
+            outcome: "skipped_capacity",
+            latencyMs,
+            detail: err.message,
+          });
+          continue;
+        }
+        if (err instanceof HttpError) {
+          if (err.statusCode === 429 || err instanceof DispatchCancelledError) {
+            jobRec.status = err instanceof DispatchCancelledError ? "cancelled" : "failed";
+            jobRec.elapsedMs = Date.now() - startedAtMs;
+            jobRec.errorMessage = err.message;
+            throw err;
+          }
+        }
         this.loadDistributor.recordModelExecution(webCfg.id, step.modelId, latencyMs, false);
 
         if (err instanceof HttpError) throw err;
@@ -1034,6 +1091,8 @@ export class SmartGatewayRouter {
               async () =>
                 this.driver.infer(refreshedCfg, step.modelId, bridgedChat.messages, params.structuredOutput, false, false, {
                   promptText: webPromptText,
+                  conversationId: params.tabConversationId,
+                  onDispatch,
                 }),
               callableTools as unknown as Array<{ function?: { name?: string } }>,
             );
@@ -1305,6 +1364,8 @@ export class SmartGatewayRouter {
         point.noResponse += 1;
       }
     });
+    // Nothing was contacted and a web cap was one of the reasons: say so.
+    if (capacityError && !contacted) throw capacityError;
     throw new Error(jobRec.errorMessage);
   }
 
