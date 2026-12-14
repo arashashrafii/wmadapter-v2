@@ -136,13 +136,17 @@ export class GeminiApiPoolService {
 
   private rrCursor = 0;
 
-  private selectAvailableKey(store: StoreRepository, model: string): StoredGeminiKey | null {
+  private selectAvailableKey(store: StoreRepository, model: string, requireQuota: boolean): StoredGeminiKey | null {
     const now = Date.now();
     const usable = store.get().geminiPool.keys.filter((k) => keyServesModel(k, model, now));
     if (usable.length === 0) return null;
-    // Keys with local quota left come first. An explicit request still reaches
-    // the provider when none is left; the provider's 429 stays authoritative.
+    // Quota is re-read from the store on every attempt, so a key that spent
+    // its quota (or cooled down on a 429) earlier in this call is never
+    // re-dispatched to. An automatic route must not dispatch at all when no
+    // usable key has quota left; an explicit request still reaches the
+    // provider, where its 429 stays authoritative.
     const withQuota = usable.filter((k) => hasQuota(k, now));
+    if (withQuota.length === 0 && requireQuota) return null;
     const eligible = withQuota.length > 0 ? withQuota : usable;
     const selected = eligible[this.rrCursor % eligible.length];
     this.rrCursor += 1;
@@ -159,6 +163,7 @@ export class GeminiApiPoolService {
     chat: ChatRequest,
     structuredOutput: StructuredOutputSpec | null,
     onStreamDelta?: (delta: { content?: string; tool_calls?: unknown[] }) => void,
+    options: { requireQuota?: boolean } = {},
   ): Promise<ProviderResult> {
     const keysCount = store.get().geminiPool.keys.length;
     if (keysCount === 0) {
@@ -167,7 +172,7 @@ export class GeminiApiPoolService {
 
     let lastError: Error | null = null;
     for (let attempt = 0; attempt < keysCount; attempt++) {
-      const selected = this.selectAvailableKey(store, chat.model);
+      const selected = this.selectAvailableKey(store, chat.model, options.requireQuota ?? false);
       if (!selected) break;
 
       const apiKey = decryptSecret(selected.encryptedKey);
@@ -338,13 +343,17 @@ export class ZAiApiPoolService {
 
   private rrCursor = 0;
 
-  private selectAvailableKey(store: StoreRepository, model: string): StoredGeminiKey | null {
+  private selectAvailableKey(store: StoreRepository, model: string, requireQuota: boolean): StoredGeminiKey | null {
     const now = Date.now();
     const usable = store.get().zaiPool.keys.filter((k) => keyServesModel(k, model, now));
     if (usable.length === 0) return null;
-    // Keys with local quota left come first. An explicit request still reaches
-    // the provider when none is left; the provider's 429 stays authoritative.
+    // Quota is re-read from the store on every attempt, so a key that spent
+    // its quota (or cooled down on a 429) earlier in this call is never
+    // re-dispatched to. An automatic route must not dispatch at all when no
+    // usable key has quota left; an explicit request still reaches the
+    // provider, where its 429 stays authoritative.
     const withQuota = usable.filter((k) => hasQuota(k, now));
+    if (withQuota.length === 0 && requireQuota) return null;
     const eligible = withQuota.length > 0 ? withQuota : usable;
     const selected = eligible[this.rrCursor % eligible.length];
     this.rrCursor += 1;
@@ -361,6 +370,7 @@ export class ZAiApiPoolService {
     chat: ChatRequest,
     structuredOutput: StructuredOutputSpec | null,
     onStreamDelta?: (delta: { content?: string; tool_calls?: unknown[] }) => void,
+    options: { requireQuota?: boolean } = {},
   ): Promise<ProviderResult> {
     const keysCount = store.get().zaiPool.keys.length;
     if (keysCount === 0) {
@@ -374,7 +384,7 @@ export class ZAiApiPoolService {
 
     let lastError: Error | null = null;
     for (let attempt = 0; attempt < keysCount; attempt++) {
-      const selected = this.selectAvailableKey(store, chat.model);
+      const selected = this.selectAvailableKey(store, chat.model, options.requireQuota ?? false);
       if (!selected) break;
 
       const apiKey = decryptSecret(selected.encryptedKey);

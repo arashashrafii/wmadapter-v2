@@ -35,7 +35,8 @@ function setup(t: { after: (fn: () => void) => void }) {
     draft.categories.fast.modelKeys = [WEB, FREE];
   });
   const calls = { api: 0, zai: 0, web: 0 };
-  const apiState = { fail: false };
+  const apiState = { fail: false, fail429: false };
+  const zaiState = { fail429: false };
   const driver = {
     mode: "simulated",
     infer: async () => {
@@ -48,6 +49,7 @@ function setup(t: { after: (fn: () => void) => void }) {
   const api = new GeminiApiPoolService({
     fetch: async () => {
       calls.api += 1;
+      if (apiState.fail429) return new Response("RESOURCE_EXHAUSTED", { status: 429 });
       if (apiState.fail) return new Response("mock upstream down", { status: 500 });
       return new Response(JSON.stringify({ choices: [{ message: { content: "api" }, finish_reason: "stop" }] }));
     },
@@ -56,6 +58,7 @@ function setup(t: { after: (fn: () => void) => void }) {
   const zaiApi = new ZAiApiPoolService({
     fetch: async () => {
       calls.zai += 1;
+      if (zaiState.fail429) return new Response("RATE_LIMIT", { status: 429 });
       return new Response(JSON.stringify({ choices: [{ message: { content: "zai" }, finish_reason: "stop" }] }));
     },
   } as never);
@@ -87,7 +90,7 @@ function setup(t: { after: (fn: () => void) => void }) {
       structuredOutput: null,
       conversationId: "c1",
     });
-  return { store, router, resilience, calls, apiState, addKey, order, chat };
+  return { store, router, resilience, calls, apiState, zaiState, addKey, order, chat };
 }
 
 for (const policy of ["least-loaded", "round-robin", "sticky-spillover", "api-first-then-web"] as DistributionPolicy[]) {
@@ -261,4 +264,57 @@ test("the pool uses a key with quota left and drops stale counters", async (t) =
   const [first, second] = store.get().geminiPool.keys;
   assert.equal(currentUsage(first).rpdUsed, 1);
   assert.equal(currentUsage(second).rpdUsed, 3);
+});
+
+test("auto path rechecks quota after a Gemini 429 and never dispatches to a key with spent daily quota", async (t) => {
+  const { store, calls, apiState, addKey, chat } = setup(t);
+  addKey(10, 100); // k0: has quota, will be picked first and answer 429
+  addKey(10, 1); // k1: daily quota already spent
+  store.update((draft) => {
+    const spent = draft.geminiPool.keys[1];
+    spent.rpdUsed = spent.rpdLimit;
+    spent.rpdWindowStartedAt = Date.now();
+  });
+  apiState.fail429 = true;
+  const res = await chat("auto/fast");
+  // Exactly one request went to the Gemini pool: the 429 on k0 must not
+  // rotate onward to k1, which local accounting already knows is spent.
+  assert.equal(calls.api, 1);
+  assert.equal(res.resolvedProvider, "deepseek_web");
+  assert.deepEqual(calls, { api: 1, zai: 0, web: 1 });
+  assert.ok(
+    res.fallbackHops.some(
+      (h) => h.providerId === "gemini_api" && (h.outcome === "failed_429" || h.outcome === "failed_error"),
+    ),
+  );
+  // The spent key was never dispatched to or charged.
+  assert.equal(currentUsage(store.get().geminiPool.keys[1]).rpdUsed, 1);
+});
+
+test("auto path rechecks quota after a Z.ai 429 and never dispatches to a key with spent minute quota", async (t) => {
+  const { store, calls, zaiState, chat } = setup(t);
+  store.update((draft) => {
+    const fresh = buildMaskedKeyRecord("z-first", "test-key-0000000000", 10, 100, ["glm-4.7-flash"]);
+    fresh.id = "zk-first";
+    const spent = buildMaskedKeyRecord("z-spent", "test-key-1111111111", 1, 100, ["glm-4.7-flash"]);
+    spent.id = "zk-spent";
+    spent.rpmUsed = spent.rpmLimit;
+    spent.rpmWindowStartedAt = Date.now();
+    draft.zaiPool.keys.push(fresh, spent);
+    draft.categories.fast.modelKeys = [WEB, "z_ai_api::glm-4.7-flash"];
+  });
+  zaiState.fail429 = true;
+  const res = await chat("auto/fast");
+  // Exactly one request went to the Z.ai pool: after the 429 on the first
+  // key, the minute-spent second key must be skipped, not dispatched to.
+  assert.equal(calls.zai, 1);
+  assert.equal(res.resolvedProvider, "deepseek_web");
+  assert.deepEqual(calls, { api: 0, zai: 1, web: 1 });
+  assert.ok(
+    res.fallbackHops.some(
+      (h) => h.providerId === "z_ai_api" && (h.outcome === "failed_429" || h.outcome === "failed_error"),
+    ),
+  );
+  // The spent key was never dispatched to or charged.
+  assert.equal(currentUsage(store.get().zaiPool.keys[1]).rpmUsed, 1);
 });

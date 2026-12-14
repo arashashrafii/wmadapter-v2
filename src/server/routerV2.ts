@@ -708,6 +708,7 @@ export class SmartGatewayRouter {
                   params.onStreamDelta?.(delta);
                 }
               : undefined,
+            { requireQuota: classification.isAutoRoute },
           );
           const latencyMs = Date.now() - hopStart;
           hops.push({ providerId: step.providerId, modelId: step.modelId, outcome: "served", latencyMs });
@@ -785,6 +786,7 @@ export class SmartGatewayRouter {
                   params.onStreamDelta?.(delta);
                 }
               : undefined,
+            { requireQuota: classification.isAutoRoute },
           );
           const latencyMs = Date.now() - hopStart;
           hops.push({ providerId: step.providerId, modelId: step.modelId, outcome: "served", latencyMs });

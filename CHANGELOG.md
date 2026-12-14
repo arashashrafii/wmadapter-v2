@@ -42,6 +42,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The remote sign-in viewport forwards manual drag gestures. The test server runs Chromium headless by default, matching VPS operation.
 - API pool key usage counters now reset after 60 seconds and 24 hours. Before, they
   only grew.
+- Automatic routes recheck a pool key's local quota before every attempt: after a
+  429 rotation, a key whose quota is already spent is skipped instead of being
+  dispatched to, and the request falls back to the next candidate.
 
 ### Removed
 
