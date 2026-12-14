@@ -53,6 +53,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Human-verification links in the dashboard now open in a new tab of the
+  system browser when a desktop/embedded host exposes external-link handling
+  (`window.wmadapterHost.openExternalUrl`); otherwise they open in a new tab
+  (`target="_blank"`, `noopener noreferrer`) and always offer a copyable URL
+  (clipboard, with a selectable-text fallback). Opening the link leaves the
+  dashboard view and its pending verification attempt untouched and does not
+  consume the one-time challenge token.
+
 - Optional rolling 60-second cap per web provider (`antiBot.maxRequestsPerMinute`,
   off by default). It counts submitted prompts, including repairs and admin live
   checks. A full window returns HTTP 429 with `Retry-After`, or moves on to the
