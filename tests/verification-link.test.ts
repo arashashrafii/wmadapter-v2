@@ -67,6 +67,15 @@ test("standalone anchor opens a new tab without opener access to the dashboard",
   });
 });
 
+test("non-http(s) URLs never become a navigable anchor href", () => {
+  for (const bad of ["javascript:alert(1)", "data:text/html,hi", "file:///etc/passwd", "not a url"]) {
+    const props = verificationLinkAnchorProps(bad);
+    assert.equal(props.href, "#", `href for ${bad} must be inert`);
+    assert.equal(props.target, "_blank");
+    assert.equal(props.rel, "noopener noreferrer");
+  }
+});
+
 /* -------------------------------------------------------------------------- */
 /* Open routing: host first, new-tab fallback, blocked signalling             */
 /* -------------------------------------------------------------------------- */
@@ -116,6 +125,83 @@ test("standalone (no host) uses window.open; a blocked popup is reported", async
   assert.equal(await openVerificationLink(URL_OK, { openWindow: () => ({}) }), "new-tab");
   assert.equal(await openVerificationLink(URL_OK, { openWindow: () => null }), "blocked");
   assert.equal(await openVerificationLink(URL_OK, {}), "blocked");
+});
+
+test("async host opener resolving false or rejecting falls back to a new tab", async () => {
+  const windows: string[] = [];
+  const openWindow = (url: string) => {
+    windows.push(url);
+    return { closed: false };
+  };
+  assert.equal(
+    await openVerificationLink(URL_OK, {
+      host: { wmadapterHost: { openExternalUrl: async () => false } },
+      openWindow,
+    }),
+    "new-tab",
+  );
+  assert.equal(
+    await openVerificationLink(URL_OK, {
+      host: {
+        wmadapterHost: {
+          openExternalUrl: async () => {
+            throw new Error("async bridge down");
+          },
+        },
+      },
+      openWindow,
+    }),
+    "new-tab",
+  );
+  assert.deepEqual(windows, [URL_OK, URL_OK]);
+});
+
+test("only http(s) schemes open, including case and padding variants", async () => {
+  assert.equal(isOpenableVerificationUrl("HTTPS://gateway.example/challenge/t"), true);
+  assert.equal(isOpenableVerificationUrl("  https://gateway.example/challenge/t"), true);
+  for (const bad of ["ftp://example.com/x", "file:///etc/passwd", "blob:https://example.com/id", "//evil.example/x"]) {
+    assert.equal(isOpenableVerificationUrl(bad), false, bad);
+  }
+  let calls = 0;
+  const track = () => {
+    calls += 1;
+    return {};
+  };
+  assert.equal(
+    await openVerificationLink("file:///etc/passwd", {
+      host: { wmadapterHost: { openExternalUrl: track } },
+      openWindow: track,
+    }),
+    "invalid-url",
+  );
+  assert.equal(calls, 0);
+});
+
+test("opening and copying perform no fetch (attempt/token untouched)", async () => {
+  const originalFetch = globalThis.fetch;
+  let fetchCalls = 0;
+  globalThis.fetch = (async () => {
+    fetchCalls += 1;
+    throw new Error("open/copy must not call any API");
+  }) as typeof fetch;
+  try {
+    assert.equal(
+      await openVerificationLink(URL_OK, {
+        host: { wmadapterHost: { openExternalUrl: () => true } },
+        openWindow: () => ({}),
+      }),
+      "system-browser",
+    );
+    assert.equal(
+      await copyVerificationUrl(URL_OK, {
+        clipboard: { writeText: async () => undefined },
+      }),
+      "clipboard",
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+  assert.equal(fetchCalls, 0);
 });
 
 test("invalid URLs never reach the host bridge or window.open", async () => {

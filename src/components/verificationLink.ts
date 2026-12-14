@@ -66,13 +66,18 @@ export function detectSystemBrowserOpener(
   }
 }
 
-/** Anchor attributes for the standalone path: new tab, opener isolated. */
+/**
+ * Anchor attributes for the standalone path: new tab, opener isolated.
+ * Non-http(s) URLs degrade to an inert `href="#"` so a hostile or malformed
+ * challenge URL can never navigate (bridge, new tab, or same-tab script)
+ * from the dashboard; the copy affordance still exposes the raw text.
+ */
 export function verificationLinkAnchorProps(url: string): {
   href: string;
   target: "_blank";
   rel: "noopener noreferrer";
 } {
-  return { href: url, target: "_blank", rel: "noopener noreferrer" };
+  return { href: isOpenableVerificationUrl(url) ? url : "#", target: "_blank", rel: "noopener noreferrer" };
 }
 
 /**
