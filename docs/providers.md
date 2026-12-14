@@ -118,6 +118,65 @@ The CDP port is chosen at random and listens on `127.0.0.1` only. Any local user
 on the server can reach it, so do not share the host with untrusted users. A
 proxy with a username falls back to a Playwright-owned browser.
 
+### Manual verification recovery (shared contract, issue #24)
+
+Every browser-backed provider (`deepseek_web`, `qwen_web`, `ai_studio_web`,
+`z_ai_web`) uses one hold-and-resume flow when the provider page demands a
+human step. It applies to chat streams and to admin diagnostics (provider
+**Test chat** and the **Doctor** probe); cookie validation keeps its own
+attempt lifecycle on the same one-time links (issue #23).
+
+**Where each piece lives**
+
+| Piece | Location |
+| --- | --- |
+| Challenge classification | The browser driver (`src/server/browserDriver.ts`): `assertProviderReady`/`checkHealth` probes and the `infer` catch set `challengeType` (`cloudflare` \| `captcha` \| `login_wall` \| `abuse_banner`) on the thrown error and mirror it to `PlaywrightDriver.failedChallenge`. `classifyChallengeFailure` (`src/server/resilience/manualVerification.ts`) only extracts that classification — it never inspects pages. Conversation-tab ownership (#22) is untouched. |
+| One-time link | `ChallengeLinkManager.createChallengeSession` (`src/server/resilience/challengeLinks.ts`) mints a signed token (`signChallengeToken`: provider + job + `jti`, TTL ≥ 600s) and the clickable URL `<publicBaseUrl>/challenge/<token>`. The `jti` doubles as the attempt id. |
+| Consumption | The user solves in the remote browser on the challenge page (`/ws/challenge-auth/<token>`, finish saves the session for chat/test purposes) or, in simulation mode, via `POST /api/challenge/<token>/verify` (PIN-gated when configured). Either path burns the token exactly once (`resolveToken`) and wakes the holder. A second use returns `410`. |
+| Hold & resume | The operation awaits `waitForResolution(jti, holdTimeout)` and, on `resolved`, re-runs **once** after `claimManualVerificationResume(jti)` succeeds (later claims return `false`). Chat streams do this in `routerV2.ts`; admin diagnostics do it in a server-side continuation started by `startManualVerificationAttempt` (`src/server/app/routes/providers.ts`), which records the outcome via `completeManualVerification`. |
+| States | User-facing: `waiting` → `resolved` \| `expired` \| `cancelled` (`ManualVerificationState`). Internal `pending` maps to `waiting`. Expiry/cancel burn the token, wake the holder with `timeout`/`cancelled`, and release any provider test slot. |
+
+**API surface**
+
+- Chat stream: SSE `challenge_link` event (gateway clients get the same
+  notice as a `reasoning_content` chunk) carrying `challengeUrl`, `attemptId`,
+  `state: "waiting"`, `challengeType`; on hold expiry/cancel the playground
+  error event adds `challengeState: "expired" | "cancelled"`.
+- `POST /admin/providers/:id/test-chat` → `202 { pending, state: "waiting",
+  attemptId, challengeUrl, challengeType, expiresAtMs, verificationNote }`
+  when challenged; the original test turn re-runs once after verification.
+- Doctor (`run_doctor`) on challenge → `pending: true` plus a `verification`
+  block with the same fields; the probe re-runs once after verification.
+- `GET /admin/manual-verification/:attemptId` → status incl. `result`/`error`
+  after a resumed diagnostic; `DELETE` cancels a waiting attempt. (Cookie
+  validation attempts stay on `/admin/cookie-validation/:attemptId`.)
+
+**Opting a new provider in**
+
+1. Driver level: when a turn/probe hits a human step, throw an error with
+   `challengeType` set (or let the driver mirror `failedChallenge`). Do not
+   add page-scraping classification elsewhere.
+2. Call `createChallengeSession({ providerId, providerName, jobId,
+   challengeType, driverMode, originBaseUrl, ttlSeconds, purpose })` with
+   purpose `chat_stream` or `provider_test_chat` (`cookie_validation` only
+   for the #23 candidate-session flow).
+3. Emit the hold info (`state: "waiting"`, `challengeUrl`, `attemptId`) to the
+   client that started the operation and await `waitForResolution`.
+4. On `resolved`, gate the single re-run with `claimManualVerificationResume`;
+   on `timeout`/`cancelled`, fail the operation without retrying.
+5. Diagnostics that must finish in the background record their outcome with
+   `completeManualVerification` so `GET /admin/manual-verification/:attemptId`
+   can report it; cover the flow with a mock-driver test like
+   `tests/manual-verification.test.ts`.
+
+**Dashboard needs (#25)**
+
+The dashboard only needs, from the payloads above: the clickable
+`challengeUrl` (open it in the host default browser), `attemptId` for
+status/cancel calls, `state`, `challengeType`, `providerName`, and
+`expiresInSeconds`/`expiresAtMs`. The raw token is embedded in the URL and
+never needed separately.
+
 ### Manual Chrome sign-in in the local test environment
 
 Start Chrome with `bash scripts/test-provider-login.sh deepseek` or
@@ -196,6 +255,29 @@ Manage routing in **Routing & Combos**:
 - `coding/safe-api` *(Combo, `quota_aware`, `allowExperimentalWeb: false`)*: `gemini-4-hydrogen` -> `gemini-3.8-flash` (strictly `tos: safe`).
 - `coding/balanced` *(Combo, `priority_fallback`, `allowExperimentalWeb: true`)*: `gemini-4-hydrogen` -> `glm-4.7-flash` -> `deepseek-chat`.
 - `reasoning/deep` *(Combo, `priority_fallback`, `allowExperimentalWeb: true`)*: `gemini-4-hydrogen` -> `deepseek-reasoner` -> `qwen3.8-max`.
+
+### Free API priority in automatic routes
+For `auto/*` requests, healthy official free API models come first: the models on the
+built-in free lists of the Gemini and Z.ai pools. A free model only gets this priority
+inside a category whose candidate list includes it — by default those lists are seeded
+from model capabilities (for example a fast-only free model is not a `reasoning`
+candidate), and manual category edits remain authoritative. The category policy then
+orders that group and the remaining models separately. Custom APIs and other pool
+models get no priority, because WMAdapter cannot tell whether they are free. For
+`research` with grounded search preferred, `ai_studio_web` still comes first.
+
+A pool model is left out of an automatic route when its provider is unhealthy (open
+circuit breaker or model lockout) or when no key can serve it: none assigned, all
+cooling down or disabled, or all out of their `rpmLimit` / `rpdLimit`. The next
+candidate is then used, and a dispatch that fails upstream likewise falls through to
+the next candidate. A limit of `0` means no automatic quota.
+
+Explicit model selection and combos are not changed by this priority or by the local
+limits. Usage is counted at dispatch — including an attempt that then fails upstream —
+in fixed 60-second and 24-hour windows that start at first use. They are not aligned
+with the provider's reset time. With environment-based keys, the counters restart when
+the gateway restarts. This local API-pool accounting is separate from the browser
+web-dispatch limiter, which is unchanged.
 
 ### Category Distribution Policies
 | Policy | Behavior |

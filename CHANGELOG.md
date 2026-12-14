@@ -9,11 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Automatic routes try healthy official free API models (Gemini and Z.ai pools)
+  before other candidates, under every category policy, and skip pool keys whose
+  configured `rpmLimit` / `rpdLimit` is used up. Explicit models and combos are unchanged.
 - Live image generation is reported as unavailable: web image models and
   `auto/image_gen` are hidden, and image, image-edit and video requests return
   HTTP 501. The simulated placeholder image now needs
   `WMADAPTER_SIMULATE_MEDIA=true`.
 - Qwen Login and chat now share one independently launched Chromium, reached over CDP. It runs headed (on Xvfb when there is no display) and stays running after the sign-in panel closes.
+
 ### Fixed
 - Chat requests with an explicit conversation ID use separate browser tabs per conversation.
 - Profile maintenance returns HTTP 409 while conversation tabs are active, so maintenance cannot close them.
@@ -36,6 +40,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Remote sign-in now maps pointer movement and release to the displayed image area, excluding the canvas border and clipping to the viewport.
 
 - The remote sign-in viewport forwards manual drag gestures. The test server runs Chromium headless by default, matching VPS operation.
+- API pool key usage counters now reset after 60 seconds and 24 hours. Before, they
+  only grew.
+- Automatic routes recheck a pool key's local quota before every attempt: after a
+  429 rotation, a key whose quota is already spent is skipped instead of being
+  dispatched to, and the request falls back to the next candidate.
 
 ### Removed
 
@@ -43,6 +52,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Unused local benchmark exports, trajectory captures, Bun lockfile, and metadata file.
 
 ### Added
+
+- Human-verification links in the dashboard now open in a new tab of the
+  system browser when a desktop/embedded host exposes external-link handling
+  (`window.wmadapterHost.openExternalUrl`); otherwise they open in a new tab
+  (`target="_blank"`, `noopener noreferrer`) and always offer a copyable URL
+  (clipboard, with a selectable-text fallback). Opening the link leaves the
+  dashboard view and its pending verification attempt untouched and does not
+  consume the one-time challenge token.
 
 - Optional rolling 60-second cap per web provider (`antiBot.maxRequestsPerMinute`,
   off by default). It counts submitted prompts, including repairs and admin live
@@ -59,6 +76,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Provider cookie validation reuses the persistent browser profile so it shares the provider tab with chat tests. Human verification links open a separate browser tab, and Qwen CAPTCHA checks retain their correct challenge type.
 
 - Qwen Test chat streams a human verification link and resumes the same test after confirmation. The verification viewport accepts manual drag gestures.
+
+- Manual verification recovery is now shared by every browser-backed provider
+  (`deepseek_web`, `qwen_web`, `ai_studio_web`, `z_ai_web`): streaming chat,
+  provider Test chat, and the Doctor probe use the same challenge
+  classification and one-time verification link, show a clear
+  waiting/resolved/expired/cancelled state, and resume the original operation
+  exactly once after the user verifies (expiry/cancel release the attempt).
+  Test chat now returns `202` with a verification link instead of a dead-end
+  `409`, and attempts can be polled/cancelled via
+  `/admin/manual-verification/:attemptId`.
 
 - Web browser responses receive at most one safe repair after a confirmed
   submission when a post-tool answer is empty or the tool protocol is invalid.

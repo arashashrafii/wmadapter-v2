@@ -61,6 +61,8 @@ export interface StoredGeminiKey {
   cooldownUntilMs: number;
   assignedModels: string[];
   lastUsedAt: string;
+  rpmWindowStartedAt?: number;
+  rpdWindowStartedAt?: number;
 }
 
 export interface StoredCustomApiProvider {

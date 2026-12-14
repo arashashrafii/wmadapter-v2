@@ -22,6 +22,7 @@ import {
   type WMAdapterSettings,
   wmadapterClient,
 } from "../api/wmadapterClient";
+import { ManualVerificationLink } from "./ManualVerificationLink";
 import { HelpTip } from "./ui/HelpTip";
 import { formatTimestamp } from "./StatusBadge";
 
@@ -271,14 +272,11 @@ export const EvolutionCenterPage: React.FC<EvolutionCenterPageProps> = ({
                 <span className="text-slate-200">
                   {h.providerName} · {h.challengeType} · {h.expiresInSeconds}s left
                 </span>
-                <a
-                  href={h.challengeUrl}
-                  target="_blank"
-                  rel="noreferrer"
+                <ManualVerificationLink
+                  url={h.challengeUrl}
+                  label="Open Verification Link"
                   className="text-cyan-300 underline hover:text-cyan-200"
-                >
-                  Open Verification Link
-                </a>
+                />
               </div>
             ))}
           </div>

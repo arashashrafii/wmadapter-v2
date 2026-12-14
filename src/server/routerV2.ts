@@ -28,8 +28,10 @@ import {
   ResilienceManager,
 } from "./resilience";
 import { ChallengeHoldExpiredError, ChallengeLinkManager } from "./resilience/challengeLinks";
+import { classifyChallengeFailure, type ManualVerificationState } from "./resilience/manualVerification";
 import { mediaNotSupported } from "./http/media";
 import { DispatchCancelledError, ProviderCapacityError } from "./resilience/dispatchWindow";
+import { currentUsage } from "./routing/apiQuota";
 import { LoadDistributor } from "./routing/loadDistributor";
 import { AUTO_CATEGORY_MODELS, type ClassificationResult, classifyTask } from "./routing/taskClassifier";
 import {
@@ -201,9 +203,9 @@ export class SmartGatewayRouter {
         projectLabel: k.projectLabel,
         maskedKey: k.maskedKey,
         status: k.cooldownUntilMs > now ? "COOLDOWN" : k.status,
-        rpmUsed: k.rpmUsed,
+        rpmUsed: currentUsage(k, now).rpmUsed,
         rpmLimit: k.rpmLimit,
-        rpdUsed: k.rpdUsed,
+        rpdUsed: currentUsage(k, now).rpdUsed,
         rpdLimit: k.rpdLimit,
         cooldownRemainingSeconds: k.cooldownUntilMs > now ? Math.ceil((k.cooldownUntilMs - now) / 1000) : 0,
         assignedModels: k.assignedModels,
@@ -242,9 +244,9 @@ export class SmartGatewayRouter {
         projectLabel: k.projectLabel,
         maskedKey: k.maskedKey,
         status: k.cooldownUntilMs > now ? "COOLDOWN" : k.status,
-        rpmUsed: k.rpmUsed,
+        rpmUsed: currentUsage(k, now).rpmUsed,
         rpmLimit: k.rpmLimit,
-        rpdUsed: k.rpdUsed,
+        rpdUsed: currentUsage(k, now).rpdUsed,
         rpdLimit: k.rpdLimit,
         cooldownRemainingSeconds: k.cooldownUntilMs > now ? Math.ceil((k.cooldownUntilMs - now) / 1000) : 0,
         assignedModels: k.assignedModels,
@@ -546,6 +548,9 @@ export class SmartGatewayRouter {
       providerName: string;
       ttlSeconds: number;
       holdTimeoutSeconds: number;
+      attemptId: string;
+      state: ManualVerificationState;
+      challengeType: string;
     }) => void;
     onStreamDelta?: (delta: { content?: string; tool_calls?: unknown[] }) => void;
     onHeartbeat?: () => void;
@@ -707,6 +712,7 @@ export class SmartGatewayRouter {
                   params.onStreamDelta?.(delta);
                 }
               : undefined,
+            { requireQuota: classification.isAutoRoute },
           );
           const latencyMs = Date.now() - hopStart;
           hops.push({ providerId: step.providerId, modelId: step.modelId, outcome: "served", latencyMs });
@@ -784,6 +790,7 @@ export class SmartGatewayRouter {
                   params.onStreamDelta?.(delta);
                 }
               : undefined,
+            { requireQuota: classification.isAutoRoute },
           );
           const latencyMs = Date.now() - hopStart;
           hops.push({ providerId: step.providerId, modelId: step.modelId, outcome: "served", latencyMs });
@@ -1135,11 +1142,14 @@ export class SmartGatewayRouter {
           continue;
         }
 
-        const challengeTypeProp = (err as { challengeType?: string } | null)?.challengeType;
-        const isChallenge = err instanceof ChallengeFrozenError || Boolean(challengeTypeProp);
+        const classified = classifyChallengeFailure(
+          err,
+          (this.driver as PlaywrightDriver).failedChallenge,
+        );
+        const isChallenge = err instanceof ChallengeFrozenError || Boolean(classified);
 
         if (isChallenge) {
-          const cType = challengeTypeProp ?? "cloudflare";
+          const cType = classified?.type ?? "cloudflare";
           this.telemetry.record({
             outcome: "challenge_triggered",
             clientName: params.client,
@@ -1180,6 +1190,7 @@ export class SmartGatewayRouter {
             driverMode: this.driver.mode,
             originBaseUrl: params.requestOriginUrl,
             ttlSeconds: Math.max(600, data.settings.challengeHoldTimeoutSeconds + 120),
+            purpose: "chat_stream",
           });
 
           if (!params.onChallengeLink) {
@@ -1211,6 +1222,9 @@ export class SmartGatewayRouter {
             providerName: webCfg.name,
             ttlSeconds: session.ttlSeconds,
             holdTimeoutSeconds: data.settings.challengeHoldTimeoutSeconds,
+            attemptId: session.jti,
+            state: "waiting",
+            challengeType: cType,
           });
 
           const holdOutcome = await this.challengeLinks.waitForResolution(
@@ -1218,9 +1232,26 @@ export class SmartGatewayRouter {
             data.settings.challengeHoldTimeoutSeconds * 1000,
           );
 
-          if (holdOutcome === "resolved") {
+          if (holdOutcome === "resolved" && this.challengeLinks.claimManualVerificationResume(session.jti)) {
             this.resilience.resumeProvider(webCfg.id);
-            const resumedResult = await runWebTurn(true, this.store.get().webProviders[webCfg.id]);
+            let resumedResult: ProviderResult;
+            try {
+              resumedResult = await runWebTurn(true, this.store.get().webProviders[webCfg.id]);
+            } catch (resumeErr) {
+              // The single claimed resume failed: close out the job record
+              // instead of leaving it in an active (awaiting/running) state.
+              hops.push({
+                providerId: webCfg.id,
+                modelId: step.modelId,
+                outcome: "failed_error",
+                latencyMs: Date.now() - hopStart,
+                detail: resumeErr instanceof Error ? resumeErr.message : "Resumed turn failed",
+              });
+              jobRec.status = "failed";
+              jobRec.elapsedMs = Date.now() - startedAtMs;
+              jobRec.errorMessage = resumeErr instanceof Error ? resumeErr.message : "Resumed turn failed";
+              throw resumeErr;
+            }
             const resumedLatency = Date.now() - hopStart;
             hops.push({
               providerId: webCfg.id,
@@ -1246,12 +1277,14 @@ export class SmartGatewayRouter {
 
           jobRec.status = "failed";
           jobRec.elapsedMs = Date.now() - startedAtMs;
-          jobRec.errorMessage = `[WMAdapter] Verification hold ${holdOutcome} for ${webCfg.name}. Open ${session.challengeUrl}`;
+          const expiredOutcome = holdOutcome === "resolved" ? "cancelled" : holdOutcome;
+          jobRec.errorMessage = `[WMAdapter] Verification hold ${expiredOutcome} for ${webCfg.name}. Open ${session.challengeUrl}`;
           throw new ChallengeHoldExpiredError(
             webCfg.id,
             session.challengeUrl,
             data.settings.challengeFallbackStatus,
             jobRec.errorMessage,
+            expiredOutcome,
           );
         } else if (err instanceof BreakerOpenError) {
           hops.push({

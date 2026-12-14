@@ -351,6 +351,17 @@ export interface ProviderActionResponse {
   ok: boolean;
   message: string;
   doctorChecks?: Array<{ check: string; status: "pass" | "warn" | "fail"; detail: string }>;
+  pending?: boolean;
+  verification?: {
+    state: ManualVerificationState;
+    attemptId: string;
+    challengeUrl: string;
+    challengeType: string;
+    providerId: string;
+    providerName: string;
+    expiresAtMs: number;
+    expiresInSeconds: number;
+  };
 }
 
 export type ComboStrategy = "priority_fallback" | "round_robin" | "quota_aware" | "sticky_session";
@@ -464,6 +475,8 @@ export interface WMAdapterSettings {
   };
 }
 
+export type ManualVerificationState = "waiting" | "resolved" | "expired" | "cancelled";
+
 export interface PublicChallengeInfo {
   providerId: string;
   providerName: string;
@@ -472,7 +485,9 @@ export interface PublicChallengeInfo {
   expiresInSeconds: number;
   pinRequired: boolean;
   status: "pending" | "resolved" | "expired" | "cancelled";
-  purpose?: "cookie_validation";
+  state: ManualVerificationState;
+  attemptId: string;
+  purpose?: "cookie_validation" | "chat_stream" | "provider_test_chat";
 }
 
 export interface ActiveChallengeHold {
@@ -491,6 +506,23 @@ export interface ChallengeLinkStreamNotice {
   challengeUrl: string;
   expiresInSeconds: number;
   notice?: string;
+  attemptId?: string;
+  state?: ManualVerificationState;
+  challengeType?: string;
+}
+
+export interface ManualVerificationStatus {
+  attemptId: string;
+  state: ManualVerificationState;
+  providerId: string;
+  providerName: string;
+  challengeType: string;
+  challengeUrl: string;
+  expiresAtMs: number;
+  expiresInSeconds: number;
+  purpose: "chat_stream" | "provider_test_chat" | "cookie_validation";
+  result?: string;
+  error?: string;
 }
 
 export type TelemetryOutcome =
@@ -747,11 +779,36 @@ export class WMAdapterClient {
     );
   }
 
-  testProviderChat(providerId: string): Promise<{ reply: string }> {
-    return this.requestJson<{ reply: string }>(
-      `/admin/providers/${encodeURIComponent(providerId)}/test-chat`,
-      { method: "POST" },
+  testProviderChat(providerId: string): Promise<{
+    reply?: string;
+    pending?: boolean;
+    state?: ManualVerificationState;
+    attemptId?: string;
+    challengeUrl?: string;
+    challengeType?: string;
+    verificationNote?: string;
+  }> {
+    return this.requestJson<{
+      reply?: string;
+      pending?: boolean;
+      state?: ManualVerificationState;
+      attemptId?: string;
+      challengeUrl?: string;
+      challengeType?: string;
+      verificationNote?: string;
+    }>(`/admin/providers/${encodeURIComponent(providerId)}/test-chat`, { method: "POST" });
+  }
+
+  getManualVerificationStatus(attemptId: string): Promise<ManualVerificationStatus> {
+    return this.requestJson<ManualVerificationStatus>(
+      `/admin/manual-verification/${encodeURIComponent(attemptId)}`,
     );
+  }
+
+  cancelManualVerification(attemptId: string): Promise<{ ok: boolean; cancelled: boolean }> {
+    return this.requestJson(`/admin/manual-verification/${encodeURIComponent(attemptId)}`, {
+      method: "DELETE",
+    });
   }
 
   importStorageState(
@@ -1025,6 +1082,7 @@ export class WMAdapterClient {
       simulateChallenge?: boolean;
       simulateDomDrift?: boolean;
       qwenTest?: boolean;
+      providerTestId?: string;
     },
     handlers: {
       onChallengeLink?: (info: ChallengeLinkStreamNotice) => void;
@@ -1033,6 +1091,7 @@ export class WMAdapterClient {
       onError?: (err: {
         message: string;
         challengeUrl?: string;
+        challengeState?: ManualVerificationState;
         domDriftHealReport?: HealSelectorsResult;
       }) => void;
     },
@@ -1092,6 +1151,10 @@ export class WMAdapterClient {
           handlers.onError?.({
             message: String(parsed.message ?? "Playground stream failed"),
             challengeUrl: typeof parsed.challengeUrl === "string" ? parsed.challengeUrl : undefined,
+            challengeState:
+              parsed.challengeState === "expired" || parsed.challengeState === "cancelled"
+                ? parsed.challengeState
+                : undefined,
             domDriftHealReport:
               parsed.domDriftHealReport && typeof parsed.domDriftHealReport === "object"
                 ? (parsed.domDriftHealReport as HealSelectorsResult)
