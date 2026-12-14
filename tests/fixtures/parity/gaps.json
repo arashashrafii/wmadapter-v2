@@ -1,21 +1,4 @@
 {
- "iso-implicit": {
-  "reason": "Without an explicit conversation_id, Chat Completions forwards no dedicated web tab identity.",
-  "v2": {
-   "steps": [
-    {
-     "status": 200,
-     "content": "done"
-    },
-    {
-     "status": 200,
-     "content": "done"
-    }
-   ],
-   "calls": 2,
-   "sessions": 1
-  }
- },
  "so-instruction": {
   "reason": "missing: the web prompt never asks for JSON or includes the schema",
   "v2": {

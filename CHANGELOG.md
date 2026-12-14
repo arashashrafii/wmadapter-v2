@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - Chat requests with an explicit conversation ID use separate browser tabs per conversation.
+- Chat Completions requests without an explicit conversation ID now isolate browser tabs by an implicit identity derived from the first user message (Python parity, #45): distinct openings use distinct tabs with no transcript sharing, and identical openings intentionally reuse one tab. Title requests stay local, and system-only/empty-user requests keep the default page.
 - Profile maintenance returns HTTP 409 while conversation tabs are active, so maintenance cannot close them.
 
 - Browser idle cleanup and shutdown wait for queued chat, health, discovery, and selector operations.
