@@ -589,6 +589,56 @@ test("WMAdapter v2 full end-to-end audit suite", { timeout: 60_000 }, async (t) 
     assert.match(stream, /event: done/);
   });
 
+  await t.test("Provider test stream generalizes the hold/resume flow beyond Qwen (#24)", async () => {
+    const response = await fetch(`${baseUrl}/admin/playground/chat/stream`, {
+      method: "POST",
+      headers: adminHeaders(),
+      body: JSON.stringify({ providerTestId: "deepseek_web", simulateChallenge: true }),
+      signal: AbortSignal.timeout(15_000),
+    });
+    assert.equal(response.status, 200);
+    assert.match(response.headers.get("content-type") ?? "", /text\/event-stream/);
+
+    const reader = response.body!.pipeThrough(new TextDecoderStream()).getReader();
+    let stream = "";
+    let verified = false;
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        stream += value;
+        const challengeFrame = stream.match(/event: challenge_link\ndata: ([^\n]+)\n\n/);
+        if (verified || !challengeFrame) continue;
+        assert.doesNotMatch(stream, /event: result/);
+        const challenge = JSON.parse(challengeFrame[1]);
+        assert.equal(challenge.providerId, "deepseek_web");
+        assert.equal(challenge.state, "waiting");
+        assert.equal(challenge.challengeType, "cloudflare");
+        assert.ok(challenge.attemptId, "hold payload carries the attempt id");
+        const link = new URL(challenge.challengeUrl);
+        assert.equal(link.origin, baseUrl);
+        assert.match(link.pathname, /^\/challenge\//);
+        const confirm = await fetch(`${baseUrl}/api${link.pathname}/verify`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ confirmSolved: true }),
+        });
+        assert.equal(confirm.status, 200);
+        verified = true;
+      }
+    } finally {
+      await reader.cancel();
+    }
+    assert.equal(verified, true);
+    assert.doesNotMatch(stream, /event: error/);
+    const resultFrame = stream.match(/event: result\ndata: ([^\n]+)\n\n/);
+    assert.ok(resultFrame);
+    const result = JSON.parse(resultFrame[1]);
+    assert.equal(result.resolvedProvider, "deepseek_web");
+    assert.ok(result.content.trim());
+    assert.match(stream, /event: done/);
+  });
+
   await t.test("7. Simulated DOM_DRIFT -> SelectorHealer -> Evolution Approve & Rollback", async () => {
     const driftRes = await fetch(`${baseUrl}/admin/playground/chat`, {
       method: "POST",

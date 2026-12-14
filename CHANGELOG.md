@@ -69,6 +69,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Qwen Test chat streams a human verification link and resumes the same test after confirmation. The verification viewport accepts manual drag gestures.
 
+- Manual verification recovery is now shared by every browser-backed provider
+  (`deepseek_web`, `qwen_web`, `ai_studio_web`, `z_ai_web`): streaming chat,
+  provider Test chat, and the Doctor probe use the same challenge
+  classification and one-time verification link, show a clear
+  waiting/resolved/expired/cancelled state, and resume the original operation
+  exactly once after the user verifies (expiry/cancel release the attempt).
+  Test chat now returns `202` with a verification link instead of a dead-end
+  `409`, and attempts can be polled/cancelled via
+  `/admin/manual-verification/:attemptId`.
+
 - Web browser responses receive at most one safe repair after a confirmed
   submission when a post-tool answer is empty or the tool protocol is invalid.
   Challenges, login walls, rate limits, cancellations and uncertain submissions

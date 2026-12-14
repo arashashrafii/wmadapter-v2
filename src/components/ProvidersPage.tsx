@@ -199,10 +199,35 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
     providers.find((p) => p.id === keyDrawerProviderId) ?? keyDrawerSnapshot;
   const selectorDrawerProvider = providers.find((p) => p.id === selectorDrawerProviderId) ?? null;
 
+  const [doctorVerifications, setDoctorVerifications] = useState<
+    Record<
+      string,
+      NonNullable<ProviderActionResponse["verification"]> & { result?: string; error?: string }
+    >
+  >({});
+
   const handleDoctor = async (providerId: string) => {
     const res = await onProviderAction(providerId, "run_doctor");
     if (res && res.doctorChecks) {
       setDoctorReports((prev) => ({ ...prev, [providerId]: res.doctorChecks! }));
+    }
+    if (res?.verification) {
+      const attempt = res.verification;
+      setDoctorVerifications((prev) => ({ ...prev, [providerId]: attempt }));
+      // Poll the shared #24 attempt until the user verifies (or it ends).
+      const deadline = Date.now() + Math.max(5_000, attempt.expiresInSeconds * 1000);
+      for (;;) {
+        await new Promise((resolve) => window.setTimeout(resolve, 1_500));
+        const status = await wmadapterClient
+          .getManualVerificationStatus(attempt.attemptId)
+          .catch(() => null);
+        if (!status || Date.now() > deadline) break;
+        setDoctorVerifications((prev) => ({
+          ...prev,
+          [providerId]: { ...attempt, state: status.state, result: status.result, error: status.error },
+        }));
+        if (status.state !== "waiting") break;
+      }
     }
   };
 
@@ -639,6 +664,10 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
     setStateImportNote(
       draft ? "Saving the validated token and testing chat…" : "Testing chat with the saved session…",
     );
+    // Every browser-backed provider uses the same streamed test (#24): a
+    // challenge emits a one-time link and holds this stream until the user
+    // verifies, then the original test turn resumes exactly once.
+    let streamChallengeState: "expired" | "cancelled" | undefined;
     try {
       if (draft) {
         await wmadapterClient.importStorageState(stateProvider.id, { sessionToken: draft });
@@ -647,24 +676,39 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
         void onRefresh();
       }
       let reply = "";
-      if (stateProvider.id === "qwen_web") {
-        let streamError: string | undefined;
-        await wmadapterClient.streamPlaygroundChat(
-          { model: "qwen_web/qwen-chat", prompt: "Reply with OK.", enableTestTool: false, qwenTest: true },
-          {
-            onChallengeLink: ({ challengeUrl }) => {
-              setTestChallengeUrl(challengeUrl);
-              setStateImportNote("Waiting for human verification. This test will resume after you confirm.");
-            },
-            onResult: ({ content }) => { reply = content ?? ""; },
-            onError: ({ message }) => { streamError = message; },
+      let streamError: string | undefined;
+      await wmadapterClient.streamPlaygroundChat(
+        {
+          model: `${stateProvider.id}/${stateProvider.models?.[0] ?? stateProvider.id}`,
+          prompt: "Reply with OK.",
+          enableTestTool: false,
+          providerTestId: stateProvider.id,
+        },
+        {
+          onChallengeLink: ({ challengeUrl }) => {
+            setTestChallengeUrl(challengeUrl);
+            setStateImportNote("Waiting for human verification. This test will resume after you confirm.");
           },
-        );
-        if (streamError) throw new Error(streamError);
-        if (!reply.trim()) throw new Error("Qwen did not return a live chat response.");
-      } else {
-        ({ reply } = await wmadapterClient.testProviderChat(stateProvider.id));
+          onResult: ({ content }) => { reply = content ?? ""; },
+          onError: ({ message, challengeUrl, challengeState }) => {
+            streamError = message;
+            if (challengeState === "expired" || challengeState === "cancelled") {
+              streamChallengeState = challengeState;
+            }
+            if (challengeUrl) setTestChallengeUrl(challengeUrl);
+          },
+        },
+      );
+      if (streamError) {
+        if (streamChallengeState === "expired") {
+          throw new Error("Human verification expired before the chat test could resume. Start the test again.");
+        }
+        if (streamChallengeState === "cancelled") {
+          throw new Error("Human verification was cancelled before the chat test could resume. Start the test again.");
+        }
+        throw new Error(streamError);
       }
+      if (!reply.trim()) throw new Error(`${stateProvider.name} did not return a live chat response.`);
       setStateImportTone("ok");
       setStateImportNote(`Live chat replied: ${reply}`);
     } catch (err) {
@@ -676,7 +720,8 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
           : message,
       );
     } finally {
-      setTestChallengeUrl(null);
+      // Keep the link visible on expired/cancelled so its state stays clear.
+      if (!streamChallengeState) setTestChallengeUrl(null);
       setStateImportPending(false);
     }
   };
@@ -1119,6 +1164,28 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
                   <span className="font-mono text-[11px] text-slate-400">{c.detail}</span>
                 </div>
               ))}
+              {doctorVerifications[provider.id] && (
+                <div className="flex items-center justify-between gap-2 pt-1 text-xs">
+                  <span className="text-amber-300">
+                    Human verification: {doctorVerifications[provider.id].state}
+                    {doctorVerifications[provider.id].result
+                      ? ` — ${doctorVerifications[provider.id].result}`
+                      : doctorVerifications[provider.id].error
+                        ? ` — ${doctorVerifications[provider.id].error}`
+                        : ""}
+                  </span>
+                  {doctorVerifications[provider.id].state === "waiting" && (
+                    <a
+                      href={doctorVerifications[provider.id].challengeUrl}
+                      className="underline text-amber-200"
+                      target="_blank"
+                      rel="noreferrer"
+                    >
+                      Open human verification
+                    </a>
+                  )}
+                </div>
+              )}
             </div>
           )}
         </div>
