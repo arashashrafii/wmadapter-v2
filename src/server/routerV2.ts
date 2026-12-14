@@ -1139,7 +1139,10 @@ export class SmartGatewayRouter {
           continue;
         }
 
-        const classified = classifyChallengeFailure(err);
+        const classified = classifyChallengeFailure(
+          err,
+          (this.driver as PlaywrightDriver).failedChallenge,
+        );
         const isChallenge = err instanceof ChallengeFrozenError || Boolean(classified);
 
         if (isChallenge) {
@@ -1228,7 +1231,24 @@ export class SmartGatewayRouter {
 
           if (holdOutcome === "resolved" && this.challengeLinks.claimManualVerificationResume(session.jti)) {
             this.resilience.resumeProvider(webCfg.id);
-            const resumedResult = await runWebTurn(true, this.store.get().webProviders[webCfg.id]);
+            let resumedResult: ProviderResult;
+            try {
+              resumedResult = await runWebTurn(true, this.store.get().webProviders[webCfg.id]);
+            } catch (resumeErr) {
+              // The single claimed resume failed: close out the job record
+              // instead of leaving it in an active (awaiting/running) state.
+              hops.push({
+                providerId: webCfg.id,
+                modelId: step.modelId,
+                outcome: "failed_error",
+                latencyMs: Date.now() - hopStart,
+                detail: resumeErr instanceof Error ? resumeErr.message : "Resumed turn failed",
+              });
+              jobRec.status = "failed";
+              jobRec.elapsedMs = Date.now() - startedAtMs;
+              jobRec.errorMessage = resumeErr instanceof Error ? resumeErr.message : "Resumed turn failed";
+              throw resumeErr;
+            }
             const resumedLatency = Date.now() - hopStart;
             hops.push({
               providerId: webCfg.id,
