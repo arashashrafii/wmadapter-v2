@@ -37,17 +37,19 @@ WMADAPTER_PUBLIC_BASE_URL=https://ai.yourdomain.com
 # Optional: set WMADAPTER_MASTER_KEY for portable encrypted backups
 ```
 
+`PORT=3000` above is the container-internal listen port (matching `PORT: "3000"` in `docker-compose.yml`). By default, Docker Compose publishes the service on host port **11555** (`"11555:3000"` in `docker-compose.yml`, matching the product port); change the left-hand side of that mapping if you need a different host port.
+
 Start the service:
 
 ```bash
 docker compose up -d --build
 ```
 
-Verify health and readiness:
+Verify health and readiness (via the default external/host port 11555):
 
 ```bash
-curl http://127.0.0.1:3000/health
-curl http://127.0.0.1:3000/ready
+curl http://127.0.0.1:11555/health
+curl http://127.0.0.1:11555/ready
 ```
 
 Persistent state is mounted into two host directories defined in `docker-compose.yml`:
@@ -86,7 +88,7 @@ Never expose WMAdapter v2 over plain HTTP on a public IP. Place it behind **Tail
 Ideal for personal VPS setups where only your own devices and agents access the gateway:
 
 ```bash
-tailscale serve --bg 3000
+tailscale serve --bg 11555
 ```
 
 Set `WMADAPTER_PUBLIC_BASE_URL` (or **Logs & Settings -> Challenge Link Public Base URL**) to your `https://<machine>.<tailnet>.ts.net` URL.
@@ -97,7 +99,7 @@ Set `WMADAPTER_PUBLIC_BASE_URL` (or **Logs & Settings -> Challenge Link Public B
 
 ```caddyfile
 ai.yourdomain.com {
-    reverse_proxy 127.0.0.1:3000 {
+    reverse_proxy 127.0.0.1:11555 {
         flush_interval -1
         transport http {
             read_timeout 20m
@@ -117,7 +119,7 @@ server {
     # ssl_certificate / ssl_certificate_key managed by Certbot
 
     location / {
-        proxy_pass http://127.0.0.1:3000;
+        proxy_pass http://127.0.0.1:11555;
         proxy_http_version 1.1;
 
         # WebSocket support for /ws/browser-auth/* and /ws/challenge-auth/*

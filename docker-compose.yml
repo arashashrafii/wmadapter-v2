@@ -4,9 +4,10 @@ services:
     container_name: wmadapter-v2
     restart: unless-stopped
     ports:
-      # Map external port (3000 or 11555) to container port 3000
-      - "3000:3000"
-      # - "11555:3000"
+      # Default external (host) port is 11555, matching the product port.
+      # Change the left-hand side to publish on a different host port;
+      # the container port stays 3000.
+      - "11555:3000"
     environment:
       NODE_ENV: production
       PORT: "3000"
