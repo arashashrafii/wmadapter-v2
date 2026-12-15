@@ -11,12 +11,14 @@ ENV NODE_ENV=production \
     WMADAPTER_BROWSER_EXECUTABLE=/ms-playwright/chromium-1169/chrome-linux/chrome
 
 # Install application dependencies (pure JS/TS — zero native C++ addons).
-# Playwright must land in the same install: a follow-up
-# `npm install --no-save playwright@1.52.0` was pruned again by the next
-# install/build layer, leaving the image without the package — driver
-# auto-detection then silently fell back to the simulated driver.
+# Playwright is a devDependency of this repo, so with NODE_ENV=production
+# (set above) a plain `npm install` — and even an explicit
+# `npm install playwright@1.52.0`, which npm dedupes back to the dev entry —
+# leaves the image without the package, silently dropping driver
+# auto-detection to the simulated driver. Install including devDeps in a
+# development NODE_ENV for this layer only; the runtime ENV stays production.
 COPY package.json ./
-RUN npm install --no-audit --no-fund playwright@1.52.0
+RUN NODE_ENV=development npm install --no-audit --no-fund --include=dev
 
 COPY tsconfig.json tsconfig.client.json index.html vite.config.mts server.ts ./
 COPY src ./src
