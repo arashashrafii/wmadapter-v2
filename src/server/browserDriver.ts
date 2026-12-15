@@ -5,6 +5,7 @@ import {
   removeStaleSingletonLock,
   stopAllExternalChrome,
   stopExternalChrome,
+  WEBGL_FALLBACK_ARGS,
   type CdpBrowser,
 } from "./browser/externalChrome";
 import crypto from "node:crypto";
@@ -761,6 +762,9 @@ export class PlaywrightDriver implements BrowserDriver {
       "--no-sandbox",
       "--disable-dev-shm-usage",
       "--lang=en-US",
+      // Software WebGL fallback so GPU-less launches (containers/Xvfb)
+      // still expose a functional WebGL instead of null contexts (#56).
+      ...WEBGL_FALLBACK_ARGS,
       `--window-size=${fp.screen.width},${fp.screen.height}`,
     ];
     const opts: Record<string, unknown> = {

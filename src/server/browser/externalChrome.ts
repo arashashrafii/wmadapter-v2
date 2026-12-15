@@ -28,6 +28,19 @@ export interface ExternalChromeOptions {
   connect(endpoint: string): Promise<CdpBrowser>;
 }
 
+/**
+ * Software WebGL fallback for GPU-less environments (containers/Xvfb):
+ * without it Chromium has no ANGLE backend to initialize and WebGL
+ * contexts come back null, unlike any normal desktop Chrome (issue #56).
+ * Chromium accepts these flags generally; keeping a functional software
+ * WebGL matters more than the renderer identity on such hosts.
+ */
+export const WEBGL_FALLBACK_ARGS = [
+  "--use-gl=angle",
+  "--use-angle=swiftshader",
+  "--enable-unsafe-swiftshader",
+] as const;
+
 interface RunningChrome {
   process: ChildProcess;
   endpoint: Promise<string>;
@@ -191,6 +204,7 @@ async function start(options: ExternalChromeOptions): Promise<RunningChrome> {
       "--no-sandbox",
       "--disable-dev-shm-usage",
       "--lang=en-US",
+      ...WEBGL_FALLBACK_ARGS,
       `--window-size=${options.viewport.width},${options.viewport.height}`,
       ...(options.proxyServer ? [`--proxy-server=${options.proxyServer}`] : []),
       ...(options.headless ? ["--headless=new"] : []),
