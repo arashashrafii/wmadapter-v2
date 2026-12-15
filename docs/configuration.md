@@ -62,6 +62,9 @@ The Docker image bundles the Chromium that matches the Playwright driver in
 not hard-code an old `WMADAPTER_BROWSER_EXECUTABLE` chromium path). Compose
 sets `WMADAPTER_BROWSER_HEADLESS=false` and `WMADAPTER_QWEN_CDP=true`: under
 the container Xvfb every launch is headed, which is what provider login
-walls expect. If Qwen repeatedly rejects its Access Verification puzzle,
+walls expect. Launches carry a software WebGL fallback
+(`--use-gl=angle --use-angle=swiftshader --enable-unsafe-swiftshader`) so
+GPU-less containers/Xvfb still expose a functional WebGL instead of null
+contexts. If Qwen repeatedly rejects its Access Verification puzzle,
 set a clean/residential egress proxy for `qwen_web` in the dashboard
 (Providers → proxy) — puzzle solving stays manual; there is no bypass.

@@ -19,6 +19,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Qwen Login and chat now share one independently launched Chromium, reached over CDP. It runs headed (on Xvfb when there is no display) and stays running after the sign-in panel closes.
 
 ### Fixed
+- Browser launches in GPU-less environments (Docker/Xvfb) now expose a
+  functional software WebGL (ANGLE SwiftShader) instead of null WebGL
+  contexts, matching what any normal desktop Chrome presents to provider
+  verification pages (#56).
 - Docker sign-in alignment for Qwen Access Verification (#56): the image now
   bundles the Chromium matching the Playwright driver (base image aligned to
   `playwright` in `package.json`; a hard-coded Chromium 136 path that the
