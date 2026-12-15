@@ -70,6 +70,15 @@ test("WMAdapter v2 full end-to-end audit suite", { timeout: 60_000 }, async (t) 
       WMADAPTER_MASTER_KEY: "",
       WMADAPTER_SESSION_SECRET: "",
       WMADAPTER_PUBLIC_BASE_URL: "",
+      // Hermeticity: never inherit a deployment .env/config.yaml from the
+      // checkout under test (a developer machine's real deployment files
+      // change the provider catalog — e.g. glm-4.7-flash disappears — and
+      // fail this suite locally while CI stays green). Point the server at a
+      // nonexistent config in the temp dir (defaults apply, as in CI) and
+      // force the DB provider-config source so env-sourced credentials from
+      // any surrounding .env are ignored. Spawn-env values win over dotenv.
+      WMADAPTER_CONFIG: path.join(tmpRoot, "config.yaml"),
+      WMADAPTER_PROVIDER_CONFIG_SOURCE: "db",
       WMADAPTER_BROWSER_EXECUTABLE: path.join(tmpRoot, "no-browser"),
       // This suite exercises the simulated image flow on purpose.
       WMADAPTER_SIMULATE_MEDIA: "true",
