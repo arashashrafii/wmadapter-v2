@@ -19,6 +19,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Qwen Login and chat now share one independently launched Chromium, reached over CDP. It runs headed (on Xvfb when there is no display) and stays running after the sign-in panel closes.
 
 ### Fixed
+- Remote provider sign-in in Docker no longer fails when the image's Xvfb
+  (`DISPLAY=:99`) has died: the browser launcher now probes the preset display,
+  falls back to a private Xvfb when it is unreachable, clears a stale Chromium
+  `SingletonLock` left by a previous container hostname, and reports Chromium's
+  exit code/stderr when a launch still fails instead of a generic message (#54).
 - Structured output on web providers now asks for valid JSON in the prompt
   (including the expected schema shape), gets exactly one bounded repair
   resend with the validation feedback — counted by the rolling dispatch cap —

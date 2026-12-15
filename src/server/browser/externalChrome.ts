@@ -1,6 +1,8 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import net from "node:net";
+import os from "node:os";
 import path from "node:path";
 
 /**
@@ -37,6 +39,90 @@ let display: Promise<string> | undefined;
 let displayProcess: ChildProcess | undefined;
 let exitHookInstalled = false;
 
+/** Local X11 socket for a display name, or null for displays we cannot probe (e.g. SSH X forwarding). */
+export function x11SocketPath(display: string): string | null {
+  const value = display.trim();
+  const local =
+    value.startsWith(":") ||
+    value.startsWith("unix:") ||
+    value.startsWith("unix/:") ||
+    value.startsWith("localhost:") ||
+    value.startsWith("127.0.0.1:");
+  if (!local) return null;
+  const match = /(\d+)(?:\.\d+)?$/.exec(value);
+  if (!match) return null;
+  return `/tmp/.X11-unix/X${match[1]}`;
+}
+
+export function canConnectUnixSocket(socketPath: string, timeoutMs = 500): Promise<boolean> {
+  return new Promise((resolve) => {
+    const socket = net.createConnection(socketPath);
+    let settled = false;
+    const done = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      resolve(ok);
+    };
+    socket.once("connect", () => done(true));
+    socket.once("error", () => done(false));
+    socket.setTimeout(timeoutMs, () => done(false));
+  });
+}
+
+/**
+ * True when Chromium could actually use this display. A preset DISPLAY (the
+ * Docker image exports :99 for its shell-started Xvfb) is not proof of a live
+ * server: that Xvfb can die on its own, leaving a stale socket file that
+ * accepts nothing, and headed Chromium then exits with "Missing X server".
+ * Non-local displays cannot be probed this way and are trusted as before.
+ */
+export async function isDisplayReachable(display: string): Promise<boolean> {
+  const socketPath = x11SocketPath(display);
+  if (!socketPath) return true;
+  return canConnectUnixSocket(socketPath);
+}
+
+/**
+ * Removes a stale Chromium process-singleton lock from a profile directory.
+ *
+ * Chromium writes `SingletonLock -> <hostname>-<pid>` and refuses to relaunch
+ * ("profile appears to be in use by another Chromium process ... on another
+ * computer") when the lock names a different host — exactly what a bind-mounted
+ * profile looks like after the container is recreated under a new hostname.
+ * The lock is only removed when it cannot belong to a live local Chromium: a
+ * different hostname, or a same-host pid that no longer exists (EPERM counts
+ * as alive). Returns true when a stale lock was cleared.
+ */
+export function removeStaleSingletonLock(profileDir: string): boolean {
+  const lockPath = path.join(profileDir, "SingletonLock");
+  let target: string;
+  try {
+    target = fs.readlinkSync(lockPath);
+  } catch {
+    return false;
+  }
+  const match = /^(.+)-(\d+)$/.exec(target.trim());
+  if (!match) return false;
+  const [, hostname, pidText] = match;
+  let stale = hostname !== os.hostname();
+  if (!stale) {
+    try {
+      process.kill(Number(pidText), 0);
+    } catch (error) {
+      stale = (error as NodeJS.ErrnoException).code === "ESRCH";
+    }
+  }
+  if (!stale) return false;
+  for (const name of ["SingletonLock", "SingletonSocket", "SingletonCookie"]) {
+    fs.rmSync(path.join(profileDir, name), { force: true });
+  }
+  console.error(
+    `Removed stale Chromium SingletonLock in ${profileDir} (lock holder ${target} is not a live local process).`,
+  );
+  return true;
+}
+
 function installExitHook(): void {
   if (exitHookInstalled) return;
   exitHookInstalled = true;
@@ -46,9 +132,14 @@ function installExitHook(): void {
   });
 }
 
-/** Headed Chromium needs an X server; reuse DISPLAY or start a private Xvfb. */
-function ensureDisplay(): Promise<string> {
-  if (process.env.DISPLAY) return Promise.resolve(process.env.DISPLAY);
+/**
+ * Headed Chromium needs an X server; reuse DISPLAY when it is actually
+ * reachable, otherwise start a private Xvfb (and reuse it for later calls).
+ */
+export async function ensureDisplay(): Promise<string> {
+  const preset = process.env.DISPLAY;
+  if (preset && (await isDisplayReachable(preset))) return preset;
+  if (preset) console.error(`Display ${preset} is not reachable; starting a private Xvfb instead.`);
   display ??= new Promise((resolve, reject) => {
     const server = spawn("Xvfb", ["-displayfd", "3", "-screen", "0", "1920x1080x24", "-nolisten", "tcp"], {
       stdio: ["ignore", "ignore", "ignore", "pipe"],
@@ -85,6 +176,7 @@ async function start(options: ExternalChromeOptions): Promise<RunningChrome> {
   fs.mkdirSync(options.profileDir, { recursive: true, mode: 0o700 });
   const portFile = path.join(options.profileDir, "DevToolsActivePort");
   fs.rmSync(portFile, { force: true });
+  removeStaleSingletonLock(options.profileDir);
   const child = spawn(
     options.executablePath,
     [
@@ -104,9 +196,22 @@ async function start(options: ExternalChromeOptions): Promise<RunningChrome> {
       ...(options.headless ? ["--headless=new"] : []),
       "about:blank",
     ],
-    { stdio: "ignore", env },
+    { stdio: ["ignore", "ignore", "pipe"], env },
   );
   child.unref();
+
+  // Chromium's own diagnosis (missing X server, profile lock, ...) lands on
+  // stderr. Keep a bounded tail so a failed launch can report the real reason
+  // instead of a generic guess (previously stdio was ignored entirely).
+  let stderrTail = "";
+  const stderr = child.stderr as (NodeJS.ReadableStream & { unref?: () => void }) | null;
+  stderr?.on("data", (chunk: Buffer) => {
+    stderrTail = (stderrTail + chunk.toString()).slice(-8192);
+  });
+  stderr?.unref?.();
+  // Resolves after the stdio streams flush, so the tail above is complete
+  // even when the exit event wins the race against pending stderr data.
+  const closed = new Promise<void>((resolve) => child.once("close", () => resolve()));
 
   const endpoint = (async () => {
     let spawnError: Error | undefined;
@@ -117,8 +222,20 @@ async function start(options: ExternalChromeOptions): Promise<RunningChrome> {
       if (/^\d+$/.test(port)) return `http://127.0.0.1:${port}`;
       await new Promise((resolve) => setTimeout(resolve, 100));
     }
-    child.kill();
-    throw new Error("Could not start Chromium for this profile. Close other browsers using it and retry.");
+    if (spawnError || child.exitCode !== null || child.signalCode !== null) {
+      await Promise.race([closed, new Promise((resolve) => setTimeout(resolve, 1000))]);
+    } else {
+      child.kill();
+    }
+    const detail = spawnError
+      ? ` (${spawnError.message})`
+      : child.exitCode !== null
+        ? ` (exit ${child.exitCode}${child.signalCode ? `, signal ${child.signalCode}` : ""})`
+        : "";
+    const tail = stderrTail.trim();
+    throw new Error(
+      `Could not start Chromium for this profile. Close other browsers using it and retry.${detail}${tail ? `\n${tail}` : ""}`,
+    );
   })();
 
   const chrome: RunningChrome = { process: child, endpoint, appliedStates: new Set() };

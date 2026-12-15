@@ -1,6 +1,8 @@
 import { HttpError } from "../validation";
 import {
   attachExternalChrome,
+  ensureDisplay,
+  removeStaleSingletonLock,
   stopAllExternalChrome,
   stopExternalChrome,
   type CdpBrowser,
@@ -711,7 +713,18 @@ export class PlaywrightDriver implements BrowserDriver {
       typeof chromium.connectOverCDP === "function" &&
       !(proxy && cfg.proxy.username.trim()) &&
       process.env.WMADAPTER_QWEN_CDP !== "false";
-    if (!attach) return chromium.launchPersistentContext(cfg.profileDir, this.buildContextOptions(cfg, true));
+    if (!attach) {
+      const options = this.buildContextOptions(cfg, true);
+      // A profile bind-mounted across container recreations can carry a stale
+      // SingletonLock from the previous container hostname; clear it when the
+      // recorded holder is demonstrably not a live local Chromium.
+      removeStaleSingletonLock(cfg.profileDir);
+      // A headed Playwright-owned context inherits DISPLAY from this process;
+      // point it at a live X server first (the preset display may be dead,
+      // e.g. the Docker image's shell-backgrounded Xvfb). See ensureDisplay.
+      if (options.headless === false) process.env.DISPLAY = await ensureDisplay();
+      return chromium.launchPersistentContext(cfg.profileDir, options);
+    }
     return attachExternalChrome({
       profileDir: cfg.profileDir,
       executablePath: process.env.WMADAPTER_BROWSER_EXECUTABLE?.trim() || chromium.executablePath!(),
