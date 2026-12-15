@@ -14,6 +14,13 @@ services:
       HOST: "0.0.0.0"
       WMADAPTER_DATA_DIR: /app/data
       WMADAPTER_PROFILES_DIR: /app/profiles
+      # Docker sign-in alignment (#56): provider logins (notably Qwen Access
+      # Verification) reject headless sessions, so every launch is headed
+      # under the container Xvfb; Qwen keeps the shared CDP browser. An
+      # authenticated Qwen proxy disables CDP (see docs/configuration.md) and
+      # still launches headed via the interactive-stream default.
+      WMADAPTER_BROWSER_HEADLESS: "false"
+      WMADAPTER_QWEN_CDP: "true"
       # Public HTTPS origin used for 1-time /challenge/:token verification links
       WMADAPTER_PUBLIC_BASE_URL: ${WMADAPTER_PUBLIC_BASE_URL:-}
       # Set a 32+ char master key in .env on your VPS, or omit to auto-generate /app/data/.master.key

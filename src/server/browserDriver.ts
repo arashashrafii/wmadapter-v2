@@ -698,8 +698,18 @@ export class PlaywrightDriver implements BrowserDriver {
    * Qwen signs in and chats in one independently launched Chromium, reached over
    * CDP. Other providers, and authenticated proxies (Chromium has no flag for
    * proxy credentials), use a Playwright-owned persistent context.
+   *
+   * Interactive launches (remote sign-in / challenge streams) default to a
+   * headed browser even when WMADAPTER_BROWSER_HEADLESS is unset: a person is
+   * driving, and several provider login walls reject headless sessions. An
+   * explicit WMADAPTER_BROWSER_HEADLESS=true still wins. Background launches
+   * keep the historical default (headless unless the env vars say otherwise).
    */
-  private async openContext(pw: unknown, cfg: StoredWebProviderConfig): Promise<Record<string, unknown>> {
+  private async openContext(
+    pw: unknown,
+    cfg: StoredWebProviderConfig,
+    launchOptions?: { interactive?: boolean },
+  ): Promise<Record<string, unknown>> {
     const { chromium } = pw as {
       chromium: {
         launchPersistentContext(dir: string, options: Record<string, unknown>): Promise<Record<string, unknown>>;
@@ -714,7 +724,7 @@ export class PlaywrightDriver implements BrowserDriver {
       !(proxy && cfg.proxy.username.trim()) &&
       process.env.WMADAPTER_QWEN_CDP !== "false";
     if (!attach) {
-      const options = this.buildContextOptions(cfg, true);
+      const options = this.buildContextOptions(cfg, true, launchOptions?.interactive === true);
       // A profile bind-mounted across container recreations can carry a stale
       // SingletonLock from the previous container hostname; clear it when the
       // recorded holder is demonstrably not a live local Chromium.
@@ -728,6 +738,8 @@ export class PlaywrightDriver implements BrowserDriver {
     return attachExternalChrome({
       profileDir: cfg.profileDir,
       executablePath: process.env.WMADAPTER_BROWSER_EXECUTABLE?.trim() || chromium.executablePath!(),
+      // Headed unless explicitly forced headless; interactive sign-in therefore
+      // launches headed on Xvfb (issue #56) without any env configuration.
       headless: process.env.WMADAPTER_BROWSER_HEADLESS === "true",
       viewport: EXTERNAL_VIEWPORT,
       proxyServer: proxy || undefined,
@@ -735,8 +747,14 @@ export class PlaywrightDriver implements BrowserDriver {
     });
   }
 
-  private buildContextOptions(cfg: StoredWebProviderConfig, headless: boolean): Record<string, unknown> {
-    if (process.env.WMADAPTER_BROWSER_HEADLESS === "false") headless = false;
+  private buildContextOptions(
+    cfg: StoredWebProviderConfig,
+    headless: boolean,
+    interactive = false,
+  ): Record<string, unknown> {
+    const envHeadless = process.env.WMADAPTER_BROWSER_HEADLESS;
+    if (envHeadless === "true") headless = true;
+    else if (envHeadless === "false" || interactive) headless = false;
     const fp = this.fingerprintFor(cfg);
     const baseArgs = [
       "--disable-blink-features=AutomationControlled",
@@ -2173,7 +2191,7 @@ export class PlaywrightDriver implements BrowserDriver {
       if (!fs.existsSync(cfg.profileDir)) {
         fs.mkdirSync(cfg.profileDir, { recursive: true, mode: 0o700 });
       }
-      const context = (await this.openContext(pw, cfg)) as {
+      const context = (await this.openContext(pw, cfg, { interactive: true })) as {
         newPage: () => Promise<Record<string, unknown>>;
         pages: () => Array<Record<string, unknown>>;
         newCDPSession: (page: unknown) => Promise<{

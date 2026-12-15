@@ -19,6 +19,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Qwen Login and chat now share one independently launched Chromium, reached over CDP. It runs headed (on Xvfb when there is no display) and stays running after the sign-in panel closes.
 
 ### Fixed
+- Docker sign-in alignment for Qwen Access Verification (#56): the image now
+  bundles the Chromium matching the Playwright driver (base image aligned to
+  `playwright` in `package.json`; a hard-coded Chromium 136 path that the
+  ^1.66 driver did not expect was removed), interactive remote sign-in now
+  defaults to a headed browser even without env configuration (including the
+  authenticated-proxy fallback that cannot use CDP), and
+  `docker-compose.yml` pins `WMADAPTER_BROWSER_HEADLESS=false` with
+  `WMADAPTER_QWEN_CDP=true` so Docker launches headed under Xvfb.
 - Remote provider sign-in in Docker no longer fails when the image's Xvfb
   (`DISPLAY=:99`) has died: the browser launcher now probes the preset display,
   falls back to a private Xvfb when it is unreachable, clears a stale Chromium

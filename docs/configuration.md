@@ -24,8 +24,8 @@ WMAdapter v2 combines three configuration layers:
 | `WMADAPTER_API_KEY` | *(auto-generated `wm_live_...`)* | Initial or override Bearer key for `/v1/*` gateway requests |
 | `WMADAPTER_PUBLIC_BASE_URL` | `""` | Public HTTPS origin (e.g. `https://ai.yourdomain.com`) used when building `/challenge/:token` links |
 | `WMADAPTER_BROWSER_EXECUTABLE` | *(Playwright bundled Chromium)* | Path to an existing Chrome/Chromium binary (e.g. `/usr/bin/google-chrome`) |
-| `WMADAPTER_BROWSER_HEADLESS` | *(see note)* | Unset: Playwright-owned browsers run headless and the shared Qwen browser runs headed (on `DISPLAY`, or a private Xvfb). `true` makes Qwen headless; `false` makes all browsers headed |
-| `WMADAPTER_QWEN_CDP` | `true` | Set to `false` to use a Playwright-owned browser for Qwen instead of the shared Chromium reached over CDP |
+| `WMADAPTER_BROWSER_HEADLESS` | *(see note)* | Unset: background Playwright-owned browsers run headless, while interactive sign-in streams and the shared Qwen browser run headed (on `DISPLAY`, or a private Xvfb). `true` makes every launch headless (including interactive); `false` makes all browsers headed. The Docker compose file sets `false` so launches are headed under its Xvfb (issue #56) |
+| `WMADAPTER_QWEN_CDP` | `true` | Set to `false` to use a Playwright-owned browser for Qwen instead of the shared Chromium reached over CDP. An authenticated Qwen proxy (username set) also falls back to the Playwright-owned browser, because Chromium launched over CDP cannot receive proxy credentials |
 | `WMADAPTER_HUMANIZE_SPEED` | `1` | Multiplier for typing and pointer delays (`0` disables delays in automated tests) |
 | `WMADAPTER_PAGE_SETTLE_MS` | `25000` | Max milliseconds to wait for a web provider SPA/challenge page to settle |
 | `WMADAPTER_PROVIDER_TIMEOUT_MS` | `180000` | Max milliseconds to wait for a web provider response |
@@ -54,3 +54,14 @@ Active sections read by `loadConfig()`:
 
 > **Important difference between `npm run dev`/`npm start` and `wmadapter-v2 serve`:**
 > `loadConfig()` always reads bind host/port from `HOST` and `PORT` (defaulting to `0.0.0.0:3000`), ignoring `server.host` and `server.port` inside `config.yaml`. When you launch via `wmadapter-v2 serve` (or `npm run start:product` / `npm run start:test`), `bin/wmadapter.mjs` parses `server.host` and `server.port` from `config.yaml` (or `config.test.yaml`) and passes them to the server process as `HOST` and `PORT`.
+
+## Docker Sign-In Notes
+
+The Docker image bundles the Chromium that matches the Playwright driver in
+`package.json` (the base image is pinned to the same Playwright version; do
+not hard-code an old `WMADAPTER_BROWSER_EXECUTABLE` chromium path). Compose
+sets `WMADAPTER_BROWSER_HEADLESS=false` and `WMADAPTER_QWEN_CDP=true`: under
+the container Xvfb every launch is headed, which is what provider login
+walls expect. If Qwen repeatedly rejects its Access Verification puzzle,
+set a clean/residential egress proxy for `qwen_web` in the dashboard
+(Providers → proxy) — puzzle solving stays manual; there is no bypass.
