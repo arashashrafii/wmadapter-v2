@@ -1,5 +1,9 @@
-# WMAdapter v2 — Headless Linux VPS Container (Node 22 + Playwright Chromium + Xvfb)
-FROM mcr.microsoft.com/playwright:v1.52.0-noble
+# WMAdapter v2 — Linux VPS Container (Node 22 + Playwright Chromium + Xvfb)
+# The base image version must match the `playwright` version in package.json
+# so the bundled Chromium (revision + protocol) is the one the driver expects.
+# (Issue #56: this image previously pinned v1.52.0 / Chromium 136 while the
+# app installed playwright ^1.66, which expects its bundled Chromium 160.)
+FROM mcr.microsoft.com/playwright:v1.66.0-noble
 
 WORKDIR /app
 
@@ -7,14 +11,15 @@ ENV NODE_ENV=production \
     PORT=3000 \
     HOST=0.0.0.0 \
     WMADAPTER_DATA_DIR=/app/data \
-    WMADAPTER_PROFILES_DIR=/app/profiles \
-    WMADAPTER_BROWSER_EXECUTABLE=/ms-playwright/chromium-1169/chrome-linux/chrome
+    WMADAPTER_PROFILES_DIR=/app/profiles
+# No WMADAPTER_BROWSER_EXECUTABLE pin: Playwright resolves its bundled
+# Chromium from PLAYWRIGHT_BROWSERS_PATH (/ms-playwright), keeping the browser
+# binary and the driver in lock-step across upgrades.
 
 # Install application dependencies (pure JS/TS — zero native C++ addons).
-# Playwright is a devDependency of this repo, so with NODE_ENV=production
-# (set above) a plain `npm install` — and even an explicit
-# `npm install playwright@1.52.0`, which npm dedupes back to the dev entry —
-# leaves the image without the package, silently dropping driver
+# Playwright is a devDependency of this repo (`playwright` in package.json),
+# so with NODE_ENV=production (set above) a plain `npm install` leaves the
+# image without the package, silently dropping driver
 # auto-detection to the simulated driver. Install including devDeps in a
 # development NODE_ENV for this layer only; the runtime ENV stays production.
 COPY package.json ./
