@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Interactive sign-in (**Providers & Auth → Login**) now opens the live browser
+  viewport for every web provider, not only Qwen: DeepSeek, Google AI Studio
+  and Z.ai use the same headed session, Save-session and storage-state flow
+  (#59). Qwen's path is unchanged.
 - Automatic routes try healthy official free API models (Gemini and Z.ai pools)
   before other candidates, under every category policy, and skip pool keys whose
   configured `rpmLimit` / `rpdLimit` is used up. Explicit models and combos are unchanged.
@@ -19,6 +23,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Qwen Login and chat now share one independently launched Chromium, reached over CDP. It runs headed (on Xvfb when there is no display) and stays running after the sign-in panel closes.
 
 ### Fixed
+- Saved web-provider sessions now restore origin `localStorage` for AI Studio and
+  Z.ai (DeepSeek keeps its canonical `userToken` envelope import), so a saved
+  session can be reused after a container restart or profile recreation instead
+  of only its cookies being loaded (#59).
+- The provider health probe now reports a visible password field as a login
+  wall for DeepSeek, AI Studio and Z.ai instead of calling the provider healthy
+  while it is signed out (#59).
 - Browser launches in GPU-less environments (Docker/Xvfb) now expose a
   functional software WebGL (ANGLE SwiftShader) instead of null WebGL
   contexts, matching what any normal desktop Chrome presents to provider
