@@ -569,6 +569,18 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
     }
   };
 
+  /** Opens the manual credential form (token/cookie header) for a provider. */
+  const openCredentialImport = (p: AdminProvider) => {
+    setStateJson("");
+    // Providers with a documented single credential (DeepSeek token, Qwen
+    // cookie header) get that field; the rest paste a storageState JSON.
+    setImportCookies(Boolean(SESSION_GUIDES[p.id]?.field));
+    setTokenValidated(false);
+    setStateImportNote("");
+    setStateImportTone("info");
+    setStateProvider(p);
+  };
+
   const handleImportState = async (checkOnly = false) => {
     if (!stateProvider || stateImportPending) return;
     setStateImportPending(true);
@@ -1227,35 +1239,27 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
                 <button
                   type="button"
                   onClick={() => {
-                    if (provider.id === "qwen_web" && driverMode === "playwright") {
+                    if (driverMode === "playwright") {
                       onOpenRemoteAuth(provider);
                       return;
                     }
-                    setStateJson("");
-                    setImportCookies(true);
-                    setTokenValidated(false);
-                    setStateImportNote("");
-                    setStateImportTone("info");
-                    setStateProvider(provider);
+                    openCredentialImport(provider);
                   }}
                   className="rounded border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800"
                 >
                   Login
                 </button>
-                {provider.id === "qwen_web" && driverMode === "playwright" && (
+                {driverMode === "playwright" && (
                   <button
                     type="button"
-                    onClick={() => {
-                      setStateJson("");
-                      setImportCookies(true);
-                      setTokenValidated(false);
-                      setStateImportNote("");
-                      setStateImportTone("info");
-                      setStateProvider(provider);
-                    }}
+                    onClick={() => openCredentialImport(provider)}
                     className="rounded border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-200 hover:bg-slate-800"
                   >
-                    Import cookies
+                    {provider.id === "deepseek_web"
+                      ? "Paste token"
+                      : provider.id === "qwen_web"
+                        ? "Import cookies"
+                        : "Import JSON"}
                   </button>
                 )}
                 <button

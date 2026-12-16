@@ -64,11 +64,22 @@ Implemented in `src/server/providers/aiStudioWeb.ts`, `ai_studio_web` unlocks AI
 
 ## 3. Remote Interactive Browser Login
 
-1. Under **Providers & Auth**, select **Sign in or verify** for a web provider.
+1. Under **Providers & Auth**, press **Login** on any web provider card
+   (`deepseek_web`, `qwen_web`, `ai_studio_web`, `z_ai_web`). In simulation mode
+   the credential form opens instead.
 2. When the dialog shows **Live provider page**, click inside the preview to sign in and complete any verification the provider requests. You can send text to a focused field using the controls above the preview.
 3. Once the provider chat opens, select **Save session**. WMAdapter encrypts the browser session state, resumes the provider, and attempts model discovery. Send a chat request to verify the session works.
 
 If you change a provider’s proxy, save it and reopen the sign-in dialog. The browser uses that provider’s saved settings when it starts. In live mode the footer shows **Provider proxy** or **Direct connection** and reports errors from the initial page load.
+
+The interactive browser is headed by default (on `DISPLAY`, or a private Xvfb
+started by the gateway; see `WMADAPTER_BROWSER_HEADLESS`). DeepSeek, Qwen,
+AI Studio and Z.ai all use the same viewport, Save-session and storage-state
+plumbing. Saved cookies are restored for every provider; saved origin
+`localStorage` is restored once for DeepSeek (canonical `userToken` envelope),
+AI Studio and Z.ai, so a saved session survives a container restart even when
+the profile is recreated. Qwen keeps its shared CDP-attached Chromium profile
+as the source of truth.
 
 The preview shows the gateway’s Chromium browser over a WebSocket. **Connected** describes that connection. A **Demo browser** appears in simulation mode and cannot authenticate with the provider. In Playwright mode, the dialog reports a browser startup failure.
 

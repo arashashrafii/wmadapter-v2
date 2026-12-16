@@ -68,3 +68,13 @@ GPU-less containers/Xvfb still expose a functional WebGL instead of null
 contexts. If Qwen repeatedly rejects its Access Verification puzzle,
 set a clean/residential egress proxy for `qwen_web` in the dashboard
 (Providers → proxy) — puzzle solving stays manual; there is no bypass.
+
+Interactive sign-in is available for every web provider from
+**Providers & Auth → Login** (`/ws/browser-auth/<provider>`): DeepSeek, Qwen,
+Google AI Studio and Z.ai open the same live browser viewport, and
+**Save session** stores the encrypted `storageState`. Qwen keeps its shared
+CDP-attached Chromium; the others run in a Playwright-owned persistent
+context. On restore, saved cookies are loaded for every provider, and saved
+origin `localStorage` is imported once for DeepSeek (canonical `userToken`
+envelope), AI Studio and Z.ai. Qwen's CDP profile remains the source of truth
+for its session and does not import origin storage.

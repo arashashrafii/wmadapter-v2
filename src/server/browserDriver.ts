@@ -545,6 +545,19 @@ function originOf(url: string): string {
   }
 }
 
+/**
+ * Providers whose health probe treats a visible password field as a login
+ * wall. Qwen is intentionally absent: its shared CDP sign-in profile is the
+ * working path and issue #59 must not change its behavior.
+ */
+function reportsLoginWallForPassword(providerId: StoredWebProviderConfig["id"]): boolean {
+  return (
+    providerId === "deepseek_web" ||
+    providerId === "ai_studio_web" ||
+    providerId === "z_ai_web"
+  );
+}
+
 export class PlaywrightDriver implements BrowserDriver {
   readonly mode: BrowserDriverMode = "playwright";
   /**
@@ -843,10 +856,7 @@ export class PlaywrightDriver implements BrowserDriver {
     cfg: StoredWebProviderConfig,
     context: {
       addCookies?: (cookies: unknown[]) => Promise<void>;
-      addInitScript: (
-        script: (entry: { origin: string; value: string; revision: string }) => void,
-        entry: { origin: string; value: string; revision: string },
-      ) => Promise<void>;
+      addInitScript: <T>(script: (entry: T) => void, entry: T) => Promise<void>;
     },
   ): Promise<void> {
     if (!cfg.encryptedStorageState) return;
@@ -859,33 +869,64 @@ export class PlaywrightDriver implements BrowserDriver {
     if (Array.isArray(state.cookies) && state.cookies.length > 0) {
       await context.addCookies?.(state.cookies);
     }
-    if (cfg.id !== "deepseek_web" || !Array.isArray(state.origins)) return;
+    if (!Array.isArray(state.origins)) return;
     const origin = new URL(cfg.loginUrl).origin;
     const storage = state.origins.find((entry) => entry?.origin === origin)?.localStorage;
     if (!Array.isArray(storage)) return;
-    const stored = storage.find((entry) => entry?.name === "userToken")?.value;
-    if (typeof stored !== "string" || !stored) return;
-    // Always import the canonical envelope. DeepSeek rewrites a bare token or a
-    // numeric `__version` to {"value":null,...} and then redirects to /sign_in.
-    let token: string;
-    try {
-      token = normalizeDeepSeekUserToken(stored).storageValue;
-    } catch {
+    if (cfg.id === "deepseek_web") {
+      const stored = storage.find((entry) => entry?.name === "userToken")?.value;
+      if (typeof stored !== "string" || !stored) return;
+      // Always import the canonical envelope. DeepSeek rewrites a bare token or a
+      // numeric `__version` to {"value":null,...} and then redirects to /sign_in.
+      let token: string;
+      try {
+        token = normalizeDeepSeekUserToken(stored).storageValue;
+      } catch {
+        return;
+      }
+      const revision = crypto.createHash("sha256").update(token).digest("hex");
+      await context.addInitScript<{ origin: string; value: string; revision: string }>(
+        ({ origin, value, revision }) => {
+          if (location.origin !== origin || window !== window.top) return;
+          const marker = "wmadapter:imported-token-revision";
+          const applied = localStorage.getItem(marker);
+          if (applied === revision) return;
+          // Apply each explicitly imported credential once per profile. Keep the
+          // provider's subsequent token updates on ordinary navigation.
+          localStorage.setItem("userToken", value);
+          localStorage.setItem(marker, revision);
+        },
+        { origin, value: token, revision },
+      );
       return;
     }
-    const revision = crypto.createHash("sha256").update(token).digest("hex");
+    // Qwen's shared CDP profile stays the source of truth for its sign-in
+    // (issue #59: keep the working Qwen path unchanged). The other providers
+    // are Playwright-owned, so origin storage from the saved session is part
+    // of what a restart must be able to reuse.
+    if (cfg.id !== "ai_studio_web" && cfg.id !== "z_ai_web") return;
+    const entries = storage
+      .filter(
+        (entry): entry is { name: string; value: string } =>
+          typeof entry?.name === "string" &&
+          entry.name.length > 0 &&
+          typeof entry?.value === "string",
+      )
+      .map(({ name, value }) => ({ name, value }));
+    if (entries.length === 0) return;
+    const revision = crypto.createHash("sha256").update(JSON.stringify(entries)).digest("hex");
     await context.addInitScript(
-      ({ origin, value, revision }) => {
+      ({ origin, entries, revision }) => {
         if (location.origin !== origin || window !== window.top) return;
-        const marker = "wmadapter:imported-token-revision";
+        const marker = "wmadapter:imported-storage-revision";
         const applied = localStorage.getItem(marker);
         if (applied === revision) return;
-        // Apply each explicitly imported credential once per profile. Keep the
-        // provider's subsequent token updates on ordinary navigation.
-        localStorage.setItem("userToken", value);
+        // Import the saved origin storage once per saved revision: the app may
+        // rotate its own values afterwards and must not be overwritten again.
+        for (const entry of entries) localStorage.setItem(entry.name, entry.value);
         localStorage.setItem(marker, revision);
       },
-      { origin, value: token, revision },
+      { origin, entries, revision },
     );
   }
 
@@ -1539,7 +1580,7 @@ export class PlaywrightDriver implements BrowserDriver {
             latencyMs: Date.now() - start,
           };
         }
-        if (probe.hasCaptcha || (cfg.id === "deepseek_web" && probe.password && !settle.signedIn)) {
+        if (probe.hasCaptcha || (reportsLoginWallForPassword(cfg.id) && probe.password && !settle.signedIn)) {
           return {
             ok: false,
             driverMode: "playwright",
