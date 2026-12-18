@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `WMADAPTER_PROXY_URL` (falling back to `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY`,
+  with `NO_PROXY` honoured) routes every outbound connection through one proxy
+  when a provider has no proxy of its own: both API calls and Playwright/Chromium
+  launches. Per-provider dashboard proxies still win, so a container can use a
+  host proxy without configuring each provider (#60).
+
 ### Changed
 
 - Interactive sign-in (**Providers & Auth → Login**) now opens the live browser
