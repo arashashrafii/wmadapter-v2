@@ -44,6 +44,7 @@ import {
   systemRandom,
 } from "./browser/humanize";
 import { decryptSecret } from "./crypto";
+import { effectiveProxy, parseProxyUrl } from "./outbound";
 import { normalizeDeepSeekUserToken } from "./deepseekToken";
 import {
   AI_STUDIO_WEB_PLAYGROUND_MODELS,
@@ -731,11 +732,21 @@ export class PlaywrightDriver implements BrowserDriver {
         executablePath?(): string;
       };
     };
-    const proxy = cfg.proxy.enabled ? cfg.proxy.url.trim() : "";
+    const proxyConfig = effectiveProxy(cfg.proxy);
+    const proxy = proxyConfig?.url.trim() ?? "";
+    const proxyUrl = proxy ? parseProxyUrl(proxy, { browserOnly: true }) : null;
+    // Chromium over CDP can be told the proxy server but not its credentials.
+    const proxyNeedsCredentials = Boolean(
+      proxyUrl &&
+        (cfg.proxy.username.trim() ||
+          proxyUrl.username ||
+          proxyUrl.password ||
+          cfg.proxy.encryptedPassword),
+    );
     const attach =
       cfg.id === "qwen_web" &&
       typeof chromium.connectOverCDP === "function" &&
-      !(proxy && cfg.proxy.username.trim()) &&
+      !proxyNeedsCredentials &&
       process.env.WMADAPTER_QWEN_CDP !== "false";
     if (!attach) {
       const options = this.buildContextOptions(cfg, true, launchOptions?.interactive === true);
@@ -756,7 +767,9 @@ export class PlaywrightDriver implements BrowserDriver {
       // launches headed on Xvfb (issue #56) without any env configuration.
       headless: process.env.WMADAPTER_BROWSER_HEADLESS === "true",
       viewport: EXTERNAL_VIEWPORT,
-      proxyServer: proxy || undefined,
+      proxyServer: proxyUrl
+        ? `${proxyUrl.protocol === "socks5h:" ? "socks5:" : proxyUrl.protocol}//${proxyUrl.host}`
+        : undefined,
       connect: (endpoint) => chromium.connectOverCDP!(endpoint),
     });
   }
@@ -795,10 +808,17 @@ export class PlaywrightDriver implements BrowserDriver {
     };
     const executablePath = process.env.WMADAPTER_BROWSER_EXECUTABLE?.trim();
     if (executablePath) opts.executablePath = executablePath;
-    if (cfg.proxy.enabled && cfg.proxy.url.trim()) {
-      const proxyCfg: Record<string, string> = { server: cfg.proxy.url.trim() };
-      if (cfg.proxy.username.trim()) proxyCfg.username = cfg.proxy.username.trim();
-      const pass = decryptSecret(cfg.proxy.encryptedPassword);
+    // Per-provider proxy wins; otherwise fall back to the process-wide env proxy
+    // (e.g. HTTP_PROXY pointing the whole container at a host proxy).
+    const proxyConfig = effectiveProxy(cfg.proxy);
+    if (proxyConfig) {
+      const url = parseProxyUrl(proxyConfig.url, { browserOnly: true });
+      const scheme = url.protocol === "socks5h:" ? "socks5:" : url.protocol;
+      const proxyCfg: Record<string, string> = { server: `${scheme}//${url.host}` };
+      const username = proxyConfig.username.trim() || decodeURIComponent(url.username);
+      if (username) proxyCfg.username = username;
+      const embedded = url.password ? decodeURIComponent(url.password) : "";
+      const pass = embedded || decryptSecret(proxyConfig.encryptedPassword);
       if (pass) proxyCfg.password = pass;
       opts.proxy = proxyCfg;
     }

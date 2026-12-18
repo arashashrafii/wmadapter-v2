@@ -163,3 +163,45 @@ Datacenter VPS IP ranges are frequently challenged by Cloudflare or Google login
 - **Optional Username & Password:** Password is encrypted at rest via AES-256-GCM before storage in `data/wmadapter.db`.
 
 > **Google AI Studio Web (`ai_studio_web`):** Disabled by default (`enabled: false`). Before enabling it on a VPS, configure a clean residential/ISP proxy and sign in with a **dedicated secondary Google account**.
+
+---
+
+## 6a. Process-wide Egress Proxy (Docker)
+
+When the host already has one proxy for all egress (VPN/proxy setup on the
+local machine), point the whole container at it instead of configuring every
+provider:
+
+```bash
+WMADAPTER_PROXY_URL=http://127.0.0.1:2080
+```
+
+API calls and browser launches use it whenever a provider has no proxy of its
+own; per-provider dashboard proxies still override it (they remain optional).
+`NO_PROXY` is honoured for the env proxy. Unset the variable and recreate the
+container to go back to direct egress. The port (`2080` here) is only an
+assumption: use whatever your local proxy listens on.
+
+### Why `network_mode: host` is required
+
+A proxy bound to `127.0.0.1` on the host is not reachable from a bridged
+container, and `host.docker.internal` does not exist on plain Linux Docker.
+The container therefore has to share the host network namespace:
+
+```yaml
+services:
+  wmadapter:
+    network_mode: host
+    environment:
+      PORT: "11555"
+      HOST: "0.0.0.0"
+      WMADAPTER_PROXY_URL: "${WMADAPTER_PROXY_URL:-}"
+    # no `ports:` mapping with host networking
+```
+
+With host networking the server listens directly on host port `11555`
+(`PORT`), so remove the `ports:` mapping and keep the same bind mounts for
+`./data` and `./profiles`. Make sure nothing else on the host uses `11555`.
+If the proxy is bound to a LAN address instead of loopback, a bridged
+container with `WMADAPTER_PROXY_URL=http://<host-lan-ip>:2080` also works and
+avoids host networking.

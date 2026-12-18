@@ -25,6 +25,7 @@ WMAdapter v2 combines three configuration layers:
 | `WMADAPTER_PUBLIC_BASE_URL` | `""` | Public HTTPS origin (e.g. `https://ai.yourdomain.com`) used when building `/challenge/:token` links |
 | `WMADAPTER_BROWSER_EXECUTABLE` | *(Playwright bundled Chromium)* | Path to an existing Chrome/Chromium binary (e.g. `/usr/bin/google-chrome`) |
 | `WMADAPTER_BROWSER_HEADLESS` | *(see note)* | Unset: background Playwright-owned browsers run headless, while interactive sign-in streams and the shared Qwen browser run headed (on `DISPLAY`, or a private Xvfb). `true` makes every launch headless (including interactive); `false` makes all browsers headed. The Docker compose file sets `false` so launches are headed under its Xvfb (issue #56) |
+| `WMADAPTER_PROXY_URL` | *(unset)* | Process-wide egress proxy (`http://host:port`, optional `user:pass@`) used by API calls and browser launches whenever the provider has no proxy of its own. Falls back to `HTTPS_PROXY`/`https_proxy`/`HTTP_PROXY`/`http_proxy`/`ALL_PROXY`/`all_proxy`; `NO_PROXY`/`no_proxy` still bypasses it for matching hosts. In Docker the proxy is only reachable over `network_mode: host` (see [vps-deployment.md](vps-deployment.md#6a-process-wide-egress-proxy-docker)) |
 | `WMADAPTER_QWEN_CDP` | `true` | Set to `false` to use a Playwright-owned browser for Qwen instead of the shared Chromium reached over CDP. An authenticated Qwen proxy (username set) also falls back to the Playwright-owned browser, because Chromium launched over CDP cannot receive proxy credentials |
 | `WMADAPTER_HUMANIZE_SPEED` | `1` | Multiplier for typing and pointer delays (`0` disables delays in automated tests) |
 | `WMADAPTER_PAGE_SETTLE_MS` | `25000` | Max milliseconds to wait for a web provider SPA/challenge page to settle |
@@ -54,6 +55,25 @@ Active sections read by `loadConfig()`:
 
 > **Important difference between `npm run dev`/`npm start` and `wmadapter-v2 serve`:**
 > `loadConfig()` always reads bind host/port from `HOST` and `PORT` (defaulting to `0.0.0.0:3000`), ignoring `server.host` and `server.port` inside `config.yaml`. When you launch via `wmadapter-v2 serve` (or `npm run start:product` / `npm run start:test`), `bin/wmadapter.mjs` parses `server.host` and `server.port` from `config.yaml` (or `config.test.yaml`) and passes them to the server process as `HOST` and `PORT`.
+
+### Process-wide Egress Proxy
+
+`WMADAPTER_PROXY_URL` points every outbound connection at one proxy without
+touching each provider: the API client (undici `ProxyAgent`, HTTP/HTTPS proxies
+only) and Playwright/Chromium launches (HTTP, HTTPS or SOCKS5) use it when that
+provider has no proxy configured. An explicitly configured per-provider proxy
+always wins, so dashboard proxies stay optional overrides.
+
+- `NO_PROXY` (or `no_proxy`) is honoured for the env proxy only: comma-separated
+  `host`, `.domain`, `host:port` or `*` entries skip it. An explicit provider
+  proxy ignores `NO_PROXY`.
+- To change it, edit the container's `WMADAPTER_PROXY_URL` and recreate the
+  container. To disable it, unset the variable (`docker run` without `-e`, or
+  `WMADAPTER_PROXY_URL=` in `.env` / compose) and recreate. Leaving the
+  conventional `HTTP_PROXY` variables set keeps the fallback active.
+- Credentials can be embedded in the URL (`http://user:pass@host:port`); they
+  are never logged. Prefer the provider proxy form when you need per-provider
+  credentials.
 
 ## Docker Sign-In Notes
 
