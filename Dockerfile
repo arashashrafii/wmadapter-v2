@@ -34,8 +34,11 @@ RUN npm run build && \
 
 EXPOSE 3000
 
+# Probe the port the process actually listens on: the deployment may override
+# PORT (host networking / a different published port), so a hardcoded 3000
+# reported the container unhealthy while /health answered on the real port.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-  CMD node -e "fetch('http://127.0.0.1:3000/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
+  CMD node -e "fetch('http://127.0.0.1:'+(process.env.PORT||3000)+'/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
 
 # Run under a manually started Xvfb so non-headless anti-bot Chromium windows
 # work on a headless Linux VPS. (The xvfb-run wrapper script never spawned the

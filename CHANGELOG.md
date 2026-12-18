@@ -31,6 +31,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Qwen Login and chat now share one independently launched Chromium, reached over CDP. It runs headed (on Xvfb when there is no display) and stays running after the sign-in panel closes.
 
 ### Fixed
+- The Docker image's `HEALTHCHECK` probes the effective `PORT` instead of a
+  hardcoded 3000, so a container deployed with a different port (for example
+  `PORT=11555` under host networking) is reported healthy again (#65).
 - Saved web-provider sessions now restore origin `localStorage` for AI Studio and
   Z.ai (DeepSeek keeps its canonical `userToken` envelope import), so a saved
   session can be reused after a container restart or profile recreation instead
