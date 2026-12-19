@@ -24,6 +24,10 @@ Authorization: Bearer <YOUR_WMADAPTER_GATEWAY_KEY>
 | `Idempotency-Key` / `X-WMAdapter-Request-Key` | Any unique string | Deduplicates retries safely (`409` on payload mismatch). |
 | `X-WMAdapter-Simulate-Challenge` | `true` | Forces a mid-stream Captcha pause to test `/challenge/:token` SSE Stream-Hold recovery. |
 
+If a chat stream disconnects while waiting for human verification, resend the
+same streaming request with the same idempotency key. The server replays the
+pending verification link on the new stream.
+
 ---
 
 ## 2. Virtual Auto Models & Recommended Targets

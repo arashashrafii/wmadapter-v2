@@ -1,5 +1,5 @@
 # WMAdapter v2 — Linux VPS Container (Node 22 + Playwright Chromium + Xvfb)
-# The base image version must match the `playwright` version in package.json
+# The base image version must match the `playwright` version in package-lock.json
 # so the bundled Chromium (revision + protocol) is the one the driver expects.
 # (Issue #56: this image previously pinned v1.52.0 / Chromium 136 while the
 # app installed playwright ^1.66, which expects its bundled Chromium 160.)
@@ -16,14 +16,10 @@ ENV NODE_ENV=production \
 # Chromium from PLAYWRIGHT_BROWSERS_PATH (/ms-playwright), keeping the browser
 # binary and the driver in lock-step across upgrades.
 
-# Install application dependencies (pure JS/TS — zero native C++ addons).
-# Playwright is a devDependency of this repo (`playwright` in package.json),
-# so with NODE_ENV=production (set above) a plain `npm install` leaves the
-# image without the package, silently dropping driver
-# auto-detection to the simulated driver. Install including devDeps in a
-# development NODE_ENV for this layer only; the runtime ENV stays production.
-COPY package.json ./
-RUN NODE_ENV=development npm install --no-audit --no-fund --include=dev
+# Use the locked dependencies to keep Playwright aligned with the base image.
+# Include devDependencies because Playwright is required at runtime.
+COPY package.json package-lock.json ./
+RUN npm ci --no-audit --no-fund --include=dev
 
 COPY tsconfig.json tsconfig.client.json index.html vite.config.mts server.ts ./
 COPY src ./src

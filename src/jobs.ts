@@ -5,6 +5,11 @@ export class JobIdempotencyConflict extends Error {
   }
 }
 
+interface ChallengeNotice {
+  providerName: string;
+  challengeUrl: string;
+}
+
 export class InferenceJob<T = unknown> {
   readonly jobId: string;
   readonly model: string;
@@ -15,12 +20,30 @@ export class InferenceJob<T = unknown> {
   done = false;
   updatedAt: number;
   private promise: Promise<T>;
+  private challengeNotice?: ChallengeNotice;
+  private readonly challengeListeners = new Set<(notice: ChallengeNotice) => void>();
+
+  publishChallengeNotice(notice: ChallengeNotice): void {
+    this.challengeNotice = notice;
+    for (const listener of this.challengeListeners) listener(notice);
+  }
+
+  clearChallengeNotice(): void {
+    this.challengeNotice = undefined;
+  }
+
+  subscribeToChallengeNotices(listener: (notice: ChallengeNotice) => void): () => void {
+    if (this.done) return () => {};
+    this.challengeListeners.add(listener);
+    if (this.challengeNotice) listener(this.challengeNotice);
+    return () => { this.challengeListeners.delete(listener); };
+  }
 
   constructor(
     jobId: string,
     model: string,
     fingerprint: string,
-    factory: () => Promise<T>,
+    factory: (job: InferenceJob<T>) => Promise<T>,
   ) {
     this.jobId = jobId;
     this.model = model;
@@ -36,15 +59,17 @@ export class InferenceJob<T = unknown> {
     return "in_progress";
   }
 
-  private async run(factory: () => Promise<T>): Promise<T> {
+  private async run(factory: (job: InferenceJob<T>) => Promise<T>): Promise<T> {
     try {
-      const value = await factory();
+      const value = await factory(this);
       this.result = value;
       return value;
     } catch (err) {
       this.error = err;
       throw err;
     } finally {
+      this.clearChallengeNotice();
+      this.challengeListeners.clear();
       this.done = true;
       this.updatedAt = Date.now() / 1000;
     }
@@ -82,7 +107,7 @@ export class InferenceJobStore {
     jobId: string,
     model: string,
     fingerprint: string,
-    factory: () => Promise<T>,
+    factory: (job: InferenceJob<T>) => Promise<T>,
     idempotencyKey?: string | null,
   ): { job: InferenceJob<T>; created: boolean } {
     this.purge();
