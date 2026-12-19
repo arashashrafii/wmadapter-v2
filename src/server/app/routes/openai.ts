@@ -133,12 +133,6 @@ export function registerOpenAIRoutes(app: Express, ctx: AppContext): void {
       choices: [{ index: 0, delta, finish_reason: finish }],
     });
 
-    let streamReadyForLiveWrites = false;
-    const bufferedChallengeNotices: Array<{
-      providerName: string;
-      challengeUrl: string;
-    }> = [];
-
     const emitChallengeNoticeToSse = (info: { providerName: string; challengeUrl: string }) => {
       const notice = `[WMAdapter] Human verification needed on ${info.providerName}. Open link to verify and auto-resume: ${info.challengeUrl}`;
       res.write(sse(makeChunk({ reasoning_content: `${notice}\n` })));
@@ -153,7 +147,7 @@ export function registerOpenAIRoutes(app: Express, ctx: AppContext): void {
         requestId,
         model,
         requestFingerprint({ ...payload, model }),
-        async () => {
+        async (currentJob) => {
           if (titleReq) {
             return {
               jobId: requestId,
@@ -184,15 +178,8 @@ export function registerOpenAIRoutes(app: Express, ctx: AppContext): void {
             taskHeader,
             requestOriginUrl,
             simulateChallenge,
-            onChallengeLink: payload.stream
-              ? (info) => {
-                  if (streamReadyForLiveWrites && !res.writableEnded) {
-                    emitChallengeNoticeToSse(info);
-                  } else {
-                    bufferedChallengeNotices.push(info);
-                  }
-                }
-              : undefined,
+            onChallengeLink: payload.stream ? (info) => currentJob.publishChallengeNotice(info) : undefined,
+            onChallengeSettled: () => currentJob.clearChallengeNotice(),
           });
           if (structuredOutput) {
             // Web turns already had their single bounded repair inside the
@@ -245,11 +232,7 @@ export function registerOpenAIRoutes(app: Express, ctx: AppContext): void {
       res.setHeader("X-Accel-Buffering", "no");
 
       res.write(sse(makeChunk({ role: "assistant", content: "" })));
-      streamReadyForLiveWrites = true;
-      while (bufferedChallengeNotices.length > 0) {
-        const info = bufferedChallengeNotices.shift()!;
-        emitChallengeNoticeToSse(info);
-      }
+      const unsubscribe = job.subscribeToChallengeNotices(emitChallengeNoticeToSse);
 
       const hbMs = Math.max(1, store.get().settings.streamHeartbeatSeconds) * 1000;
       const watchdogMs = Math.max(10, store.get().settings.streamWatchdogSeconds || 900) * 1000;
@@ -272,11 +255,17 @@ export function registerOpenAIRoutes(app: Express, ctx: AppContext): void {
         }, watchdogMs);
       });
 
-      try {
-        const exec = await Promise.race([job.wait(), watchdogPromise]);
+      const cleanup = () => {
+        unsubscribe();
         clearInterval(heartbeat);
         clearInterval(sseCommentKeepalive);
         if (watchdogTimer) clearTimeout(watchdogTimer);
+      };
+      res.once("close", cleanup);
+
+      try {
+        const exec = await Promise.race([job.wait(), watchdogPromise]);
+        if (res.destroyed) return;
         const hasToolCalls = Boolean(exec.result.tool_calls && exec.result.tool_calls.length > 0);
         const delta = hasToolCalls
           ? {
@@ -299,9 +288,7 @@ export function registerOpenAIRoutes(app: Express, ctx: AppContext): void {
           );
         }
       } catch (err) {
-        clearInterval(heartbeat);
-        clearInterval(sseCommentKeepalive);
-        if (watchdogTimer) clearTimeout(watchdogTimer);
+        if (res.destroyed) return;
         res.write(
           sse(
             errorEnvelope(
@@ -311,6 +298,9 @@ export function registerOpenAIRoutes(app: Express, ctx: AppContext): void {
             ),
           ),
         );
+      } finally {
+        cleanup();
+        res.off("close", cleanup);
       }
       res.write(sse("[DONE]"));
       res.end();

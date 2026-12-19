@@ -130,7 +130,11 @@ export function removeStaleSingletonLock(profileDir: string): boolean {
   }
   if (!stale) return false;
   for (const name of ["SingletonLock", "SingletonSocket", "SingletonCookie"]) {
-    fs.rmSync(path.join(profileDir, name), { force: true });
+    try {
+      fs.unlinkSync(path.join(profileDir, name));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
   }
   console.error(
     `Removed stale Chromium SingletonLock in ${profileDir} (lock holder ${target} is not a live local process).`,

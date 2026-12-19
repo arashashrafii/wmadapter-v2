@@ -31,6 +31,8 @@ WMAdapter v2 combines three configuration layers:
 | `WMADAPTER_PAGE_SETTLE_MS` | `25000` | Max milliseconds to wait for a web provider SPA/challenge page to settle |
 | `WMADAPTER_PROVIDER_TIMEOUT_MS` | `180000` | Max milliseconds to wait for a web provider response |
 | `WMADAPTER_SESSION_IDLE_MS` | `300000` | Idle timeout (ms) before closing a warm Chromium session |
+| `WMADAPTER_MAX_CONVERSATION_TABS` | `8` | Maximum conversation tabs per browser profile, excluding its base page. Opening another tab closes the least recently used conversation tab. |
+| `WMADAPTER_CONVERSATION_TAB_IDLE_MS` | Value of `WMADAPTER_SESSION_IDLE_MS` | Idle timeout (ms) per conversation tab, measured after its turn finishes. Expired or evicted tabs reopen on the next turn. |
 | `WMADAPTER_OPENCODE_CONTEXT_BUDGET_CHARS` | `48000` | Default context budget (chars) for OpenCode clients |
 | `WMADAPTER_WEB_CONTEXT_BUDGET_CHARS` | `12000` | Default context budget (chars) for web turns |
 
