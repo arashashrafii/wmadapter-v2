@@ -182,6 +182,39 @@ own; per-provider dashboard proxies still override it (they remain optional).
 container to go back to direct egress. The port (`2080` here) is only an
 assumption: use whatever your local proxy listens on.
 
+### When one provider is blocked through the proxy (e.g. DeepSeek)
+
+A proxy exit can be rejected by a provider's edge even though the rest of the
+internet works through it. DeepSeek's CloudFront answers a blocked exit with
+`403 ERROR - The request could not be satisfied` / `Request blocked`, while the
+same host's direct egress gets through. Exclude just that provider's domains
+instead of dropping the proxy for everything:
+
+```bash
+WMADAPTER_PROXY_URL=http://127.0.0.1:2080
+WMADAPTER_NO_PROXY=deepseek.com,api.deepseek.com
+```
+
+Depending on your compose file the variable is wired as `NO_PROXY` (or
+`no_proxy`); both spellings are read. Entries are the usual comma-separated
+`host`, `.domain`, `host:port` or `*` forms, and they apply to **both** the API
+client and the sign-in browser:
+
+- The browser launch for a provider whose `loginUrl` host matches skips the env
+  proxy entirely; other providers keep using it.
+- When the proxy is still used, the list is forwarded to Chromium as
+  `--proxy-bypass-list`, so requests to the listed hosts go direct inside the
+  same browser session (e.g. `chat.deepseek.com` direct while the rest of the
+  page's traffic uses the proxy).
+- A per-provider proxy configured in the dashboard always wins and ignores
+  `NO_PROXY`.
+
+Only do this when the host's direct route to that provider actually works
+(test with `curl --noproxy '*' -I https://chat.deepseek.com/`: `202`/`200` is
+fine, `403` means the direct IP is blocked too and you need a different egress
+instead). DeepSeek sign-in also depends on an egress IP DeepSeek accepts, so a
+residential/VPN exit is the alternative when both routes are blocked.
+
 ### Why `network_mode: host` is required
 
 A proxy bound to `127.0.0.1` on the host is not reachable from a bridged
