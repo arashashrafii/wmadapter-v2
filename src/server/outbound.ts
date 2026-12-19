@@ -141,6 +141,46 @@ export function effectiveProxy(config: StoredProxyConfig | null | undefined): St
   return config?.enabled && config.url.trim() ? config : fallbackProxy();
 }
 
+/**
+ * Proxy for a browser session that navigates `targetUrl`: the provider proxy if
+ * configured, else the env proxy unless `NO_PROXY` covers that URL (same rule
+ * as `defaultOutboundClient.fetch`). An explicit provider proxy ignores
+ * `NO_PROXY`, so a per-provider route is never silently dropped.
+ */
+export function browserProxyFor(
+  config: StoredProxyConfig | null | undefined,
+  targetUrl: string,
+): StoredProxyConfig | null {
+  if (config?.enabled && config.url.trim()) return config;
+  const env = fallbackProxy();
+  return env && !noProxyMatches(targetUrl) ? env : null;
+}
+
+/**
+ * `NO_PROXY` entries expressed in Chromium's `--proxy-bypass-list` grammar
+ * (semicolon-separated; a leading dot matches the domain and its subdomains).
+ * Loopback and `localhost` are already bypassed by Chromium unless a rule
+ * explicitly re-enables them, so they are dropped here. `*` is not expressible
+ * as a bypass list and is handled by the caller (no proxy at all).
+ */
+export function chromiumProxyBypass(
+  noProxy = process.env.NO_PROXY ?? process.env.no_proxy ?? "",
+): string[] {
+  const rules: string[] = [];
+  for (const raw of noProxy.split(",")) {
+    const entry = raw.trim().toLowerCase();
+    if (!entry || entry === "*") continue;
+    // Chromium bypass entries are host patterns: a port suffix is meaningless.
+    const host = entry.replace(/^\./, "").replace(/:\d+$/, "");
+    if (!host) continue;
+    const loopback = host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "[::1]";
+    if (loopback) continue;
+    const rule = `.${host}`;
+    if (!rules.includes(rule)) rules.push(rule);
+  }
+  return rules;
+}
+
 function getAgent(endpoint: string): Dispatcher {
   const cached = agents.get(endpoint);
   if (cached) return cached;

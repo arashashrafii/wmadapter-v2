@@ -44,7 +44,7 @@ import {
   systemRandom,
 } from "./browser/humanize";
 import { decryptSecret } from "./crypto";
-import { effectiveProxy, parseProxyUrl } from "./outbound";
+import { browserProxyFor, chromiumProxyBypass, parseProxyUrl } from "./outbound";
 import { normalizeDeepSeekUserToken } from "./deepseekToken";
 import {
   AI_STUDIO_WEB_PLAYGROUND_MODELS,
@@ -732,9 +732,13 @@ export class PlaywrightDriver implements BrowserDriver {
         executablePath?(): string;
       };
     };
-    const proxyConfig = effectiveProxy(cfg.proxy);
+    // NO_PROXY applies to the env proxy only (an explicit provider proxy wins),
+    // so a host that cannot reach a provider through the proxy can be excluded
+    // for that provider alone while every other host keeps the proxy.
+    const proxyConfig = browserProxyFor(cfg.proxy, cfg.loginUrl);
     const proxy = proxyConfig?.url.trim() ?? "";
     const proxyUrl = proxy ? parseProxyUrl(proxy, { browserOnly: true }) : null;
+    const proxyBypass = proxy ? chromiumProxyBypass() : [];
     // Chromium over CDP can be told the proxy server but not its credentials.
     const proxyNeedsCredentials = Boolean(
       proxyUrl &&
@@ -770,6 +774,7 @@ export class PlaywrightDriver implements BrowserDriver {
       proxyServer: proxyUrl
         ? `${proxyUrl.protocol === "socks5h:" ? "socks5:" : proxyUrl.protocol}//${proxyUrl.host}`
         : undefined,
+      proxyBypass,
       connect: (endpoint) => chromium.connectOverCDP!(endpoint),
     });
   }
@@ -809,8 +814,9 @@ export class PlaywrightDriver implements BrowserDriver {
     const executablePath = process.env.WMADAPTER_BROWSER_EXECUTABLE?.trim();
     if (executablePath) opts.executablePath = executablePath;
     // Per-provider proxy wins; otherwise fall back to the process-wide env proxy
-    // (e.g. HTTP_PROXY pointing the whole container at a host proxy).
-    const proxyConfig = effectiveProxy(cfg.proxy);
+    // (e.g. HTTP_PROXY pointing the whole container at a host proxy), which
+    // NO_PROXY can exclude for this provider's host.
+    const proxyConfig = browserProxyFor(cfg.proxy, cfg.loginUrl);
     if (proxyConfig) {
       const url = parseProxyUrl(proxyConfig.url, { browserOnly: true });
       const scheme = url.protocol === "socks5h:" ? "socks5:" : url.protocol;
@@ -820,6 +826,10 @@ export class PlaywrightDriver implements BrowserDriver {
       const embedded = url.password ? decodeURIComponent(url.password) : "";
       const pass = embedded || decryptSecret(proxyConfig.encryptedPassword);
       if (pass) proxyCfg.password = pass;
+      // Chromium matches this itself; Playwright forwards it as
+      // --proxy-bypass-list. Only the env proxy is affected (see above).
+      const bypass = chromiumProxyBypass();
+      if (bypass.length) proxyCfg.bypass = bypass.join(",");
       opts.proxy = proxyCfg;
     }
     return opts;
@@ -2275,6 +2285,7 @@ export class PlaywrightDriver implements BrowserDriver {
         goto: (url: string, opts?: Record<string, unknown>) => Promise<{ status(): number } | null>;
         url: () => string;
         title: () => Promise<string>;
+        evaluate: <T>(fn: () => T) => Promise<T>;
         mouse: {
           click: (x: number, y: number) => Promise<void>;
           wheel: (dx: number, dy: number) => Promise<void>;
@@ -2335,7 +2346,25 @@ export class PlaywrightDriver implements BrowserDriver {
           ? null
           : await page.goto(cfg.loginUrl, { waitUntil: "domcontentloaded", timeout: 25_000 });
         const status = response?.status();
-        if (status && status >= 400) initialNavigationMessage = `Provider page returned HTTP ${status}.`;
+        const signInUrl = cfg.loginUrl;
+        if (status && status >= 400) {
+          initialNavigationMessage =
+            status === 403
+              ? `The provider edge refused this network with HTTP 403 (CloudFront/WAF "Request blocked"). The egress IP is blocked, not your account: set NO_PROXY for ${new URL(signInUrl).hostname} if direct access works, use a different proxy or VPN exit, or open the provider page in the preview once it loads.`
+              : `Provider page returned HTTP ${status}.`;
+        } else {
+          // CloudFront serves the block page with a 200/403 body, so the status
+          // alone would report success; read the text the owner would see.
+          const edgeBlocked = await page
+            .evaluate(() => {
+              const body = (document.body?.innerText || "").toLowerCase();
+              return body.includes("request blocked") || body.includes("could not be satisfied");
+            })
+            .catch(() => false);
+          if (edgeBlocked) {
+            initialNavigationMessage = `The provider edge blocked this network (CloudFront/WAF "Request blocked"), so the page in the preview is not the sign-in form. The egress IP is the problem, not your account: set NO_PROXY for ${new URL(signInUrl).hostname} if direct access works, or use a different proxy/VPN exit.`;
+          }
+        }
       } catch {
         initialNavigationMessage =
           "The provider page could not finish loading. Check the connection and try Go again.";

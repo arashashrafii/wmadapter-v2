@@ -66,7 +66,13 @@ always wins, so dashboard proxies stay optional overrides.
 
 - `NO_PROXY` (or `no_proxy`) is honoured for the env proxy only: comma-separated
   `host`, `.domain`, `host:port` or `*` entries skip it. An explicit provider
-  proxy ignores `NO_PROXY`.
+  proxy ignores `NO_PROXY`. It applies to both the API client and browser
+  launches: a provider whose `loginUrl` host matches gets a direct browser, and
+  a proxied browser is started with the matching Chromium
+  `--proxy-bypass-list`. Use it when a proxy exit is blocked by one provider
+  (e.g. DeepSeek's CloudFront `403`) while the rest of the traffic needs the
+  proxy; see
+  [vps-deployment.md](vps-deployment.md#when-one-provider-is-blocked-through-the-proxy-eg-deepseek).
 - To change it, edit the container's `WMADAPTER_PROXY_URL` and recreate the
   container. To disable it, unset the variable (`docker run` without `-e`, or
   `WMADAPTER_PROXY_URL=` in `.env` / compose) and recreate. Leaving the

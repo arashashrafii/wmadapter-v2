@@ -14,6 +14,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   when a provider has no proxy of its own: both API calls and Playwright/Chromium
   launches. Per-provider dashboard proxies still win, so a container can use a
   host proxy without configuring each provider (#60).
+- `NO_PROXY` now also applies to browser launches, not only the API client: a
+  provider whose sign-in host is excluded gets a direct browser, and a proxied
+  browser receives the list as Chromium's `--proxy-bypass-list`. This lets one
+  provider (e.g. DeepSeek, whose CloudFront edge rejects some proxy exits with
+  `403 Request blocked`) go direct while every other provider keeps the proxy
+  (#67).
 
 ### Changed
 
