@@ -32,7 +32,7 @@ if ! command -v node >/dev/null || ! command -v npm >/dev/null; then
 fi
 
 if ! node -e 'const [major, minor] = process.versions.node.split(".").map(Number); process.exit(major === 20 && minor >= 19 || major === 22 && minor >= 12 || major > 22 ? 0 : 1)'; then
-  printf 'Use Node.js 20.19+ on the 20.x line, or Node.js 22.12+.\n' >&2
+  printf 'Use Node.js 26 or later.\n' >&2
   exit 1
 fi
 

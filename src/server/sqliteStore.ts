@@ -19,7 +19,8 @@ import {
  * - concurrent readers (backup export, `sqlite3` shell) never see a half write;
  * - a revision counter for change detection and future incremental tables.
  *
- * `node:sqlite` ships with Node 22.5+/24, so no native build step is required.
+ * `node:sqlite` ships with the supported Node.js 26 runtime, so no native build
+ * step is required.
  * On older runtimes the factory falls back to the JSON store (now fsynced).
  */
 

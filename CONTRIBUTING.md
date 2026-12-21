@@ -18,7 +18,7 @@ npm run build
 npm run start:test        # http://127.0.0.1:11556, isolated .test-state/
 ```
 
-Requirements: Node 20.19+ / 22.12+ / 24. Real browser sessions need Chrome;
+Requirements: Node.js 26+. Real browser sessions need Chrome;
 without it the gateway runs the simulated driver and everything except live
 turns still works.
 
