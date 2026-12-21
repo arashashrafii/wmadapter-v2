@@ -14,6 +14,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   when a provider has no proxy of its own: both API calls and Playwright/Chromium
   launches. Per-provider dashboard proxies still win, so a container can use a
   host proxy without configuring each provider (#60).
+- `NO_PROXY` now also applies to browser launches, not only the API client: a
+  provider whose sign-in host is excluded gets a direct browser, and a proxied
+  browser receives the list as Chromium's `--proxy-bypass-list`. This lets one
+  provider (e.g. DeepSeek, whose CloudFront edge rejects some proxy exits with
+  `403 Request blocked`) go direct while every other provider keeps the proxy
+  (#67).
 
 ### Changed
 
@@ -31,6 +37,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Qwen Login and chat now share one independently launched Chromium, reached over CDP. It runs headed (on Xvfb when there is no display) and stays running after the sign-in panel closes.
 
 ### Fixed
+
+- Bound the number of open conversation tabs per Chromium profile and close
+  idle tabs independently while other conversations are active.
+
+- Remove dangling Chromium profile-lock symlinks during stale-lock recovery
+  while preserving locks held by live local processes.
+
+- Reconnecting to an in-progress chat stream with the same idempotency key
+  replays the pending human verification link.
+
+- Docker installs dependencies from `package-lock.json` with `npm ci`, keeping
+  Playwright aligned with the Chromium bundled in the base image.
+- The Docker image's `HEALTHCHECK` probes the effective `PORT` instead of a
+  hardcoded 3000, so a container deployed with a different port (for example
+  `PORT=11555` under host networking) is reported healthy again (#65).
 - Saved web-provider sessions now restore origin `localStorage` for AI Studio and
   Z.ai (DeepSeek keeps its canonical `userToken` envelope import), so a saved
   session can be reused after a container restart or profile recreation instead

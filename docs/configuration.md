@@ -31,6 +31,8 @@ WMAdapter v2 combines three configuration layers:
 | `WMADAPTER_PAGE_SETTLE_MS` | `25000` | Max milliseconds to wait for a web provider SPA/challenge page to settle |
 | `WMADAPTER_PROVIDER_TIMEOUT_MS` | `180000` | Max milliseconds to wait for a web provider response |
 | `WMADAPTER_SESSION_IDLE_MS` | `300000` | Idle timeout (ms) before closing a warm Chromium session |
+| `WMADAPTER_MAX_CONVERSATION_TABS` | `8` | Maximum conversation tabs per browser profile, excluding its base page. Opening another tab closes the least recently used conversation tab. |
+| `WMADAPTER_CONVERSATION_TAB_IDLE_MS` | Value of `WMADAPTER_SESSION_IDLE_MS` | Idle timeout (ms) per conversation tab, measured after its turn finishes. Expired or evicted tabs reopen on the next turn. |
 | `WMADAPTER_OPENCODE_CONTEXT_BUDGET_CHARS` | `48000` | Default context budget (chars) for OpenCode clients |
 | `WMADAPTER_WEB_CONTEXT_BUDGET_CHARS` | `12000` | Default context budget (chars) for web turns |
 
@@ -66,7 +68,13 @@ always wins, so dashboard proxies stay optional overrides.
 
 - `NO_PROXY` (or `no_proxy`) is honoured for the env proxy only: comma-separated
   `host`, `.domain`, `host:port` or `*` entries skip it. An explicit provider
-  proxy ignores `NO_PROXY`.
+  proxy ignores `NO_PROXY`. It applies to both the API client and browser
+  launches: a provider whose `loginUrl` host matches gets a direct browser, and
+  a proxied browser is started with the matching Chromium
+  `--proxy-bypass-list`. Use it when a proxy exit is blocked by one provider
+  (e.g. DeepSeek's CloudFront `403`) while the rest of the traffic needs the
+  proxy; see
+  [vps-deployment.md](vps-deployment.md#when-one-provider-is-blocked-through-the-proxy-eg-deepseek).
 - To change it, edit the container's `WMADAPTER_PROXY_URL` and recreate the
   container. To disable it, unset the variable (`docker run` without `-e`, or
   `WMADAPTER_PROXY_URL=` in `.env` / compose) and recreate. Leaving the

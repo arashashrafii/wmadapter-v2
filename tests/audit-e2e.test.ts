@@ -486,7 +486,7 @@ test("WMAdapter v2 full end-to-end audit suite", { timeout: 60_000 }, async (t) 
     assert.equal(completed, true);
   });
 
-  await t.test("6. Simulated Captcha Stream-Hold -> /challenge/:token -> Auto-Resume", async () => {
+  await t.test("6. Reconnect to a held SSE stream and verify using the replayed link", async () => {
     const curStg = await fetch(`${baseUrl}/admin/settings`, { headers: adminHeaders() }).then(
       (r) => r.json() as Promise<{ settings: Record<string, unknown> }>,
     );
@@ -503,52 +503,70 @@ test("WMAdapter v2 full end-to-end audit suite", { timeout: 60_000 }, async (t) 
       }),
     });
 
-    const streamRes = await fetch(`${baseUrl}/v1/chat/completions`, {
+    const request = {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
         Authorization: `Bearer ${gatewayKey}`,
         "X-WMAdapter-Simulate-Challenge": "true",
+        "Idempotency-Key": "challenge-reconnect",
       },
       body: JSON.stringify({
         model: "deepseek-chat",
         messages: [{ role: "user", content: "Hold stream test" }],
         stream: true,
       }),
-    });
-    assert.equal(streamRes.status, 200);
-    const reader = streamRes.body!.getReader();
-    const decoder = new TextDecoder();
-    let fullSse = "";
-    let verifiedChallenge = false;
+    };
+    const endpoint = `${baseUrl}/v1/chat/completions`;
+    const initial = new AbortController();
+    const first = await fetch(endpoint, { ...request, signal: initial.signal });
+    assert.equal(first.status, 200);
 
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      fullSse += decoder.decode(value, { stream: true });
-      if (!verifiedChallenge) {
-        const match = fullSse.match(/\/challenge\/([A-Za-z0-9._-]+)/);
+    async function readChallenge(reader: ReadableStreamDefaultReader<string>): Promise<string> {
+      let sse = "";
+      while (true) {
+        const { value, done } = await reader.read();
+        assert.equal(done, false, "expected a challenge link before the stream ended");
+        sse += value;
+        const match = sse.match(/\/challenge\/([A-Za-z0-9._-]+)/);
         if (match) {
-          verifiedChallenge = true;
-          const token = match[1];
-          const infoRes = await fetch(`${baseUrl}/api/challenge/${encodeURIComponent(token)}`);
-          assert.equal(infoRes.status, 200);
-          const verifyRes = await fetch(`${baseUrl}/api/challenge/${encodeURIComponent(token)}/verify`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({}),
-          });
-          assert.equal(verifyRes.status, 200);
+          assert.ok(sse.includes("reasoning_content"));
+          return match[1];
         }
       }
     }
 
-    assert.equal(verifiedChallenge, true, "SSE stream should emit one-time /challenge/:token link");
-    assert.ok(
-      fullSse.includes("reasoning_content"),
-      "Challenge link notice should appear in reasoning_content",
-    );
-    assert.ok(fullSse.includes("data: [DONE]"), "Held SSE stream should resume and finish with [DONE]");
+    let originalToken: string;
+    try {
+      originalToken = await readChallenge(first.body!.pipeThrough(new TextDecoderStream()).getReader());
+    } finally {
+      initial.abort();
+    }
+
+    const retry = await fetch(endpoint, { ...request, signal: AbortSignal.timeout(10_000) });
+    assert.equal(retry.status, 200);
+    const reader = retry.body!.pipeThrough(new TextDecoderStream()).getReader();
+    try {
+      const replayedToken = await readChallenge(reader);
+      assert.equal(replayedToken, originalToken, "the same pending challenge must be replayed");
+      const verifyRes = await fetch(`${baseUrl}/api/challenge/${encodeURIComponent(replayedToken)}/verify`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      assert.equal(verifyRes.status, 200);
+
+      let remainingSse = "";
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        remainingSse += value;
+      }
+      assert.doesNotMatch(remainingSse, /"error":/);
+      assert.ok(remainingSse.includes("data: [DONE]"));
+    } finally {
+      await reader.cancel();
+    }
   });
 
   await t.test("Qwen Test chat issues a verification link and resumes the same stream", async () => {

@@ -25,6 +25,8 @@ export interface ExternalChromeOptions {
   headless: boolean;
   viewport: { width: number; height: number };
   proxyServer?: string;
+  /** Hosts that must skip `proxyServer` (Chromium `--proxy-bypass-list` rules). */
+  proxyBypass?: string[];
   connect(endpoint: string): Promise<CdpBrowser>;
 }
 
@@ -128,7 +130,11 @@ export function removeStaleSingletonLock(profileDir: string): boolean {
   }
   if (!stale) return false;
   for (const name of ["SingletonLock", "SingletonSocket", "SingletonCookie"]) {
-    fs.rmSync(path.join(profileDir, name), { force: true });
+    try {
+      fs.unlinkSync(path.join(profileDir, name));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
   }
   console.error(
     `Removed stale Chromium SingletonLock in ${profileDir} (lock holder ${target} is not a live local process).`,
@@ -207,6 +213,11 @@ async function start(options: ExternalChromeOptions): Promise<RunningChrome> {
       ...WEBGL_FALLBACK_ARGS,
       `--window-size=${options.viewport.width},${options.viewport.height}`,
       ...(options.proxyServer ? [`--proxy-server=${options.proxyServer}`] : []),
+      // Chromium only accepts a bypass list together with a proxy; never pass
+      // one otherwise (it would silently do nothing or confuse a later launch).
+      ...(options.proxyServer && options.proxyBypass?.length
+        ? [`--proxy-bypass-list=${options.proxyBypass.join(";")}`]
+        : []),
       ...(options.headless ? ["--headless=new"] : []),
       "about:blank",
     ],

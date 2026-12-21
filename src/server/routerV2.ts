@@ -554,6 +554,7 @@ export class SmartGatewayRouter {
       state: ManualVerificationState;
       challengeType: string;
     }) => void;
+    onChallengeSettled?: () => void;
     onStreamDelta?: (delta: { content?: string; tool_calls?: unknown[] }) => void;
     onHeartbeat?: () => void;
   }): Promise<RoutedExecutionResult> {
@@ -1247,7 +1248,7 @@ export class SmartGatewayRouter {
           const holdOutcome = await this.challengeLinks.waitForResolution(
             session.jti,
             data.settings.challengeHoldTimeoutSeconds * 1000,
-          );
+          ).finally(() => params.onChallengeSettled?.());
 
           if (holdOutcome === "resolved" && this.challengeLinks.claimManualVerificationResume(session.jti)) {
             this.resilience.resumeProvider(webCfg.id);

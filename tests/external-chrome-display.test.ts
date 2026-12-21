@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:net";
-import { chmod, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, rm, symlink, unlink, writeFile } from "node:fs/promises";
 import { lstatSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { once } from "node:events";
@@ -123,21 +123,18 @@ test(
       }
     };
     const plantLock = async (target: string) => {
-      await rm(join(dir, "SingletonLock"), { force: true });
       await symlink(target, join(dir, "SingletonLock"));
-      await writeFile(join(dir, "SingletonSocket"), "");
-      await writeFile(join(dir, "SingletonCookie"), "");
+      await symlink("missing-socket", join(dir, "SingletonSocket"));
+      await symlink("missing-cookie", join(dir, "SingletonCookie"));
     };
 
     // Lock written by a previous container incarnation (different hostname):
     // Chromium refuses to relaunch with "in use ... on another computer".
-    await plantLock("f10d67e8198d-626");
-    if (hostname() !== "f10d67e8198d") {
-      assert.equal(removeStaleSingletonLock(dir), true);
-      assert.equal(exists("SingletonLock"), false);
-      assert.equal(exists("SingletonSocket"), false);
-      assert.equal(exists("SingletonCookie"), false);
-    }
+    await plantLock(`${hostname()}-previous-container-626`);
+    assert.equal(removeStaleSingletonLock(dir), true);
+    assert.equal(exists("SingletonLock"), false);
+    assert.equal(exists("SingletonSocket"), false);
+    assert.equal(exists("SingletonCookie"), false);
 
     // Same host, pid of a process that has already exited: stale.
     const deadPid = spawnSync(process.execPath, ["-e", ""]).pid;
@@ -150,9 +147,11 @@ test(
     await plantLock(`${hostname()}-${process.pid}`);
     assert.equal(removeStaleSingletonLock(dir), false);
     assert.equal(exists("SingletonLock"), true);
+    assert.equal(exists("SingletonSocket"), true);
+    assert.equal(exists("SingletonCookie"), true);
 
     // No lock at all.
-    await rm(join(dir, "SingletonLock"), { force: true });
+    await unlink(join(dir, "SingletonLock"));
     assert.equal(removeStaleSingletonLock(dir), false);
   },
 );

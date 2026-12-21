@@ -44,7 +44,7 @@ import {
   systemRandom,
 } from "./browser/humanize";
 import { decryptSecret } from "./crypto";
-import { effectiveProxy, parseProxyUrl } from "./outbound";
+import { browserProxyFor, chromiumProxyBypass, parseProxyUrl } from "./outbound";
 import { normalizeDeepSeekUserToken } from "./deepseekToken";
 import {
   AI_STUDIO_WEB_PLAYGROUND_MODELS,
@@ -531,6 +531,7 @@ export class SimulatedBrowserDriver implements BrowserDriver {
  * HTTP/SOCKS5 proxies, CDP Page.screencast streaming, and challenge detection.
  */
 type SessionPage = PlaywrightLikePage & {
+  close(): Promise<void>;
   goto(url: string, options?: Record<string, unknown>): Promise<{ status(): number } | null>;
   isClosed?(): boolean;
   on?(event: "close", listener: () => void): void;
@@ -599,6 +600,38 @@ export class PlaywrightDriver implements BrowserDriver {
     }
   >();
 
+  private readonly tabIdleTimers = new WeakMap<SessionPage, NodeJS.Timeout>();
+  private readonly closingTabs = new WeakMap<SessionPage, Promise<void>>();
+
+  private stopTabIdleTimer(page: SessionPage): void {
+    clearTimeout(this.tabIdleTimers.get(page));
+    this.tabIdleTimers.delete(page);
+  }
+
+  private closeConversationTab(pages: Map<string, SessionPage>, id: string, page: SessionPage): Promise<void> {
+    const pending = this.closingTabs.get(page);
+    if (pending) return pending;
+    this.stopTabIdleTimer(page);
+    const closing = page.close().then(() => {
+      if (pages.get(id) === page) pages.delete(id);
+    }).finally(() => this.closingTabs.delete(page));
+    this.closingTabs.set(page, closing);
+    return closing;
+  }
+
+  private scheduleTabExpiry(pages: Map<string, SessionPage>, id: string, page: SessionPage): void {
+    this.stopTabIdleTimer(page);
+    const configured = Number(process.env.WMADAPTER_CONVERSATION_TAB_IDLE_MS);
+    const idleMs = Number.isSafeInteger(configured) && configured > 0 && configured <= 2_147_483_647
+      ? configured
+      : this.sessionIdleMs();
+    const timer = setTimeout(() => {
+      if (pages.get(id) === page) void this.closeConversationTab(pages, id, page).catch(() => {});
+    }, idleMs);
+    timer.unref();
+    this.tabIdleTimers.set(page, timer);
+  }
+
   private shutdownTask?: Promise<void>;
 
   private sessionIdleMs(): number {
@@ -630,6 +663,7 @@ export class PlaywrightDriver implements BrowserDriver {
     if (!session) return;
     this.sessions.delete(profileDir);
     if (session.idleTimer) clearTimeout(session.idleTimer);
+    for (const page of session.conversationPages.values()) this.stopTabIdleTimer(page);
     await session.context.close().catch(() => {});
   }
 
@@ -732,9 +766,13 @@ export class PlaywrightDriver implements BrowserDriver {
         executablePath?(): string;
       };
     };
-    const proxyConfig = effectiveProxy(cfg.proxy);
+    // NO_PROXY applies to the env proxy only (an explicit provider proxy wins),
+    // so a host that cannot reach a provider through the proxy can be excluded
+    // for that provider alone while every other host keeps the proxy.
+    const proxyConfig = browserProxyFor(cfg.proxy, cfg.loginUrl);
     const proxy = proxyConfig?.url.trim() ?? "";
     const proxyUrl = proxy ? parseProxyUrl(proxy, { browserOnly: true }) : null;
+    const proxyBypass = proxy ? chromiumProxyBypass() : [];
     // Chromium over CDP can be told the proxy server but not its credentials.
     const proxyNeedsCredentials = Boolean(
       proxyUrl &&
@@ -770,6 +808,7 @@ export class PlaywrightDriver implements BrowserDriver {
       proxyServer: proxyUrl
         ? `${proxyUrl.protocol === "socks5h:" ? "socks5:" : proxyUrl.protocol}//${proxyUrl.host}`
         : undefined,
+      proxyBypass,
       connect: (endpoint) => chromium.connectOverCDP!(endpoint),
     });
   }
@@ -809,8 +848,9 @@ export class PlaywrightDriver implements BrowserDriver {
     const executablePath = process.env.WMADAPTER_BROWSER_EXECUTABLE?.trim();
     if (executablePath) opts.executablePath = executablePath;
     // Per-provider proxy wins; otherwise fall back to the process-wide env proxy
-    // (e.g. HTTP_PROXY pointing the whole container at a host proxy).
-    const proxyConfig = effectiveProxy(cfg.proxy);
+    // (e.g. HTTP_PROXY pointing the whole container at a host proxy), which
+    // NO_PROXY can exclude for this provider's host.
+    const proxyConfig = browserProxyFor(cfg.proxy, cfg.loginUrl);
     if (proxyConfig) {
       const url = parseProxyUrl(proxyConfig.url, { browserOnly: true });
       const scheme = url.protocol === "socks5h:" ? "socks5:" : url.protocol;
@@ -820,6 +860,10 @@ export class PlaywrightDriver implements BrowserDriver {
       const embedded = url.password ? decodeURIComponent(url.password) : "";
       const pass = embedded || decryptSecret(proxyConfig.encryptedPassword);
       if (pass) proxyCfg.password = pass;
+      // Chromium matches this itself; Playwright forwards it as
+      // --proxy-bypass-list. Only the env proxy is affected (see above).
+      const bypass = chromiumProxyBypass();
+      if (bypass.length) proxyCfg.bypass = bypass.join(",");
       opts.proxy = proxyCfg;
     }
     return opts;
@@ -1947,9 +1991,16 @@ export class PlaywrightDriver implements BrowserDriver {
     };
     this.lastDomDrift = null;
     this.failedChallenge = null;
-    return this.queueProfileOperation(cfg.profileDir, () =>
-      this.runChatTurn(cfg, model, messages, structuredOutput, requireLive, keepTab, turnOptions),
-    );
+    return this.queueProfileOperation(cfg.profileDir, async () => {
+      try {
+        return await this.runChatTurn(cfg, model, messages, structuredOutput, requireLive, keepTab, turnOptions);
+      } finally {
+        const id = turnOptions.conversationId;
+        const pages = this.sessions.get(cfg.profileDir)?.conversationPages;
+        const page = id ? pages?.get(id) : undefined;
+        if (id && pages && page && !this.closingTabs.has(page)) this.scheduleTabExpiry(pages, id, page);
+      }
+    });
   }
 
   private async prepareProfileMaintenance(profileDir: string): Promise<void> {
@@ -2015,9 +2066,7 @@ export class PlaywrightDriver implements BrowserDriver {
           close: () => Promise<void>;
         };
         await this.restoreSession(cfg, context);
-        const page = (context.pages()[0] ?? (await context.newPage())) as unknown as PlaywrightLikePage & {
-          goto: (url: string, opts?: Record<string, unknown>) => Promise<{ status(): number } | null>;
-        };
+        const page = (context.pages()[0] ?? (await context.newPage())) as unknown as SessionPage;
         session = {
           context,
           page,
@@ -2032,15 +2081,35 @@ export class PlaywrightDriver implements BrowserDriver {
         });
       }
       const conversationId = options.conversationId;
-      let page = conversationId ? session.conversationPages.get(conversationId) : session.page;
+      const pages = session.conversationPages;
+      let page = conversationId ? pages.get(conversationId) : session.page;
+      if (conversationId && page) {
+        this.stopTabIdleTimer(page);
+        const closing = this.closingTabs.get(page);
+        if (closing) {
+          await closing;
+          page = undefined;
+        } else {
+          pages.delete(conversationId);
+          if (!page.isClosed?.()) pages.set(conversationId, page);
+        }
+      }
       if (!page || page.isClosed?.()) {
+        if (conversationId) {
+          const configured = Number(process.env.WMADAPTER_MAX_CONVERSATION_TABS);
+          const limit = Number.isSafeInteger(configured) && configured > 0 ? configured : 8;
+          while (pages.size >= limit) {
+            const oldest = pages.entries().next().value!;
+            await this.closeConversationTab(pages, ...oldest);
+          }
+        }
         const context = session.context as typeof session.context & { newPage(): Promise<SessionPage> };
         page = await context.newPage();
         if (conversationId) {
-          const pages = session.conversationPages;
           const ownedPage = page;
           pages.set(conversationId, page);
           page.on?.("close", () => {
+            this.stopTabIdleTimer(ownedPage);
             if (pages.get(conversationId) === ownedPage) pages.delete(conversationId);
           });
         } else session.page = page;
@@ -2275,6 +2344,7 @@ export class PlaywrightDriver implements BrowserDriver {
         goto: (url: string, opts?: Record<string, unknown>) => Promise<{ status(): number } | null>;
         url: () => string;
         title: () => Promise<string>;
+        evaluate: <T>(fn: () => T) => Promise<T>;
         mouse: {
           click: (x: number, y: number) => Promise<void>;
           wheel: (dx: number, dy: number) => Promise<void>;
@@ -2335,7 +2405,25 @@ export class PlaywrightDriver implements BrowserDriver {
           ? null
           : await page.goto(cfg.loginUrl, { waitUntil: "domcontentloaded", timeout: 25_000 });
         const status = response?.status();
-        if (status && status >= 400) initialNavigationMessage = `Provider page returned HTTP ${status}.`;
+        const signInUrl = cfg.loginUrl;
+        if (status && status >= 400) {
+          initialNavigationMessage =
+            status === 403
+              ? `The provider edge refused this network with HTTP 403 (CloudFront/WAF "Request blocked"). The egress IP is blocked, not your account: set NO_PROXY for ${new URL(signInUrl).hostname} if direct access works, use a different proxy or VPN exit, or open the provider page in the preview once it loads.`
+              : `Provider page returned HTTP ${status}.`;
+        } else {
+          // CloudFront serves the block page with a 200/403 body, so the status
+          // alone would report success; read the text the owner would see.
+          const edgeBlocked = await page
+            .evaluate(() => {
+              const body = (document.body?.innerText || "").toLowerCase();
+              return body.includes("request blocked") || body.includes("could not be satisfied");
+            })
+            .catch(() => false);
+          if (edgeBlocked) {
+            initialNavigationMessage = `The provider edge blocked this network (CloudFront/WAF "Request blocked"), so the page in the preview is not the sign-in form. The egress IP is the problem, not your account: set NO_PROXY for ${new URL(signInUrl).hostname} if direct access works, or use a different proxy/VPN exit.`;
+          }
+        }
       } catch {
         initialNavigationMessage =
           "The provider page could not finish loading. Check the connection and try Go again.";
