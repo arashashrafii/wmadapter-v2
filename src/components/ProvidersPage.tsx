@@ -1202,6 +1202,12 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
         {/* Action Footer */}
         <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-800 bg-[#0D1320] px-5 py-3 rounded-b-lg">
           <div className="flex flex-wrap items-center gap-2">
+            <details className="group relative">
+              <summary className="list-none inline-flex cursor-pointer items-center rounded border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs font-medium text-slate-300 hover:bg-slate-800 [&::-webkit-details-marker]:hidden">
+                Diagnostics <span className="ml-1 text-slate-500">▾</span>
+              </summary>
+              <div className="absolute left-0 top-9 z-20 flex min-w-[17rem] flex-col gap-2 rounded-lg border border-slate-700 bg-[#0B101B] p-3 shadow-xl">
+                <p className="text-[11px] leading-relaxed text-slate-400">Troubleshooting tools. Use when checking provider health, session state, models, or browser selectors.</p>
             <button
               type="button"
               disabled={isBusy}
@@ -1210,6 +1216,7 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
             >
               <Stethoscope className="h-3.5 w-3.5 text-cyan-400" />
               Doctor
+              <span title="Checks provider health. Browser checks may pause the queue on a detected challenge and offer a manual verification link. Review the reported check results to choose the next step." aria-label="Doctor help" className="cursor-help text-slate-500">ⓘ</span>
             </button>
 
             <button
@@ -1224,7 +1231,10 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
                 }`}
               />
               {discoveringProviderId === provider.id ? "Discovering..." : "Discover Models"}
+              <span title="Queries the provider’s model discovery source, which may be live or cached, then updates the discovered model list. Browser providers may need an active signed-in session." aria-label="Discover Models help" className="cursor-help text-slate-500">ⓘ</span>
             </button>
+              </div>
+            </details>
 
             {provider.kind === "browser_session" && (
               <>
@@ -1262,6 +1272,9 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
                         : "Import JSON"}
                   </button>
                 )}
+                <details className="group relative">
+                  <summary className="list-none inline-flex cursor-pointer items-center rounded border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs font-medium text-slate-300 hover:bg-slate-800 [&::-webkit-details-marker]:hidden">Session &amp; browser tools <span className="ml-1 text-slate-500">▾</span></summary>
+                  <div className="absolute left-0 top-9 z-20 flex min-w-[18rem] flex-col gap-2 rounded-lg border border-slate-700 bg-[#0B101B] p-3 shadow-xl">
                 <button
                   type="button"
                   onClick={() => void openStorageStateModal(provider)}
@@ -1269,6 +1282,7 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
                 >
                   <FileJson className="h-3.5 w-3.5 text-slate-400" />
                   storageState
+                  <span title="Import or export browser cookies and local storage for this provider. The exported file can grant access to your account, so keep it private." aria-label="storageState help" className="cursor-help text-slate-500">ⓘ</span>
                 </button>
                 <button
                   type="button"
@@ -1281,12 +1295,18 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
                 >
                   <Wrench className="h-3.5 w-3.5 text-orange-300" />
                   Selectors &amp; Health
+                  <span title="Inspect, test, save, or heal the page selectors used to operate chat. A signed-in browser session is needed for live checks." aria-label="Selectors and Health help" className="cursor-help text-slate-500">ⓘ</span>
                 </button>
+                  </div>
+                </details>
               </>
             )}
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            <details className="group relative">
+              <summary className="list-none inline-flex cursor-pointer items-center rounded border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs font-medium text-slate-300 hover:bg-slate-800 [&::-webkit-details-marker]:hidden">Diagnostics <span className="ml-1 text-slate-500">▾</span></summary>
+              <div className="absolute right-0 top-9 z-20 flex min-w-[17rem] flex-col gap-2 rounded-lg border border-slate-700 bg-[#0B101B] p-3 shadow-xl">
             {provider.kind === "browser_session" && provider.state === "HEALTHY" && (
               <button
                 type="button"
@@ -1296,6 +1316,7 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
                 className="rounded border border-slate-700 bg-slate-900 px-2 py-1.5 text-[11px] text-amber-300 hover:bg-slate-800 whitespace-nowrap cursor-pointer"
               >
                 Test Challenge Freeze
+                <span title="Available for healthy browser providers. Simulates a Cloudflare challenge to verify the queue freezes without retrying. This changes the provider’s resilience state." aria-label="Test Challenge Freeze help" className="cursor-help text-slate-500">ⓘ</span>
               </button>
             )}
 
@@ -1335,7 +1356,10 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
             >
               <RotateCcw className="h-3.5 w-3.5 text-slate-400" />
               Reset Breaker
+              <span title="Clears this provider’s circuit-breaker state and failure count. Use after resolving the cause of failures to allow requests to try again." aria-label="Reset Breaker help" className="cursor-help text-slate-500">ⓘ</span>
             </button>
+              </div>
+            </details>
 
             {provider.kind === "custom_openai_api" && (
               <>

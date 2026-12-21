@@ -16,8 +16,49 @@ import {
   planTyping,
   type HumanPointerPage,
 } from "../src/server/browser/humanize";
-import { attachResponseInterceptor } from "../src/server/browser/selectorHealer";
+import { attachResponseInterceptor, waitForInteractiveSnapshot } from "../src/server/browser/selectorHealer";
 import type { PlaywrightLikePage } from "../src/server/browser/selectorHealer";
+
+test("selector snapshot waits for SPA hydration and captures once controls appear", async () => {
+  let polls = 0;
+  const readinessSource: string[] = [];
+  const page = {
+    url: () => "https://provider.example/chat",
+    on: () => {},
+    evaluate: async <T>(fn: () => unknown) => {
+      readinessSource.push(String(fn));
+      polls += 1;
+      if (polls < 3) return { interactive: false, password: false, challenge: false } as T;
+      if (polls === 3) return { interactive: true, password: false, challenge: false } as T;
+      return [] as T;
+    },
+    locator: () => ({ count: async () => 0, first: () => ({ isVisible: async () => false, isEnabled: async () => true, click: async () => {}, fill: async () => {}, innerText: async () => "" }) }),
+  } as unknown as PlaywrightLikePage;
+  const snapshot = await waitForInteractiveSnapshot(page, "ai_studio_web", { pollMs: 0 });
+  assert.equal(polls, 4);
+  assert.match(readinessSource[0], /textarea, \[contenteditable="true"\], \[role="textbox"\]/);
+  assert.doesNotMatch(readinessSource[0], /, button|input:not/);
+  assert.deepEqual(snapshot.nodes, []);
+});
+
+test("selector snapshot classifies login wall, challenge, and readiness timeout", async () => {
+  const makePage = (state: { interactive: boolean; password: boolean; challenge: boolean }) => ({
+    url: () => "https://provider.example/chat",
+    on: () => {},
+    evaluate: async <T>() => state as T,
+    locator: () => ({ count: async () => 0, first: () => ({ isVisible: async () => false, isEnabled: async () => true, click: async () => {}, fill: async () => {}, innerText: async () => "" }) }),
+  }) as unknown as PlaywrightLikePage;
+  for (const [state, expected] of [
+    [{ interactive: false, password: true, challenge: false }, "login_wall"],
+    [{ interactive: false, password: false, challenge: true }, "challenge"],
+    [{ interactive: false, password: false, challenge: false }, "timeout"],
+  ] as const) {
+    await assert.rejects(
+      waitForInteractiveSnapshot(makePage(state), "z_ai_web", { timeoutMs: 1, pollMs: 0 }),
+      (error: unknown) => (error as { selectorCaptureOutcome?: string }).selectorCaptureOutcome === expected,
+    );
+  }
+});
 
 /* -------------------------------------------------------------------------- */
 /* Pure planning logic                                                        */
