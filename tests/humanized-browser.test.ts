@@ -219,6 +219,7 @@ test("live selector verification waits for a visible SPA composer before countin
   let readinessChecks = 0;
   let locatorChecks = 0;
   let pickerOpen = false;
+  let menuObservations = 0;
   const events: string[] = [];
   const page = {
     url: () => "https://provider.example/chat",
@@ -230,7 +231,10 @@ test("live selector verification waits for a visible SPA composer before countin
         if (readinessChecks < 3) return { interactive: false, password: false, challenge: false } as T;
         return { interactive: true, password: false, challenge: false } as T;
       }
-      if (pickerOpen) return { open: true, count: 3 } as T;
+      if (pickerOpen) {
+        menuObservations++;
+        return { open: true, count: menuObservations < 3 ? 0 : 3, menuId: "portal-menu" } as T;
+      }
       return { nodes: [], responseRegions: [] } as T;
     },
     locator: (selector: string) => ({
@@ -244,12 +248,14 @@ test("live selector verification waits for a visible SPA composer before countin
       first: () => ({
         isVisible: async () => selector !== ".options",
         isEnabled: async () => selector !== ".send",
+        evaluate: async <T, A = unknown>() => ({ expanded: pickerOpen ? "true" : "false", controls: "portal-menu", id: "trigger-id" } as T),
         click: async () => { if (selector === ".trigger") { pickerOpen = true; events.push("open"); } },
         press: async (key: string) => { if (selector === ".trigger" && key === "Escape") { pickerOpen = false; events.push("escape"); } },
       }),
       nth: (index: number) => ({
         isVisible: async () => selector === ".options" ? index === 1 : true,
         isEnabled: async () => selector !== ".send",
+        evaluate: async <T, A = unknown>() => (selector === ".options" && index === 1) as T,
       }),
     }),
   };
@@ -264,12 +270,12 @@ test("live selector verification waits for a visible SPA composer before countin
       selectors,
     );
     assert.ok(readinessChecks >= 3, "verification waits for the composer to become visible");
-    assert.ok(locatorChecks >= 5);
+    assert.ok(locatorChecks >= 3, "controls are checked after the composer is ready");
     assert.equal(results.length, 5);
     assert.ok(results.filter((result: { slot: string }) => result.slot !== "modelOptionList" && result.slot !== "responseContainer")
       .every((result: { passed: boolean; matchedCount: number }) => result.passed && result.matchedCount === 1));
     const options = results.find((result: { slot: string }) => result.slot === "modelOptionList");
-    assert.equal(options?.matchedCount, 3, "an option-list selector may match several options");
+    assert.equal(options?.matchedCount, 1, "matchedCount is scoped to visible options in the related portal");
     assert.equal(options?.passed, true);
     assert.deepEqual(options?.menuEvidence, {
       clickSucceeded: true,
@@ -309,8 +315,11 @@ test("live selector verification reports real missing counts and distinct readin
   const cfg = { id: "ai_studio_web", name: "AI Studio", enabled: true, profileDir: fs.mkdtempSync(path.join(os.tmpdir(), "wmadapter-selector-fail-")), loginUrl: "https://provider.example/chat" } as any;
   try {
     const missing = await makeDriver({ interactive: true, password: false, challenge: false }, 2).verifySelectors(cfg, selectors);
-    assert.ok(missing.filter((result: { slot: string }) => result.slot !== "responseContainer")
+    assert.ok(missing.filter((result: { slot: string }) => result.slot !== "responseContainer" && result.slot !== "modelOptionList")
       .every((result: { matchedCount: number; passed: boolean }) => result.matchedCount === 2 && !result.passed));
+    const missingOptions = missing.find((result: { slot: string }) => result.slot === "modelOptionList");
+    assert.equal(missingOptions?.matchedCount, 0, "option counts are restricted to the opened related menu");
+    assert.equal(missingOptions?.passed, false);
     assert.equal(missing.find((result: { slot: string }) => result.slot === "responseContainer")?.observationStatus, "not_observed");
     for (const [state, outcome] of [
       [{ interactive: false, password: true, challenge: false }, "login_wall"],
@@ -342,13 +351,95 @@ test("live selector verification reports real missing counts and distinct readin
 });
 
 test("model picker verification distinguishes click failure, unconfirmed open, empty menu, and stale selectors", async () => {
-  const { classifyModelMenuEvidence } = await import("../src/server/browserDriver");
-  assert.equal(classifyModelMenuEvidence({ clickSucceeded: false, openConfirmed: false, visibleRelevantOptionCount: 0, selectorMatchedCount: 0 }).outcome, "click_failed");
-  assert.equal(classifyModelMenuEvidence({ clickSucceeded: true, openConfirmed: false, visibleRelevantOptionCount: 0, selectorMatchedCount: 0 }).outcome, "open_unconfirmed");
-  assert.equal(classifyModelMenuEvidence({ clickSucceeded: true, openConfirmed: true, visibleRelevantOptionCount: 0, selectorMatchedCount: 0 }).outcome, "open_without_options");
-  assert.equal(classifyModelMenuEvidence({ clickSucceeded: true, openConfirmed: true, visibleRelevantOptionCount: 2, selectorMatchedCount: 0 }).outcome, "options_unmatched");
-  assert.equal(classifyModelMenuEvidence({ clickSucceeded: true, openConfirmed: true, visibleRelevantOptionCount: 2, selectorMatchedCount: 2 }).outcome, "options_matched");
   const { PlaywrightDriver } = await import("../src/server/browserDriver");
+  const verifyMenu = async (mode: "click-failed" | "unconfirmed" | "empty" | "unmatched" | "outside" | "hidden" | "success" | "success-multiple") => {
+    const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), "wmadapter-model-menu-"));
+    const driver = new PlaywrightDriver() as any;
+    let opened = false;
+    let menuPolls = 0;
+    let escapeSent = false;
+    let optionClicks = 0;
+    let triggerClicks = 0;
+    let initialEvaluations = 0;
+    const page = {
+      url: () => "https://provider.example/chat", on: () => {}, goto: async () => {},
+      evaluate: async <T, A = unknown>(fn: (arg: A) => unknown, arg?: A) => {
+        if (initialEvaluations++ === 0) return { interactive: true, password: false, challenge: false } as T;
+        if (initialEvaluations === 2) return { nodes: [], responseRegions: [] } as T;
+        if (arg === undefined) return { nodes: [], responseRegions: [] } as T;
+        menuPolls++;
+        const visibleCount = mode === "empty" || mode === "unconfirmed" ? 0 : menuPolls < 3 ? 0 : 2;
+        return { open: mode !== "unconfirmed" && opened, count: visibleCount, menuId: "related-portal" } as T;
+      },
+      locator: (selector: string) => {
+        const optionSelector = selector === "text=Models" || selector === "text=Outside" || selector === "text=Hidden";
+        return {
+          count: async () => selector === "text=Missing" ? 0 : optionSelector ? 2 : 1,
+          first: () => ({
+            isVisible: async () => !optionSelector,
+            isEnabled: async () => selector !== ".send",
+            evaluate: async <T, A = unknown>() => ({ expanded: opened ? "true" : "false", controls: "related-portal", id: "verified-trigger" } as T),
+            click: async () => {
+              if (selector === ".trigger") {
+                triggerClicks++;
+                if (mode === "click-failed" && triggerClicks === 1) throw new Error("mock click failed");
+                opened = true;
+              } else if (optionSelector) optionClicks++;
+            },
+            press: async (key: string) => { if (key === "Escape") { escapeSent = true; opened = false; } },
+          }),
+          nth: (index: number) => ({
+            isVisible: async () => !optionSelector || (mode !== "hidden" && (index === 0 || mode === "success-multiple")),
+            isEnabled: async () => true,
+            evaluate: async <T, A = unknown>() => (mode === "outside" ? false : mode !== "hidden" && (index === 0 || mode === "success-multiple")) as T,
+          }),
+        };
+      },
+    };
+    driver.loadPlaywright = async () => ({});
+    driver.prepareProfileMaintenance = async () => {};
+    driver.restoreSession = async () => {};
+    driver.openContext = async () => ({ pages: () => [page], newPage: async () => page, close: async () => {} });
+    const optionSelector = mode === "unmatched" || mode === "empty" || mode === "unconfirmed" ? "text=Missing"
+      : mode === "outside" ? "text=Outside" : mode === "hidden" ? "text=Hidden" : "text=Models";
+    try {
+      const results = await driver.verifySelectors({ id: "ai_studio_web", enabled: true, profileDir, loginUrl: "https://provider.example/chat" } as any, {
+        promptInput: [".prompt"], sendButton: [".send"], modelPickerTrigger: [".trigger"], modelOptionList: [optionSelector],
+      });
+      return { result: results.find((item: { slot: string }) => item.slot === "modelOptionList"), escapeSent, optionClicks, menuPolls };
+    } finally { fs.rmSync(profileDir, { recursive: true, force: true }); }
+  };
+  const clickedFailure = await verifyMenu("click-failed");
+  assert.equal(clickedFailure.result?.menuEvidence?.outcome, "click_failed", JSON.stringify(clickedFailure.result));
+  assert.equal(clickedFailure.escapeSent, false);
+  const unconfirmed = await verifyMenu("unconfirmed");
+  assert.equal(unconfirmed.result?.menuEvidence?.outcome, "open_unconfirmed");
+  assert.equal(unconfirmed.escapeSent, true);
+  const empty = await verifyMenu("empty");
+  assert.equal(empty.result?.menuEvidence?.outcome, "open_without_options");
+  assert.ok(empty.menuPolls >= 20, "waits through the complete option-render timeout");
+  const unmatched = await verifyMenu("unmatched");
+  assert.equal(unmatched.result?.menuEvidence?.outcome, "options_unmatched");
+  assert.equal(unmatched.result?.passed, false);
+  const outside = await verifyMenu("outside");
+  assert.equal(outside.result?.menuEvidence?.selectorMatchedCount, 0, "visible match outside the related portal is excluded");
+  assert.equal(outside.result?.passed, false);
+  const hidden = await verifyMenu("hidden");
+  assert.equal(hidden.result?.menuEvidence?.selectorMatchedCount, 0, "hidden match is excluded");
+  assert.equal(hidden.result?.passed, false);
+  const success = await verifyMenu("success");
+  assert.equal(success.result?.passed, true);
+  assert.ok(success.menuPolls >= 3, "verification waits for the delayed related options before deciding");
+  assert.equal(success.result?.menuEvidence?.visibleRelevantOptionCount, 2);
+  assert.equal(success.result?.menuEvidence?.selectorMatchedCount, 1);
+  const successMultiple = await verifyMenu("success-multiple");
+  assert.equal(successMultiple.result?.passed, true);
+  assert.equal(successMultiple.result?.menuEvidence?.visibleRelevantOptionCount, 2);
+  assert.equal(successMultiple.result?.menuEvidence?.selectorMatchedCount, 2);
+  for (const outcome of [unconfirmed, empty, unmatched, outside, hidden, success, successMultiple]) {
+    assert.equal(outcome.escapeSent, true);
+    assert.equal(outcome.optionClicks, 0, "the verifier never clicks an option");
+  }
 });
 
 /* -------------------------------------------------------------------------- */

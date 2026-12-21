@@ -213,6 +213,7 @@ export interface SelectorVerificationSummary {
   passed: boolean;
   observationStatus?: "observed" | "not_observed";
   menuEvidence?: {
+    clickSucceeded: boolean;
     outcome: "click_failed" | "open_unconfirmed" | "open_without_options" | "options_unmatched" | "options_matched";
     openConfirmed: boolean;
     visibleRelevantOptionCount: number;

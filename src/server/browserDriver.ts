@@ -1970,15 +1970,17 @@ export class PlaywrightDriver implements BrowserDriver {
         for (const slot of slots) {
           let pickerClicked = false;
           let pickerOpenConfirmed = false;
-          let pickerTriggerSelector: string | null = null;
+          let pickerTriggerLocator: ReturnType<PlaywrightLikePage["locator"]> | null = null;
           let menuEvidence: SelectorVerificationSummary["menuEvidence"];
+          const relatedOptionCounts = new Map<string, { count: number; enabled: boolean }>();
           if (slot === "modelOptionList") {
             const trigger = results.find((result) => result.slot === "modelPickerTrigger" && result.passed);
             if (trigger) {
               try {
-                await page.locator(trigger.selector).first().click();
+                const triggerLocator = page.locator(trigger.selector);
+                await triggerLocator.first().click();
                 pickerClicked = true;
-                pickerTriggerSelector = trigger.selector;
+                pickerTriggerLocator = triggerLocator;
               } catch {
                 menuEvidence = classifyModelMenuEvidence({
                   clickSucceeded: false,
@@ -1989,29 +1991,31 @@ export class PlaywrightDriver implements BrowserDriver {
               }
             }
           }
-          if (slot === "modelOptionList" && pickerClicked && pickerTriggerSelector) {
+          if (slot === "modelOptionList" && pickerClicked && pickerTriggerLocator) {
             const optionSelectors = selectors[slot] ?? [];
             let visibleRelevantOptionCount = 0;
             let selectorMatchedCount = 0;
             for (let attempt = 0; attempt < 20; attempt++) {
-              const state = await page.evaluate((triggerSelector) => {
-                const trigger = document.querySelector(triggerSelector);
-                const id = trigger?.getAttribute("aria-controls");
-                const controlled = id ? document.getElementById(id) : null;
-                const triggerId = trigger?.id;
-                const menus = controlled ? [controlled] : Array.from(document.querySelectorAll('[role="listbox"], [role="menu"]'))
-                  .filter((node) => triggerId && node.getAttribute("aria-labelledby")?.split(/\s+/).includes(triggerId));
+              const triggerState = await pickerTriggerLocator.first().evaluate?.((trigger) => ({
+                expanded: trigger.getAttribute("aria-expanded"),
+                controls: trigger.getAttribute("aria-controls"),
+                id: trigger.id,
+              })).catch(() => null);
+              const state = triggerState ? await page.evaluate((arg) => {
                 const visible = (node: Element) => {
                   const style = getComputedStyle(node);
                   const rect = node.getBoundingClientRect();
                   return style.display !== "none" && style.visibility !== "hidden" && rect.width > 0 && rect.height > 0;
                 };
-                const open = trigger?.getAttribute("aria-expanded") === "true" ||
+                const controlled = arg.controls ? document.getElementById(arg.controls) : null;
+                const menus = controlled ? [controlled] : arg.id ? Array.from(document.querySelectorAll('[role="listbox"], [role="menu"]'))
+                  .filter((node) => node.getAttribute("aria-labelledby")?.split(/\s+/).includes(arg.id)) : [];
+                const open = arg.expanded === "true" ||
                   menus.some((node) => visible(node) && node.getAttribute("aria-hidden") !== "true");
                 const count = menus.reduce((sum, menu) => sum +
                   Array.from(menu.querySelectorAll('[role="option"], [role="menuitem"], mat-option, [data-value]')).filter(visible).length, 0);
-                return { open, count };
-              }, pickerTriggerSelector).catch(() => ({ open: false, count: 0 }));
+                return { open, count, menuId: menus.length === 1 ? menus[0].id : null };
+              }, triggerState).catch(() => ({ open: false, count: 0, menuId: null })) : { open: false, count: 0, menuId: null };
               pickerOpenConfirmed = state.open;
               visibleRelevantOptionCount = state.count;
               if (state.open && state.count > 0) {
@@ -2020,13 +2024,22 @@ export class PlaywrightDriver implements BrowserDriver {
                     const locator = page.locator(selector);
                     const count = await locator.count();
                     let visibleCount = 0;
+                    let matchedEnabled = false;
                     for (let index = 0; index < count; index++) {
-                      if (await locator.nth?.(index)?.isVisible().catch(() => false)) visibleCount++;
+                      const option = locator.nth?.(index) ?? (index === 0 ? locator.first() : null);
+                      const visible = option && await option.isVisible().catch(() => false);
+                      const related = visible && state.menuId && await option?.evaluate?.((element, menuId) =>
+                        Boolean(document.getElementById(menuId)?.contains(element)), state.menuId,
+                      ).catch(() => false);
+                      if (related) {
+                        visibleCount++;
+                        if (visibleCount === 1) matchedEnabled = await option?.isEnabled().catch(() => false) ?? false;
+                      }
                     }
                     if (visibleCount > 0) {
                       selectorMatchedCount = visibleCount;
-                      break;
                     }
+                    relatedOptionCounts.set(selector, { count: visibleCount, enabled: matchedEnabled });
                   } catch { /* try the next saved selector */ }
                 }
                 break;
@@ -2044,10 +2057,13 @@ export class PlaywrightDriver implements BrowserDriver {
             for (const sel of selectors[slot] ?? []) {
               try {
                 const loc = page.locator(sel);
-                const count = await loc.count();
                 const uniqueControl = slot !== "modelOptionList";
+                const scopedOption = slot === "modelOptionList" ? relatedOptionCounts.get(sel) : undefined;
+                const count = slot === "modelOptionList" ? scopedOption?.count ?? 0 : await loc.count();
                 const matchState = (uniqueControl ? count === 1 : count > 0)
-                  ? await findVisibleMatch(loc, uniqueControl ? 1 : count)
+                  ? slot === "modelOptionList"
+                    ? { visible: true, enabled: scopedOption?.enabled ?? false }
+                    : await findVisibleMatch(loc, 1)
                   : null;
                 const visible = matchState !== null;
                 const enabled = matchState?.enabled ?? false;
@@ -2069,8 +2085,8 @@ export class PlaywrightDriver implements BrowserDriver {
             }
             }
           } finally {
-            if (pickerClicked && pickerTriggerSelector) {
-              const escapePressed = await page.locator(pickerTriggerSelector).first().press?.("Escape")
+            if (pickerClicked && pickerTriggerLocator) {
+              const escapePressed = await pickerTriggerLocator.first().press?.("Escape")
                 .then(() => true).catch(() => false) ?? false;
               if (menuEvidence) menuEvidence.escapePressed = escapePressed;
             }

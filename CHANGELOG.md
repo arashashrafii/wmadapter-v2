@@ -18,6 +18,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   for the same readiness signal, opens and closes the model picker when checking
   its option list, waits briefly for asynchronous menu options, accepts a visible
   option collection, and reports enabled state separately from selector validity (#74).
+  The Providers panel now reports whether picker clicks fail, opening is
+  unconfirmed, the related menu has no visible options, or visible options do
+  not match the saved chain. Counts are limited to the trigger-associated menu,
+  including portals, and verification closes with Escape without choosing a model.
 
 ### Added
 

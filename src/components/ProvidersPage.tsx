@@ -2604,7 +2604,7 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
                       </div>
                       {v.slot === "modelOptionList" && v.menuEvidence && (
                         <div className="pl-2 text-[10px] text-slate-400">
-                          {`menu=${v.menuEvidence.outcome} · open=${v.menuEvidence.openConfirmed ? "yes" : "unconfirmed"} · related visible options=${v.menuEvidence.visibleRelevantOptionCount} · selector visible matches=${v.menuEvidence.selectorMatchedCount} · Escape=${v.menuEvidence.escapePressed ? "sent" : "not sent"}`}
+                          {`click=${v.menuEvidence.clickSucceeded ? "ok" : "failed"} · menu=${v.menuEvidence.outcome} · open=${v.menuEvidence.openConfirmed ? "yes" : "unconfirmed"} · related visible options=${v.menuEvidence.visibleRelevantOptionCount} · selector visible matches=${v.menuEvidence.selectorMatchedCount} · Escape=${v.menuEvidence.escapePressed ? "sent" : "not sent"}`}
                         </div>
                       )}
                       </div>
