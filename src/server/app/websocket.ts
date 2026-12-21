@@ -10,6 +10,18 @@ import { encryptSecret, verifySessionToken } from "../crypto";
 import { parseCookies, SESSION_COOKIE_NAME } from "../http/auth";
 import type { WebProviderId } from "../store";
 
+/** Return a safe, actionable preview failure without exposing browser details. */
+export function classifyRemoteLoginOpenError(error: unknown): string {
+  const message = error instanceof Error ? error.message : "";
+  if (/timeout|timed out|exceeded/i.test(message)) {
+    return "The provider browser took too long to open. Check the connection and try opening the preview again.";
+  }
+  if (/target closed|browser has been closed|context.*closed|page.*closed/i.test(message)) {
+    return "The browser session closed while opening the provider page. Close the preview and try again.";
+  }
+  return "Could not open the provider browser. Close this window and try again.";
+}
+
 /**
  * Attaches realtime WebSocket endpoints to the HTTP server:
  * - `/v1/realtime` explicitly rejects unsupported clients
@@ -77,12 +89,12 @@ export function attachWebSockets(server: http.Server, ctx: AppContext): WebSocke
       if (ws.readyState === ws.OPEN) return session;
       await session.close();
     } catch (error) {
-      console.error(`Could not open browser for ${provider.id}`, error);
+      console.error(`Could not open browser for ${provider.id}`);
       if (ws.readyState === ws.OPEN) {
         ws.send(
           JSON.stringify({
             type: "error",
-            message: "Could not open the provider browser. Close this window and try again.",
+            message: classifyRemoteLoginOpenError(error),
           }),
         );
         ws.close();

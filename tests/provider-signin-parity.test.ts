@@ -7,6 +7,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { PlaywrightDriver } from "../src/server/browserDriver";
+import { classifyRemoteLoginOpenError } from "../src/server/app/websocket";
 import { WEBGL_FALLBACK_ARGS } from "../src/server/browser/externalChrome";
 import { encryptSecret, decryptSecret } from "../src/server/crypto";
 import { createDefaultSelectorProfile, type WebProviderId } from "../src/server/store";
@@ -22,6 +23,18 @@ import { createDefaultSelectorProfile, type WebProviderId } from "../src/server/
  */
 
 process.env.WMADAPTER_MASTER_KEY ||= "provider-signin-parity-test-key";
+
+test("remote login opening distinguishes sanitized navigation timeout and closed context", () => {
+  const timeout = classifyRemoteLoginOpenError(new Error("Navigation timeout at private-url?token=secret"));
+  const closed = classifyRemoteLoginOpenError(new Error("Target page, context or browser has been closed"));
+  const unknown = classifyRemoteLoginOpenError(new Error("private cookie and URL"));
+  assert.match(timeout, /navigation timed out/i);
+  assert.match(closed, /session closed/i);
+  assert.match(unknown, /Could not open the provider browser/i);
+  for (const message of [timeout, closed, unknown]) {
+    assert.doesNotMatch(message, /secret|private|cookie|token/i);
+  }
+});
 
 const LOGIN_URLS: Record<WebProviderId, string> = {
   deepseek_web: "https://chat.deepseek.com/",
