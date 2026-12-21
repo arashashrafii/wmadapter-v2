@@ -1872,11 +1872,40 @@ export class PlaywrightDriver implements BrowserDriver {
           goto: (url: string, opts?: Record<string, unknown>) => Promise<void>;
         };
         await page.goto(cfg.loginUrl, { waitUntil: "domcontentloaded", timeout: 20_000 });
-        return await extractPlaywrightInteractiveSnapshot(page, cfg.id);
+        // AI Studio and Z.ai mount their chat controls after the initial document
+        // event. Poll only structural state and never inspect page storage/content.
+        const readyDeadline = Date.now() + 8_000;
+        let sawLoginWall = false;
+        let sawChallenge = false;
+        while (Date.now() < readyDeadline) {
+          const state = await page.evaluate(() => ({
+            interactive: document.querySelectorAll(
+              'textarea, input:not([type="password"]):not([type="hidden"]), [contenteditable="true"], button, [role="textbox"], [role="combobox"], [role="listbox"], [role="option"]',
+            ).length > 0,
+            password: Boolean(document.querySelector('input[type="password"]')),
+            challenge: Boolean(document.querySelector(
+              '[class*="cf-turnstile"], iframe[src*="challenges.cloudflare.com"], [class*="captcha"], #captcha-container, #challenge-container',
+            )),
+          })).catch(() => ({ interactive: false, password: false, challenge: false }));
+          if (state.interactive) return await extractPlaywrightInteractiveSnapshot(page, cfg.id);
+          sawLoginWall ||= state.password;
+          sawChallenge ||= state.challenge;
+          await new Promise((resolve) => setTimeout(resolve, 250));
+        }
+        if (sawChallenge) throw this.challengeError("Provider challenge detected while waiting for chat controls", "captcha");
+        if (sawLoginWall || (await pageLooksLikeLoginWall(page, cfg.id))) {
+          throw this.challengeError("Provider login required before selector capture", "login_wall");
+        }
+        throw Object.assign(
+          new Error("Provider chat controls did not become ready before selector capture timed out"),
+          { selectorCaptureOutcome: "timeout" },
+        );
       } finally {
         await context.close();
       }
-    } catch {
+    } catch (error) {
+      if ((error as { challengeType?: string; selectorCaptureOutcome?: string } | null)?.challengeType ||
+          (error as { selectorCaptureOutcome?: string } | null)?.selectorCaptureOutcome) throw error;
       return this.fallback.extractInteractiveSnapshot(cfg);
     }
   }
