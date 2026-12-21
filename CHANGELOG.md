@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Selector snapshot capture waits briefly for provider chat controls to hydrate
+  and reports login walls, challenges, and readiness timeouts with safe details
+  instead of returning an empty snapshot (#74).
+
 ### Added
 
 - `WMADAPTER_PROXY_URL` (falling back to `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY`,
@@ -22,6 +28,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (#67).
 
 ### Changed
+
+- Provider cards now group infrequent health, model-discovery, session-state, selector, challenge-freeze and breaker controls under Diagnostics disclosures. Inline help explains their effects and relevant prerequisites while Login and Proxy remain easy to reach (#75).
 
 - Interactive sign-in (**Providers & Auth → Login**) now opens the live browser
   viewport for every web provider, not only Qwen: DeepSeek, Google AI Studio

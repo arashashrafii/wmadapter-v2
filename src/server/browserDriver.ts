@@ -19,6 +19,7 @@ import {
   buildSimulatedDriftedSnapshot,
   type CompactDomSnapshot,
   extractPlaywrightInteractiveSnapshot,
+  waitForInteractiveSnapshot,
   findVisibleAnchor,
   findVisibleAnchors,
   assertNoVisibleChallenge,
@@ -1872,11 +1873,14 @@ export class PlaywrightDriver implements BrowserDriver {
           goto: (url: string, opts?: Record<string, unknown>) => Promise<void>;
         };
         await page.goto(cfg.loginUrl, { waitUntil: "domcontentloaded", timeout: 20_000 });
-        return await extractPlaywrightInteractiveSnapshot(page, cfg.id);
+        // AI Studio and Z.ai mount controls after the initial document event.
+        return await waitForInteractiveSnapshot(page, cfg.id);
       } finally {
         await context.close();
       }
-    } catch {
+    } catch (error) {
+      if ((error as { challengeType?: string; selectorCaptureOutcome?: string } | null)?.challengeType ||
+          (error as { selectorCaptureOutcome?: string } | null)?.selectorCaptureOutcome) throw error;
       return this.fallback.extractInteractiveSnapshot(cfg);
     }
   }

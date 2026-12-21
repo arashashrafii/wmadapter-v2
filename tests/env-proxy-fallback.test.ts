@@ -151,11 +151,30 @@ function listen(server: http.Server): Promise<number> {
   );
 }
 
-/** CONNECT proxy (undici's ProxyAgent always tunnels, even for http targets). */
+/** Local forwarding proxy that accepts HTTP requests and CONNECT tunnels. */
 function createForwardProxy(onConnect: () => void): http.Server {
-  const server = http.createServer((_req, res) => {
-    res.writeHead(405);
-    res.end("CONNECT only");
+  const server = http.createServer((req, res) => {
+    onConnect();
+    let target: URL;
+    try {
+      target = new URL(req.url ?? "");
+    } catch {
+      res.writeHead(400);
+      res.end("Expected an absolute proxy request URL");
+      return;
+    }
+    const upstream = http.request(target, {
+      method: req.method,
+      headers: req.headers,
+    }, (upstreamResponse) => {
+      res.writeHead(upstreamResponse.statusCode ?? 502, upstreamResponse.headers);
+      upstreamResponse.pipe(res);
+    });
+    upstream.on("error", () => {
+      if (!res.headersSent) res.writeHead(502);
+      res.end();
+    });
+    req.pipe(upstream);
   });
   server.on("connect", (req, socket, head) => {
     onConnect();
