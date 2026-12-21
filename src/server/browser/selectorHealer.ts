@@ -62,6 +62,7 @@ export interface PlaywrightLikePage {
       click: (opts?: Record<string, unknown>) => Promise<void>;
       fill: (val: string, opts?: Record<string, unknown>) => Promise<void>;
       innerText: (opts?: Record<string, unknown>) => Promise<string>;
+      press?: (key: string) => Promise<void>;
     };
   };
 }

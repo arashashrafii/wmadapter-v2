@@ -1555,26 +1555,48 @@ export class SmartGatewayRouter {
     if (!wp) {
       throw new Error(`Unknown web provider: ${providerId}`);
     }
+    if (!wp.enabled) {
+      throw new HttpError(409, "Enable the provider before testing its live selectors.");
+    }
     if (manual) {
       const { state } = this.resilience.getSnapshot(wp.id, true, wp.enabled);
       if (state === "CHALLENGE_PAUSED" || state === "NEEDS_AUTH") {
         throw new HttpError(409, "Restore the provider session before testing chat selectors.");
       }
     }
-    const snapshot = await this.driver.extractInteractiveSnapshot(wp);
+    const translateSelectorVerificationError = (error: unknown): never => {
+      const outcome = (error as { selectorCaptureOutcome?: string; selectorVerificationOutcome?: string } | null)
+        ?.selectorCaptureOutcome ??
+        (error as { selectorVerificationOutcome?: string } | null)?.selectorVerificationOutcome;
+      if (outcome === "login_wall") throw new HttpError(409, "Provider login is required before selector verification.");
+      if (outcome === "challenge") throw new HttpError(409, "Provider challenge must be resolved before selector verification.");
+      if (outcome === "timeout") throw new HttpError(504, "Provider chat controls did not become ready before selector verification timed out.");
+      if (outcome === "navigation_failure") throw new HttpError(502, "Provider page navigation failed during selector verification.");
+      throw error;
+    };
+    let snapshot: Awaited<ReturnType<BrowserDriver["extractInteractiveSnapshot"]>>;
+    try {
+      snapshot = await this.driver.extractInteractiveSnapshot(wp);
+    } catch (error) {
+      return translateSelectorVerificationError(error);
+    }
     if (manual && snapshot.nodes.length === 0) {
       throw new HttpError(
         409,
         "No interactive elements were found. Check that the provider chat opens before testing selectors.",
       );
     }
-    return this.selectorHealer.healProviderSelectors({
-      providerId,
-      snapshot,
-      reason,
-      verifyLive: (selectors) => this.driver.verifySelectors(wp, selectors, snapshot),
-      invokeModel: (modelId, prompt) => this.invokeOfficialApiModel(modelId, prompt),
-    });
+    try {
+      return await this.selectorHealer.healProviderSelectors({
+        providerId,
+        snapshot,
+        reason,
+        verifyLive: (selectors) => this.driver.verifySelectors(wp, selectors, snapshot),
+        invokeModel: (modelId, prompt) => this.invokeOfficialApiModel(modelId, prompt),
+      });
+    } catch (error) {
+      return translateSelectorVerificationError(error);
+    }
   }
 
   async runEvolutionAnalysis() {

@@ -683,8 +683,11 @@ export const EvolutionCenterPage: React.FC<EvolutionCenterPageProps> = ({
                   {p.selectorVerification && p.selectorVerification.length > 0 && (
                     <div className="space-y-1.5">
                       <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-                        Live Selector Verification (count === 1 · visible · enabled)
+                        Live Selector Verification (unique · visible)
                       </div>
+                      <p className="text-[11px] text-slate-500">
+                        Enabled is diagnostic state. An idle Send button may be disabled while its visible selector is valid.
+                      </p>
                       <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
                         {p.selectorVerification.map((v) => (
                           <div

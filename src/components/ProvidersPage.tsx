@@ -2531,7 +2531,7 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
                 <div className="rounded-lg border border-slate-800 bg-[#111827] p-4 space-y-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <span className="text-xs font-semibold uppercase tracking-wider text-slate-300">
-                      Live Verification Checks (count === 1 · visible · enabled)
+                      Live Verification Checks (unique · visible)
                     </span>
                     {healResult && (
                       <div className="flex flex-wrap items-center gap-2">
@@ -2559,6 +2559,9 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
                       </div>
                     )}
                   </div>
+                  <p className="text-[11px] text-slate-500">
+                    A selector passes when it matches one visible control. Enabled is reported separately because Send may be disabled until a prompt is entered.
+                  </p>
 
                   <div className="grid grid-cols-1 gap-1.5">
                     {selectorVerifications.map((v) => (

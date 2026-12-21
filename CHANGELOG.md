@@ -11,7 +11,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Selector snapshot capture waits briefly for provider chat controls to hydrate
   and reports login walls, challenges, and readiness timeouts with safe details
-  instead of returning an empty snapshot (#74).
+  instead of returning an empty snapshot. Live selector verification now waits
+  for the same readiness signal, opens and closes the model picker when checking
+  its option list, and reports enabled state separately from selector validity (#74).
 
 ### Added
 
