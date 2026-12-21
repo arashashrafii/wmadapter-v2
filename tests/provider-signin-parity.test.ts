@@ -28,7 +28,7 @@ test("remote login opening distinguishes sanitized navigation timeout and closed
   const timeout = classifyRemoteLoginOpenError(new Error("Navigation timeout at private-url?token=secret"));
   const closed = classifyRemoteLoginOpenError(new Error("Target page, context or browser has been closed"));
   const unknown = classifyRemoteLoginOpenError(new Error("private cookie and URL"));
-  assert.match(timeout, /navigation timed out/i);
+  assert.match(timeout, /took too long to open/i);
   assert.match(closed, /session closed/i);
   assert.match(unknown, /Could not open the provider browser/i);
   for (const message of [timeout, closed, unknown]) {
