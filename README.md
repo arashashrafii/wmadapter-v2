@@ -132,7 +132,7 @@ docs/                         architecture, development, ADRs, providers
 
 ### Install locally
 
-Requirements are Bash, npm, and Node.js 20.19+ on the 20.x line or 22.12+.
+Requirements are Bash, npm, and Node.js 26+.
 From the checkout, run:
 
 ```bash
@@ -188,7 +188,7 @@ gateway, run `wmadapter-v2 serve --test` and set
 
 ### Option A: Local Development
 
-Requirements: **Node.js 20.19+ or 22.12+** and `npm`.
+Requirements: **Node.js 26+** and `npm`.
 
 ```bash
 git clone https://github.com/arashashrafii/wmadapter-v2.git
