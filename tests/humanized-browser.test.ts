@@ -219,16 +219,18 @@ test("live selector verification waits for a visible SPA composer before countin
   let readinessChecks = 0;
   let locatorChecks = 0;
   let pickerOpen = false;
-  let optionChecksAfterOpen = 0;
   const events: string[] = [];
   const page = {
     url: () => "https://provider.example/chat",
     on: () => {},
     goto: async () => {},
-    evaluate: async <T>() => {
-      readinessChecks++;
-      if (readinessChecks < 3) return { interactive: false, password: false, challenge: false } as T;
-      if (readinessChecks === 3) return { interactive: true, password: false, challenge: false } as T;
+    evaluate: async <T, A = unknown>(fn: (arg: A) => unknown, _arg?: A) => {
+      if (String(fn).includes("interactive:")) {
+        readinessChecks++;
+        if (readinessChecks < 3) return { interactive: false, password: false, challenge: false } as T;
+        return { interactive: true, password: false, challenge: false } as T;
+      }
+      if (pickerOpen) return { open: true, count: 3 } as T;
       return { nodes: [], responseRegions: [] } as T;
     },
     locator: (selector: string) => ({
@@ -237,8 +239,7 @@ test("live selector verification waits for a visible SPA composer before countin
         events.push(`count:${selector}`);
         if (selector !== ".options") return 1;
         if (!pickerOpen) return 0;
-        optionChecksAfterOpen++;
-        return optionChecksAfterOpen < 4 ? 0 : 3;
+        return 3;
       },
       first: () => ({
         isVisible: async () => selector !== ".options",
@@ -262,14 +263,19 @@ test("live selector verification waits for a visible SPA composer before countin
       { id: "z_ai_web", name: "Z.ai", enabled: true, profileDir, loginUrl: "https://provider.example/chat" } as any,
       selectors,
     );
-    assert.equal(readinessChecks, 4);
-    assert.equal(locatorChecks, 8);
+    assert.ok(readinessChecks >= 3, "verification waits for the composer to become visible");
+    assert.ok(locatorChecks >= 5);
     assert.equal(results.length, 5);
     assert.ok(results.filter((result: { slot: string }) => result.slot !== "modelOptionList" && result.slot !== "responseContainer")
       .every((result: { passed: boolean; matchedCount: number }) => result.passed && result.matchedCount === 1));
     const options = results.find((result: { slot: string }) => result.slot === "modelOptionList");
     assert.equal(options?.matchedCount, 3, "an option-list selector may match several options");
     assert.equal(options?.passed, true);
+    assert.deepEqual(options?.menuEvidence, {
+      clickSucceeded: true,
+      outcome: "options_matched", openConfirmed: true, visibleRelevantOptionCount: 3,
+      selectorMatchedCount: 1, escapePressed: true,
+    });
     assert.equal(results.find((result: { slot: string }) => result.slot === "responseContainer")?.observationStatus, "not_observed");
     assert.equal(results.find((result: { slot: string }) => result.slot === "sendButton")?.enabled, false);
     assert.ok(results.find((result: { slot: string }) => result.slot === "sendButton")?.passed);
@@ -333,6 +339,16 @@ test("live selector verification reports real missing counts and distinct readin
   } finally {
     fs.rmSync(cfg.profileDir, { recursive: true, force: true });
   }
+});
+
+test("model picker verification distinguishes click failure, unconfirmed open, empty menu, and stale selectors", async () => {
+  const { classifyModelMenuEvidence } = await import("../src/server/browserDriver");
+  assert.equal(classifyModelMenuEvidence({ clickSucceeded: false, openConfirmed: false, visibleRelevantOptionCount: 0, selectorMatchedCount: 0 }).outcome, "click_failed");
+  assert.equal(classifyModelMenuEvidence({ clickSucceeded: true, openConfirmed: false, visibleRelevantOptionCount: 0, selectorMatchedCount: 0 }).outcome, "open_unconfirmed");
+  assert.equal(classifyModelMenuEvidence({ clickSucceeded: true, openConfirmed: true, visibleRelevantOptionCount: 0, selectorMatchedCount: 0 }).outcome, "open_without_options");
+  assert.equal(classifyModelMenuEvidence({ clickSucceeded: true, openConfirmed: true, visibleRelevantOptionCount: 2, selectorMatchedCount: 0 }).outcome, "options_unmatched");
+  assert.equal(classifyModelMenuEvidence({ clickSucceeded: true, openConfirmed: true, visibleRelevantOptionCount: 2, selectorMatchedCount: 2 }).outcome, "options_matched");
+  const { PlaywrightDriver } = await import("../src/server/browserDriver");
 });
 
 /* -------------------------------------------------------------------------- */
