@@ -64,6 +64,10 @@ export interface PlaywrightLikePage {
       innerText: (opts?: Record<string, unknown>) => Promise<string>;
       press?: (key: string) => Promise<void>;
     };
+    nth?: (index: number) => {
+      isVisible: (opts?: Record<string, unknown>) => Promise<boolean>;
+      isEnabled: (opts?: Record<string, unknown>) => Promise<boolean>;
+    };
   };
 }
 

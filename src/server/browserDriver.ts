@@ -1939,6 +1939,17 @@ export class PlaywrightDriver implements BrowserDriver {
           "modelPickerTrigger",
           "modelOptionList",
         ];
+        const findVisibleMatch = async (loc: ReturnType<PlaywrightLikePage["locator"]>, count: number) => {
+          if (count <= 0) return null;
+          for (let index = 0; index < count; index++) {
+            const item = loc.nth?.(index) ?? (index === 0 ? loc.first() : null);
+            if (!item) break;
+            if (await item.isVisible().catch(() => false)) {
+              return { visible: true, enabled: await item.isEnabled().catch(() => false) };
+            }
+          }
+          return null;
+        };
         const results: SelectorVerificationSummary[] = [];
         for (const slot of slots) {
           let pickerOpened = false;
@@ -1961,9 +1972,11 @@ export class PlaywrightDriver implements BrowserDriver {
               let foundOptions = false;
               for (const selector of optionSelectors) {
                 try {
-                  if (await page.locator(selector).count() > 0) {
-                    foundOptions = true;
-                    break;
+                    const locator = page.locator(selector);
+                    const count = await locator.count();
+                    if (await findVisibleMatch(locator, count)) {
+                      foundOptions = true;
+                      break;
                   }
                 } catch {
                   // Another selector in the fallback chain may match the opened menu.
@@ -1981,12 +1994,11 @@ export class PlaywrightDriver implements BrowserDriver {
                 const loc = page.locator(sel);
                 const count = await loc.count();
                 const uniqueControl = slot !== "modelOptionList";
-                const visible = (uniqueControl ? count === 1 : count > 0)
-                  ? await loc.first().isVisible().catch(() => false)
-                  : false;
-                const enabled = (uniqueControl ? count === 1 : count > 0)
-                  ? await loc.first().isEnabled().catch(() => false)
-                  : false;
+                const matchState = (uniqueControl ? count === 1 : count > 0)
+                  ? await findVisibleMatch(loc, uniqueControl ? 1 : count)
+                  : null;
+                const visible = matchState !== null;
+                const enabled = matchState?.enabled ?? false;
                 if (!observed || count > observed.matchedCount) {
                   observed = { slot, selector: sel, matchedCount: count, visible, enabled, passed: false };
                 }

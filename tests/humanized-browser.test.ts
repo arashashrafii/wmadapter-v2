@@ -89,10 +89,14 @@ test("live selector verification waits for a visible SPA composer before countin
         return optionChecksAfterOpen < 4 ? 0 : 3;
       },
       first: () => ({
-        isVisible: async () => true,
+        isVisible: async () => selector !== ".options",
         isEnabled: async () => selector !== ".send",
         click: async () => { if (selector === ".trigger") { pickerOpen = true; events.push("open"); } },
         press: async (key: string) => { if (selector === ".trigger" && key === "Escape") { pickerOpen = false; events.push("escape"); } },
+      }),
+      nth: (index: number) => ({
+        isVisible: async () => selector === ".options" ? index === 1 : true,
+        isEnabled: async () => selector !== ".send",
       }),
     }),
   };
