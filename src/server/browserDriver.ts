@@ -1939,6 +1939,17 @@ export class PlaywrightDriver implements BrowserDriver {
           "modelPickerTrigger",
           "modelOptionList",
         ];
+        const findVisibleMatch = async (loc: ReturnType<PlaywrightLikePage["locator"]>, count: number) => {
+          if (count <= 0) return null;
+          for (let index = 0; index < count; index++) {
+            const item = loc.nth?.(index) ?? (index === 0 ? loc.first() : null);
+            if (!item) break;
+            if (await item.isVisible().catch(() => false)) {
+              return { visible: true, enabled: await item.isEnabled().catch(() => false) };
+            }
+          }
+          return null;
+        };
         const results: SelectorVerificationSummary[] = [];
         for (const slot of slots) {
           let pickerOpened = false;
@@ -1955,29 +1966,47 @@ export class PlaywrightDriver implements BrowserDriver {
               }
             }
           }
+          if (slot === "modelOptionList" && pickerOpened) {
+            const optionSelectors = selectors[slot] ?? [];
+            for (let attempt = 0; attempt < 20; attempt++) {
+              let foundOptions = false;
+              for (const selector of optionSelectors) {
+                try {
+                    const locator = page.locator(selector);
+                    const count = await locator.count();
+                    if (await findVisibleMatch(locator, count)) {
+                      foundOptions = true;
+                      break;
+                  }
+                } catch {
+                  // Another selector in the fallback chain may match the opened menu.
+                }
+              }
+              if (foundOptions) break;
+              await new Promise((resolve) => setTimeout(resolve, 250));
+            }
+          }
           let verified: SelectorVerificationSummary | null = null;
           let observed: SelectorVerificationSummary | null = null;
           try {
             for (const sel of selectors[slot] ?? []) {
               try {
                 const loc = page.locator(sel);
-                let count = await loc.count();
-                if (slot === "modelOptionList" && pickerOpened && count === 0) {
-                  for (let attempt = 0; attempt < 8 && count === 0; attempt++) {
-                    await new Promise((resolve) => setTimeout(resolve, 250));
-                    count = await loc.count();
-                  }
-                }
-                const visible = count === 1 ? await loc.first().isVisible().catch(() => false) : false;
-                const enabled = count === 1 ? await loc.first().isEnabled().catch(() => false) : false;
+                const count = await loc.count();
+                const uniqueControl = slot !== "modelOptionList";
+                const matchState = (uniqueControl ? count === 1 : count > 0)
+                  ? await findVisibleMatch(loc, uniqueControl ? 1 : count)
+                  : null;
+                const visible = matchState !== null;
+                const enabled = matchState?.enabled ?? false;
                 if (!observed || count > observed.matchedCount) {
                   observed = { slot, selector: sel, matchedCount: count, visible, enabled, passed: false };
                 }
-                if (count === 1 && visible) {
+                if ((uniqueControl ? count === 1 : count > 0) && visible) {
                   // `passed` means the selector identifies the intended visible control.
                   // Enabled state is reported separately because an idle send button may
                   // be disabled until the user enters a prompt.
-                  verified = { slot, selector: sel, matchedCount: 1, visible, enabled, passed: true };
+                  verified = { slot, selector: sel, matchedCount: count, visible, enabled, passed: true };
                   break;
                 }
               } catch {
