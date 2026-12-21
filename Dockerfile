@@ -1,4 +1,4 @@
-# WMAdapter v2 — Linux VPS Container (Node 22 + Playwright Chromium + Xvfb)
+# WMAdapter v2 — Linux VPS Container (Node 26 + Playwright Chromium + Xvfb)
 # The base image version must match the `playwright` version in package-lock.json
 # so the bundled Chromium (revision + protocol) is the one the driver expects.
 # (Issue #56: this image previously pinned v1.52.0 / Chromium 136 while the
