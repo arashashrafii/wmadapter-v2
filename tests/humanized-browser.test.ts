@@ -60,6 +60,113 @@ test("selector snapshot classifies login wall, challenge, and readiness timeout"
   }
 });
 
+test("live selector verification waits for a visible SPA composer before counting locators", async () => {
+  const { PlaywrightDriver } = await import("../src/server/browserDriver");
+  const driver = new PlaywrightDriver() as any;
+  const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), "wmadapter-selector-verify-"));
+  let readinessChecks = 0;
+  let locatorChecks = 0;
+  let pickerOpen = false;
+  const events: string[] = [];
+  const page = {
+    url: () => "https://provider.example/chat",
+    on: () => {},
+    goto: async () => {},
+    evaluate: async <T>() => {
+      readinessChecks++;
+      if (readinessChecks < 3) return { interactive: false, password: false, challenge: false } as T;
+      if (readinessChecks === 3) return { interactive: true, password: false, challenge: false } as T;
+      return [] as T;
+    },
+    locator: (selector: string) => ({
+      count: async () => {
+        locatorChecks++;
+        events.push(`count:${selector}`);
+        return selector === ".options" ? (pickerOpen ? 1 : 0) : 1;
+      },
+      first: () => ({
+        isVisible: async () => true,
+        isEnabled: async () => selector !== ".send",
+        click: async () => { if (selector === ".trigger") { pickerOpen = true; events.push("open"); } },
+        press: async (key: string) => { if (selector === ".trigger" && key === "Escape") { pickerOpen = false; events.push("escape"); } },
+      }),
+    }),
+  };
+  driver.loadPlaywright = async () => ({});
+  driver.prepareProfileMaintenance = async () => {};
+  driver.restoreSession = async () => {};
+  driver.openContext = async () => ({ pages: () => [page], newPage: async () => page, close: async () => {} });
+  const selectors = { promptInput: [".prompt"], sendButton: [".send"], modelPickerTrigger: [".trigger"], modelOptionList: [".options"] };
+  try {
+    const results = await driver.verifySelectors(
+      { id: "z_ai_web", name: "Z.ai", enabled: true, profileDir, loginUrl: "https://provider.example/chat" } as any,
+      selectors,
+    );
+    assert.equal(readinessChecks, 4);
+    assert.equal(locatorChecks, 4);
+    assert.equal(results.length, 4);
+    assert.ok(results.every((result: { passed: boolean; matchedCount: number }) => result.passed && result.matchedCount === 1));
+    assert.equal(results.find((result: { slot: string }) => result.slot === "sendButton")?.enabled, false);
+    assert.ok(results.find((result: { slot: string }) => result.slot === "sendButton")?.passed);
+    assert.ok(events.indexOf("open") < events.findIndex((event) => event === "count:.options"));
+    assert.equal(events.at(-1), "escape");
+  } finally {
+    fs.rmSync(profileDir, { recursive: true, force: true });
+  }
+});
+
+test("live selector verification reports real missing counts and distinct readiness failures", async () => {
+  const { PlaywrightDriver } = await import("../src/server/browserDriver");
+  const selectors = Object.fromEntries(
+    ["promptInput", "sendButton", "modelPickerTrigger", "modelOptionList"].map((slot) => [slot, [".missing"]]),
+  );
+  const makeDriver = (state: { interactive: boolean; password: boolean; challenge: boolean }, count = 0) => {
+    const driver = new PlaywrightDriver() as any;
+    const page = {
+      url: () => "https://provider.example/chat",
+      on: () => {}, goto: async () => {}, evaluate: async <T>(fn: () => unknown) =>
+        String(fn).includes("interactive:") ? state as T : [] as T,
+      locator: () => ({ count: async () => count, first: () => ({ isVisible: async () => false, isEnabled: async () => false }) }),
+    };
+    driver.loadPlaywright = async () => ({});
+    driver.prepareProfileMaintenance = async () => {};
+    driver.restoreSession = async () => {};
+    driver.openContext = async () => ({ pages: () => [page], newPage: async () => page, close: async () => {} });
+    return driver;
+  };
+  const cfg = { id: "ai_studio_web", name: "AI Studio", enabled: true, profileDir: fs.mkdtempSync(path.join(os.tmpdir(), "wmadapter-selector-fail-")), loginUrl: "https://provider.example/chat" } as any;
+  try {
+    const missing = await makeDriver({ interactive: true, password: false, challenge: false }, 2).verifySelectors(cfg, selectors);
+    assert.ok(missing.every((result: { matchedCount: number; passed: boolean }) => result.matchedCount === 2 && !result.passed));
+    for (const [state, outcome] of [
+      [{ interactive: false, password: true, challenge: false }, "login_wall"],
+      [{ interactive: false, password: false, challenge: true }, "challenge"],
+      [{ interactive: false, password: false, challenge: false }, "timeout"],
+    ] as const) {
+      await assert.rejects(
+        makeDriver(state).verifySelectors(cfg, selectors),
+        (error: Error & { selectorCaptureOutcome?: string }) => error.selectorCaptureOutcome === outcome,
+      );
+    }
+    await assert.rejects(
+      makeDriver({ interactive: true, password: false, challenge: false }).verifySelectors({ ...cfg, enabled: false }, selectors),
+      (error: Error & { selectorVerificationOutcome?: string }) => error.selectorVerificationOutcome === "disabled",
+    );
+    const navigationFailure = makeDriver({ interactive: true, password: false, challenge: false });
+    navigationFailure.openContext = async () => ({
+      pages: () => [{ url: () => cfg.loginUrl, on: () => {}, goto: async () => { throw new Error("private network detail"); } }],
+      newPage: async () => ({}), close: async () => {},
+    });
+    await assert.rejects(
+      navigationFailure.verifySelectors(cfg, selectors),
+      (error: Error & { selectorVerificationOutcome?: string }) =>
+        error.selectorVerificationOutcome === "navigation_failure" && !error.message.includes("private network detail"),
+    );
+  } finally {
+    fs.rmSync(cfg.profileDir, { recursive: true, force: true });
+  }
+});
+
 /* -------------------------------------------------------------------------- */
 /* Pure planning logic                                                        */
 /* -------------------------------------------------------------------------- */

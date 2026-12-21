@@ -1898,6 +1898,11 @@ export class PlaywrightDriver implements BrowserDriver {
     selectors: Record<SelectorSlotKey, string[]>,
     snapshotHint?: CompactDomSnapshot,
   ): Promise<SelectorVerificationSummary[]> {
+    if (!cfg.enabled) {
+      throw Object.assign(new Error("Selector verification skipped because the provider is disabled"), {
+        selectorVerificationOutcome: "disabled",
+      });
+    }
     const pw = await this.loadPlaywright();
     if (!pw) {
       return this.fallback.verifySelectors(cfg, selectors, snapshotHint);
@@ -1920,7 +1925,14 @@ export class PlaywrightDriver implements BrowserDriver {
         const page = (context.pages()[0] ?? (await context.newPage())) as unknown as PlaywrightLikePage & {
           goto: (url: string, opts?: Record<string, unknown>) => Promise<void>;
         };
-        await page.goto(cfg.loginUrl, { waitUntil: "domcontentloaded", timeout: 20_000 });
+        try {
+          await page.goto(cfg.loginUrl, { waitUntil: "domcontentloaded", timeout: 20_000 });
+        } catch {
+          throw Object.assign(new Error("Provider page navigation failed during selector verification"), {
+            selectorVerificationOutcome: "navigation_failure",
+          });
+        }
+        await waitForInteractiveSnapshot(page, cfg.id);
         const slots: SelectorSlotKey[] = [
           "promptInput",
           "sendButton",
@@ -1929,31 +1941,56 @@ export class PlaywrightDriver implements BrowserDriver {
         ];
         const results: SelectorVerificationSummary[] = [];
         for (const slot of slots) {
+          let pickerOpened = false;
+          let pickerTriggerSelector: string | null = null;
+          if (slot === "modelOptionList") {
+            const trigger = results.find((result) => result.slot === "modelPickerTrigger" && result.passed);
+            if (trigger) {
+              try {
+                await page.locator(trigger.selector).first().click();
+                pickerOpened = true;
+                pickerTriggerSelector = trigger.selector;
+              } catch {
+                // The option-list slot will report its actual live locator state below.
+              }
+            }
+          }
           let verified: SelectorVerificationSummary | null = null;
-          for (const sel of selectors[slot] ?? []) {
-            try {
-              const loc = page.locator(sel);
-              const count = await loc.count();
-              if (count === 1) {
-                const visible = await loc
-                  .first()
-                  .isVisible()
-                  .catch(() => false);
-                const enabled = await loc
-                  .first()
-                  .isEnabled()
-                  .catch(() => false);
-                if (visible && enabled) {
+          let observed: SelectorVerificationSummary | null = null;
+          try {
+            for (const sel of selectors[slot] ?? []) {
+              try {
+                const loc = page.locator(sel);
+                let count = await loc.count();
+                if (slot === "modelOptionList" && pickerOpened && count === 0) {
+                  for (let attempt = 0; attempt < 8 && count === 0; attempt++) {
+                    await new Promise((resolve) => setTimeout(resolve, 250));
+                    count = await loc.count();
+                  }
+                }
+                const visible = count === 1 ? await loc.first().isVisible().catch(() => false) : false;
+                const enabled = count === 1 ? await loc.first().isEnabled().catch(() => false) : false;
+                if (!observed || count > observed.matchedCount) {
+                  observed = { slot, selector: sel, matchedCount: count, visible, enabled, passed: false };
+                }
+                if (count === 1 && visible) {
+                  // `passed` means the selector identifies the intended visible control.
+                  // Enabled state is reported separately because an idle send button may
+                  // be disabled until the user enters a prompt.
                   verified = { slot, selector: sel, matchedCount: 1, visible, enabled, passed: true };
                   break;
                 }
+              } catch {
+                // check next fallback selector
               }
-            } catch {
-              // check next fallback selector
+            }
+          } finally {
+            if (pickerOpened && pickerTriggerSelector) {
+              await page.locator(pickerTriggerSelector).first().press?.("Escape").catch(() => {});
             }
           }
           results.push(
-            verified ?? {
+            verified ?? observed ?? {
               slot,
               selector: selectors[slot]?.[0] ?? "(none)",
               matchedCount: 0,
@@ -1967,8 +2004,12 @@ export class PlaywrightDriver implements BrowserDriver {
       } finally {
         await context.close();
       }
-    } catch {
-      return this.fallback.verifySelectors(cfg, selectors, snapshotHint);
+    } catch (error) {
+      if ((error as { selectorVerificationOutcome?: string; selectorCaptureOutcome?: string } | null)?.selectorVerificationOutcome ||
+          (error as { selectorCaptureOutcome?: string } | null)?.selectorCaptureOutcome) throw error;
+      throw Object.assign(new Error("Selector verification could not complete in the live provider page"), {
+        selectorVerificationOutcome: "navigation_failure",
+      });
     }
   }
 
