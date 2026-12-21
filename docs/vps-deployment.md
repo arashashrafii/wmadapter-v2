@@ -1,5 +1,40 @@
 # VPS & Production Deployment Guide
 
+## Isolated Docker sign-in persistence verification (#70)
+
+The repository includes mock-based coverage for headed sign-in launch and
+storage-state restoration in `tests/provider-signin-parity.test.ts`. These
+tests do not contact providers or prove that a real account login succeeds.
+For real verification, use a disposable checkout and temporary Compose file
+with temporary host directories. Never reuse the product `data/` or
+`profiles/` directories.
+
+1. Build the image from the commit under test and record `git rev-parse HEAD`
+   and `docker image inspect`'s image ID.
+2. Create temporary `data` and `profiles` directories with owner-only
+   permissions. Copy `docker-compose.yml` to a temporary directory and change
+   the published port to `127.0.0.1:11556:3000`, set `container_name` to a
+   unique temporary name, and replace both bind mounts with those temporary
+   directories. Do not copy `.env` or any product state.
+3. Start this isolated compose project, open its local dashboard preview, and
+   have the account owner sign in to DeepSeek, AI Studio, and Z.ai individually
+   and select **Save session**. Do not automate login or record credentials.
+4. For each provider, confirm the dashboard reports the saved session, restart
+   only the isolated gateway with `docker compose restart`, then issue the
+   provider's configured test request. Record preview opened, owner login
+   completed, save completed, post-restart request outcome, and any sanitized
+   provider error separately. A failed upstream request does not by itself
+   establish a session-restore failure.
+5. Mark a provider blocked if the preview, owner account, or provider network
+   access is unavailable. State the exact stage and sanitized evidence. Never
+   describe a blocked or failed provider as successful.
+6. Stop and remove the temporary Compose project and its temporary directories
+   after recording results. Verify the product directories were not mounted.
+
+The automated verification command is
+`node --import tsx --test tests/provider-signin-parity.test.ts`. Its result
+must be reported separately from the owner-driven Docker verification.
+
 WMAdapter v2 is designed to run cleanly on a self-hosted Linux VPS using Docker Compose (recommended for Playwright Chromium + Xvfb isolation) or bare-metal Node.js.
 
 ---
