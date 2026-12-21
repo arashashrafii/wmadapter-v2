@@ -1955,29 +1955,46 @@ export class PlaywrightDriver implements BrowserDriver {
               }
             }
           }
+          if (slot === "modelOptionList" && pickerOpened) {
+            const optionSelectors = selectors[slot] ?? [];
+            for (let attempt = 0; attempt < 20; attempt++) {
+              let foundOptions = false;
+              for (const selector of optionSelectors) {
+                try {
+                  if (await page.locator(selector).count() > 0) {
+                    foundOptions = true;
+                    break;
+                  }
+                } catch {
+                  // Another selector in the fallback chain may match the opened menu.
+                }
+              }
+              if (foundOptions) break;
+              await new Promise((resolve) => setTimeout(resolve, 250));
+            }
+          }
           let verified: SelectorVerificationSummary | null = null;
           let observed: SelectorVerificationSummary | null = null;
           try {
             for (const sel of selectors[slot] ?? []) {
               try {
                 const loc = page.locator(sel);
-                let count = await loc.count();
-                if (slot === "modelOptionList" && pickerOpened && count === 0) {
-                  for (let attempt = 0; attempt < 8 && count === 0; attempt++) {
-                    await new Promise((resolve) => setTimeout(resolve, 250));
-                    count = await loc.count();
-                  }
-                }
-                const visible = count === 1 ? await loc.first().isVisible().catch(() => false) : false;
-                const enabled = count === 1 ? await loc.first().isEnabled().catch(() => false) : false;
+                const count = await loc.count();
+                const uniqueControl = slot !== "modelOptionList";
+                const visible = (uniqueControl ? count === 1 : count > 0)
+                  ? await loc.first().isVisible().catch(() => false)
+                  : false;
+                const enabled = (uniqueControl ? count === 1 : count > 0)
+                  ? await loc.first().isEnabled().catch(() => false)
+                  : false;
                 if (!observed || count > observed.matchedCount) {
                   observed = { slot, selector: sel, matchedCount: count, visible, enabled, passed: false };
                 }
-                if (count === 1 && visible) {
+                if ((uniqueControl ? count === 1 : count > 0) && visible) {
                   // `passed` means the selector identifies the intended visible control.
                   // Enabled state is reported separately because an idle send button may
                   // be disabled until the user enters a prompt.
-                  verified = { slot, selector: sel, matchedCount: 1, visible, enabled, passed: true };
+                  verified = { slot, selector: sel, matchedCount: count, visible, enabled, passed: true };
                   break;
                 }
               } catch {

@@ -13,7 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and reports login walls, challenges, and readiness timeouts with safe details
   instead of returning an empty snapshot. Live selector verification now waits
   for the same readiness signal, opens and closes the model picker when checking
-  its option list, and reports enabled state separately from selector validity (#74).
+  its option list, waits briefly for asynchronous menu options, accepts a visible
+  option collection, and reports enabled state separately from selector validity (#74).
 
 ### Added
 

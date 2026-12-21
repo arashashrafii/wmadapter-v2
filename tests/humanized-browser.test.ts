@@ -67,6 +67,7 @@ test("live selector verification waits for a visible SPA composer before countin
   let readinessChecks = 0;
   let locatorChecks = 0;
   let pickerOpen = false;
+  let optionChecksAfterOpen = 0;
   const events: string[] = [];
   const page = {
     url: () => "https://provider.example/chat",
@@ -82,7 +83,10 @@ test("live selector verification waits for a visible SPA composer before countin
       count: async () => {
         locatorChecks++;
         events.push(`count:${selector}`);
-        return selector === ".options" ? (pickerOpen ? 1 : 0) : 1;
+        if (selector !== ".options") return 1;
+        if (!pickerOpen) return 0;
+        optionChecksAfterOpen++;
+        return optionChecksAfterOpen < 4 ? 0 : 3;
       },
       first: () => ({
         isVisible: async () => true,
@@ -103,9 +107,13 @@ test("live selector verification waits for a visible SPA composer before countin
       selectors,
     );
     assert.equal(readinessChecks, 4);
-    assert.equal(locatorChecks, 4);
+    assert.equal(locatorChecks, 8);
     assert.equal(results.length, 4);
-    assert.ok(results.every((result: { passed: boolean; matchedCount: number }) => result.passed && result.matchedCount === 1));
+    assert.ok(results.filter((result: { slot: string }) => result.slot !== "modelOptionList")
+      .every((result: { passed: boolean; matchedCount: number }) => result.passed && result.matchedCount === 1));
+    const options = results.find((result: { slot: string }) => result.slot === "modelOptionList");
+    assert.equal(options?.matchedCount, 3, "an option-list selector may match several options");
+    assert.equal(options?.passed, true);
     assert.equal(results.find((result: { slot: string }) => result.slot === "sendButton")?.enabled, false);
     assert.ok(results.find((result: { slot: string }) => result.slot === "sendButton")?.passed);
     assert.ok(events.indexOf("open") < events.findIndex((event) => event === "count:.options"));
