@@ -1,5 +1,8 @@
 # Product startup verification (issue #26)
 
+> Historical verification records below preserve the Node versions used at the
+> time of each round. The current supported and CI-verified runtime is Node.js 26.
+
 Deployment checklist for starting the product gateway from a clean checkout.
 Checked in four rounds, each in a clean temporary clone outside the
 worktrees, with a temporary `HOME` and a random throwaway dashboard password.

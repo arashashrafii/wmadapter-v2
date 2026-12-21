@@ -2,7 +2,7 @@
 
 ## Requirements
 
-- Node.js **20.19+**, 22.12+ or 24 (Node 22+ enables the SQLite store)
+- Node.js **26+** (the supported and CI-verified runtime)
 - npm 10+
 - Optional: Google Chrome / Playwright Chromium for real browser sessions
 
