@@ -2040,6 +2040,7 @@ export class PlaywrightDriver implements BrowserDriver {
                       selectorMatchedCount = visibleCount;
                     }
                     relatedOptionCounts.set(selector, { count: visibleCount, enabled: matchedEnabled });
+                    if (visibleCount > 0) break;
                   } catch { /* try the next saved selector */ }
                 }
                 break;
