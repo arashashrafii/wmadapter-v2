@@ -1874,7 +1874,9 @@ export class PlaywrightDriver implements BrowserDriver {
         };
         await page.goto(cfg.loginUrl, { waitUntil: "domcontentloaded", timeout: 20_000 });
         // AI Studio and Z.ai mount controls after the initial document event.
-        return await waitForInteractiveSnapshot(page, cfg.id);
+        return await waitForInteractiveSnapshot(page, cfg.id, {
+          responseSelectors: cfg.selectorProfile.selectors.responseContainer,
+        });
       } finally {
         await context.close();
       }
@@ -1932,7 +1934,9 @@ export class PlaywrightDriver implements BrowserDriver {
             selectorVerificationOutcome: "navigation_failure",
           });
         }
-        await waitForInteractiveSnapshot(page, cfg.id);
+        const snapshot = await waitForInteractiveSnapshot(page, cfg.id, {
+          responseSelectors: selectors.responseContainer,
+        });
         const slots: SelectorSlotKey[] = [
           "promptInput",
           "sendButton",
@@ -2029,6 +2033,10 @@ export class PlaywrightDriver implements BrowserDriver {
             },
           );
         }
+        // Output evidence is separate from controls and never submits a prompt.
+        const responseVerification = verifySelectorsAgainstSnapshot(snapshot, selectors)
+          .find((result) => result.slot === "responseContainer");
+        if (responseVerification) results.push(responseVerification);
         return results;
       } finally {
         await context.close();

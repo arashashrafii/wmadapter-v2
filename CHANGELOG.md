@@ -18,6 +18,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Provider selector diagnostics now include bounded, sanitized response-region
+  structure for DeepSeek, Qwen, AI Studio, and Z.ai. Empty chats are reported as
+  `not observed`; response text and session values are not included (#84).
 - `WMADAPTER_PROXY_URL` (falling back to `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY`,
   with `NO_PROXY` honoured) routes every outbound connection through one proxy
   when a provider has no proxy of its own: both API calls and Playwright/Chromium

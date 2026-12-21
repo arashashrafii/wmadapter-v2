@@ -290,6 +290,7 @@ export interface SelectorVerificationSummary {
   visible: boolean;
   enabled: boolean;
   passed: boolean;
+  observationStatus?: "observed" | "not_observed";
 }
 
 export interface EvolutionProposalRecord {

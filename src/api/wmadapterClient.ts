@@ -185,6 +185,23 @@ export interface CompactDomSnapshot {
   byteLength: number;
   truncated: boolean;
   nodes: InteractiveDomNode[];
+  responseRegions: {
+    status: "observed" | "not_observed";
+    candidates: Array<{
+      tag: string;
+      role: string | null;
+      id: string | null;
+      dataTestId: string | null;
+      dataRole: string | null;
+      dataMessageRole: string | null;
+      dataMessageAuthorRole: string | null;
+      dataTurnRole: string | null;
+      className: string | null;
+      visible: boolean;
+      hasContent: boolean;
+      evidenceSelector: string;
+    }>;
+  };
 }
 
 export interface SelectorVerificationSummary {
@@ -194,6 +211,7 @@ export interface SelectorVerificationSummary {
   visible: boolean;
   enabled: boolean;
   passed: boolean;
+  observationStatus?: "observed" | "not_observed";
 }
 
 export interface HealSelectorsResult {

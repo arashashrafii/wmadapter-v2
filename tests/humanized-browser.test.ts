@@ -16,8 +16,18 @@ import {
   planTyping,
   type HumanPointerPage,
 } from "../src/server/browser/humanize";
-import { attachResponseInterceptor, waitForInteractiveSnapshot } from "../src/server/browser/selectorHealer";
+import {
+  attachResponseInterceptor,
+  extractPlaywrightInteractiveSnapshot,
+  proposeSelectorsDeterministically,
+  responseRegionEvidenceSelectors,
+  verifySelectorsAgainstSnapshot,
+  waitForInteractiveSnapshot,
+  type CompactDomSnapshot,
+  type ResponseRegionCandidate,
+} from "../src/server/browser/selectorHealer";
 import type { PlaywrightLikePage } from "../src/server/browser/selectorHealer";
+import { createDefaultSelectorProfile, type WebProviderId } from "../src/server/store";
 
 test("selector snapshot waits for SPA hydration and captures once controls appear", async () => {
   let polls = 0;
@@ -30,7 +40,7 @@ test("selector snapshot waits for SPA hydration and captures once controls appea
       polls += 1;
       if (polls < 3) return { interactive: false, password: false, challenge: false } as T;
       if (polls === 3) return { interactive: true, password: false, challenge: false } as T;
-      return [] as T;
+      return { nodes: [], responseRegions: [] } as T;
     },
     locator: () => ({ count: async () => 0, first: () => ({ isVisible: async () => false, isEnabled: async () => true, click: async () => {}, fill: async () => {}, innerText: async () => "" }) }),
   } as unknown as PlaywrightLikePage;
@@ -39,6 +49,148 @@ test("selector snapshot waits for SPA hydration and captures once controls appea
   assert.match(readinessSource[0], /textarea, \[contenteditable="true"\], \[role="textbox"\]/);
   assert.doesNotMatch(readinessSource[0], /, button|input:not/);
   assert.deepEqual(snapshot.nodes, []);
+  assert.deepEqual(snapshot.responseRegions, { status: "not_observed", candidates: [] });
+});
+
+test("response-region selectors are proposed only from provider-specific observed evidence", () => {
+  const fixtures: Array<{ providerId: WebProviderId; candidate: ResponseRegionCandidate; expected: string }> = [
+    {
+      providerId: "deepseek_web",
+      candidate: {
+        tag: "div", role: null, id: null, dataTestId: null, dataRole: null,
+        dataMessageRole: null, dataMessageAuthorRole: "assistant", dataTurnRole: null,
+        className: "ds-markdown", visible: true, hasContent: true,
+        evidenceSelector: '[data-message-author-role="assistant"]',
+      },
+      expected: '[data-message-author-role="assistant"]',
+    },
+    {
+      providerId: "qwen_web",
+      candidate: {
+        tag: "div", role: null, id: null, dataTestId: null, dataRole: "assistant",
+        dataMessageRole: null, dataMessageAuthorRole: null, dataTurnRole: null,
+        className: "qwen-markdown", visible: true, hasContent: true,
+        evidenceSelector: '[data-role="assistant"]',
+      },
+      expected: '[data-role="assistant"]',
+    },
+    {
+      providerId: "ai_studio_web",
+      candidate: {
+        tag: "ms-text-chunk", role: null, id: null, dataTestId: null, dataRole: null,
+        dataMessageRole: null, dataMessageAuthorRole: null, dataTurnRole: "Model",
+        className: null, visible: true, hasContent: true,
+        evidenceSelector: '[data-turn-role="Model"]',
+      },
+      expected: '[data-turn-role="Model"]',
+    },
+    {
+      providerId: "z_ai_web",
+      candidate: {
+        tag: "div", role: "article", id: null, dataTestId: null, dataRole: null,
+        dataMessageRole: "assistant", dataMessageAuthorRole: null, dataTurnRole: null,
+        className: "markdown-body", visible: true, hasContent: true,
+        evidenceSelector: '[data-message-role="assistant"]',
+      },
+      expected: '[data-message-role="assistant"]',
+    },
+  ];
+  for (const fixture of fixtures) {
+    const profile = createDefaultSelectorProfile(fixture.providerId);
+    profile.selectors.responseContainer = [".stale-response"];
+    const snapshot: CompactDomSnapshot = {
+      providerId: fixture.providerId, capturedAt: new Date(0).toISOString(),
+      url: `https://${fixture.providerId}.example`, byteLength: 128, truncated: false,
+      nodes: [], responseRegions: { status: "observed", candidates: [fixture.candidate] },
+    };
+    const proposed = proposeSelectorsDeterministically(snapshot, profile);
+    assert.equal(proposed.responseContainer[0], fixture.expected, fixture.providerId);
+    const verified = verifySelectorsAgainstSnapshot(snapshot, proposed)
+      .find((item) => item.slot === "responseContainer");
+    assert.equal(verified?.passed, true, fixture.providerId);
+    assert.equal(verified?.observationStatus, "observed", fixture.providerId);
+  }
+});
+
+test("empty response regions are not observed and leave configured selectors unchanged", () => {
+  for (const providerId of ["deepseek_web", "qwen_web", "ai_studio_web", "z_ai_web"] as const) {
+    const profile = createDefaultSelectorProfile(providerId);
+    const snapshot: CompactDomSnapshot = {
+      providerId, capturedAt: new Date(0).toISOString(), url: `https://${providerId}.example`,
+      byteLength: 0, truncated: false, nodes: [],
+      responseRegions: { status: "not_observed", candidates: [] },
+    };
+    const proposed = proposeSelectorsDeterministically(snapshot, profile);
+    assert.deepEqual(proposed.responseContainer, profile.selectors.responseContainer, providerId);
+    const result = verifySelectorsAgainstSnapshot(snapshot, proposed)
+      .find((item) => item.slot === "responseContainer");
+    assert.equal(result?.passed, false, providerId);
+    assert.equal(result?.observationStatus, "not_observed", providerId);
+  }
+});
+
+test("response metadata excludes content and session values and strips URL query data", async () => {
+  const candidate = {
+    tag: "div", role: null, id: null, dataTestId: "assistant-response", dataRole: null,
+    dataMessageRole: "assistant", dataMessageAuthorRole: null, dataTurnRole: null,
+    className: "assistant-message", visible: true, hasContent: true,
+    evidenceSelector: '[data-testid="assistant-response"]',
+    text: "PRIVATE_ASSISTANT_MESSAGE", ariaLabel: "PRIVATE_DYNAMIC_RESPONSE_LABEL",
+    cookie: "PRIVATE_COOKIE", token: "PRIVATE_TOKEN", storageState: "PRIVATE_STORAGE_STATE",
+  };
+  let evaluatedSource = "";
+  const page = {
+    url: () => "https://provider.example/chat?session=PRIVATE_QUERY#token=PRIVATE_FRAGMENT",
+    on: () => {},
+    evaluate: async <T, Arg>(fn: (arg: Arg) => T, arg: Arg) => {
+      evaluatedSource = String(fn);
+      assert.deepEqual(arg, ['[data-message-author-role="assistant"]', ".ds-markdown", '[data-testid="assistant-response"]']);
+      return { nodes: [], responseRegions: [candidate] } as T;
+    },
+    locator: () => ({ count: async () => 0, first: () => ({ isVisible: async () => false, isEnabled: async () => false, click: async () => {}, fill: async () => {}, innerText: async () => "" }) }),
+  } as unknown as PlaywrightLikePage;
+  const snapshot = await extractPlaywrightInteractiveSnapshot(page, "deepseek_web", ['[data-testid="assistant-response"]']);
+  const serialized = JSON.stringify(snapshot);
+  for (const secret of ["PRIVATE_ASSISTANT_MESSAGE", "PRIVATE_DYNAMIC_RESPONSE_LABEL", "PRIVATE_COOKIE", "PRIVATE_TOKEN", "PRIVATE_STORAGE_STATE", "PRIVATE_QUERY", "PRIVATE_FRAGMENT"]) {
+    assert.equal(serialized.includes(secret), false, secret);
+  }
+  assert.equal(snapshot.url, "https://provider.example");
+  assert.equal(snapshot.responseRegions.status, "observed");
+  assert.equal("ariaLabel" in snapshot.responseRegions.candidates[0], false);
+  assert.doesNotMatch(evaluatedSource, /document\.cookie|localStorage|sessionStorage/);
+  assert.doesNotMatch(evaluatedSource.slice(evaluatedSource.indexOf("for (const selector of selectors)")), /innerText|ariaLabel:/);
+  assert.match(evaluatedSource, /break scanResponseSelectors/);
+});
+
+test("response-region scan retains semantic candidates when configured selectors are stale", () => {
+  const expected = {
+    deepseek_web: ['[data-message-author-role="assistant"]', ".ds-markdown", ".stale-selector"],
+    qwen_web: ['[data-role="assistant"]', ".qwen-markdown", ".stale-selector"],
+    ai_studio_web: ['[data-turn-role="Model"]', '[data-message-role="model"]', "ms-text-chunk", ".stale-selector"],
+    z_ai_web: ['[data-message-role="assistant"]', ".markdown-body", ".stale-selector"],
+  } as const;
+  for (const providerId of ["deepseek_web", "qwen_web", "ai_studio_web", "z_ai_web"] as const) {
+    assert.deepEqual(responseRegionEvidenceSelectors(providerId, [".stale-selector"]), expected[providerId]);
+  }
+});
+
+test("response-region metadata is capped together with the control snapshot", async () => {
+  const page = {
+    url: () => "https://provider.example", on: () => {},
+    evaluate: async <T>() => ({
+      nodes: [],
+      responseRegions: Array.from({ length: 24 }, (_, index) => ({
+        tag: "div", role: null, id: `response-${index}`, dataTestId: null, dataRole: null,
+        dataMessageRole: "assistant", dataMessageAuthorRole: null, dataTurnRole: null,
+        className: "very-long-semantic-response-class-".repeat(3), visible: true, hasContent: true,
+        evidenceSelector: `[data-message-role="assistant-${index}"]`,
+      })),
+    }) as T,
+    locator: () => ({ count: async () => 0, first: () => ({ isVisible: async () => false, isEnabled: async () => false, click: async () => {}, fill: async () => {}, innerText: async () => "" }) }),
+  } as unknown as PlaywrightLikePage;
+  const snapshot = await extractPlaywrightInteractiveSnapshot(page, "z_ai_web");
+  assert.ok(snapshot.byteLength <= 4_300);
+  assert.equal(snapshot.truncated, true);
 });
 
 test("selector snapshot classifies login wall, challenge, and readiness timeout", async () => {
@@ -77,7 +229,7 @@ test("live selector verification waits for a visible SPA composer before countin
       readinessChecks++;
       if (readinessChecks < 3) return { interactive: false, password: false, challenge: false } as T;
       if (readinessChecks === 3) return { interactive: true, password: false, challenge: false } as T;
-      return [] as T;
+      return { nodes: [], responseRegions: [] } as T;
     },
     locator: (selector: string) => ({
       count: async () => {
@@ -112,16 +264,18 @@ test("live selector verification waits for a visible SPA composer before countin
     );
     assert.equal(readinessChecks, 4);
     assert.equal(locatorChecks, 8);
-    assert.equal(results.length, 4);
-    assert.ok(results.filter((result: { slot: string }) => result.slot !== "modelOptionList")
+    assert.equal(results.length, 5);
+    assert.ok(results.filter((result: { slot: string }) => result.slot !== "modelOptionList" && result.slot !== "responseContainer")
       .every((result: { passed: boolean; matchedCount: number }) => result.passed && result.matchedCount === 1));
     const options = results.find((result: { slot: string }) => result.slot === "modelOptionList");
     assert.equal(options?.matchedCount, 3, "an option-list selector may match several options");
     assert.equal(options?.passed, true);
+    assert.equal(results.find((result: { slot: string }) => result.slot === "responseContainer")?.observationStatus, "not_observed");
     assert.equal(results.find((result: { slot: string }) => result.slot === "sendButton")?.enabled, false);
     assert.ok(results.find((result: { slot: string }) => result.slot === "sendButton")?.passed);
     assert.ok(events.indexOf("open") < events.findIndex((event) => event === "count:.options"));
     assert.equal(events.at(-1), "escape");
+    assert.equal(events.some((event) => event.includes("response")), false);
   } finally {
     fs.rmSync(profileDir, { recursive: true, force: true });
   }
@@ -137,7 +291,7 @@ test("live selector verification reports real missing counts and distinct readin
     const page = {
       url: () => "https://provider.example/chat",
       on: () => {}, goto: async () => {}, evaluate: async <T>(fn: () => unknown) =>
-        String(fn).includes("interactive:") ? state as T : [] as T,
+        String(fn).includes("interactive:") ? state as T : { nodes: [], responseRegions: [] } as T,
       locator: () => ({ count: async () => count, first: () => ({ isVisible: async () => false, isEnabled: async () => false }) }),
     };
     driver.loadPlaywright = async () => ({});
@@ -149,7 +303,9 @@ test("live selector verification reports real missing counts and distinct readin
   const cfg = { id: "ai_studio_web", name: "AI Studio", enabled: true, profileDir: fs.mkdtempSync(path.join(os.tmpdir(), "wmadapter-selector-fail-")), loginUrl: "https://provider.example/chat" } as any;
   try {
     const missing = await makeDriver({ interactive: true, password: false, challenge: false }, 2).verifySelectors(cfg, selectors);
-    assert.ok(missing.every((result: { matchedCount: number; passed: boolean }) => result.matchedCount === 2 && !result.passed));
+    assert.ok(missing.filter((result: { slot: string }) => result.slot !== "responseContainer")
+      .every((result: { matchedCount: number; passed: boolean }) => result.matchedCount === 2 && !result.passed));
+    assert.equal(missing.find((result: { slot: string }) => result.slot === "responseContainer")?.observationStatus, "not_observed");
     for (const [state, outcome] of [
       [{ interactive: false, password: true, challenge: false }, "login_wall"],
       [{ interactive: false, password: false, challenge: true }, "challenge"],
