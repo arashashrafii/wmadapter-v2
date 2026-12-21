@@ -95,7 +95,7 @@ Persistent state is mounted into two host directories defined in `docker-compose
 
 ## 3. Option B: Bare-Metal Node.js (Without Docker)
 
-1. Install **Node.js 20+** and Playwright Chromium OS dependencies:
+1. Install **Node.js 26+** and Playwright Chromium OS dependencies:
    ```bash
    npm install
    npm install --no-save playwright

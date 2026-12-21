@@ -132,7 +132,7 @@ docs/                         architecture, development, ADRs, providers
 
 ### Install locally
 
-Requirements are Bash, npm, and Node.js 20.19+ on the 20.x line or 22.12+.
+Requirements are Bash, npm, and Node.js 26+.
 From the checkout, run:
 
 ```bash
@@ -188,7 +188,7 @@ gateway, run `wmadapter-v2 serve --test` and set
 
 ### Option A: Local Development
 
-Requirements: **Node.js 20.19+ or 22.12+** and `npm`.
+Requirements: **Node.js 26+** and `npm`.
 
 ```bash
 git clone https://github.com/arashashrafii/wmadapter-v2.git
@@ -326,8 +326,8 @@ the same AES-256-GCM envelope; only ciphertext reaches the database.
   The database is then the only source of truth.
 - **Rollback:** `WMADAPTER_STORE=json` keeps using `store.json` (now fsynced with an
   atomic rename). `WMADAPTER_STORE=sqlite` fails fast instead of falling back.
-- **Runtime:** `node:sqlite` is built into Node 22.5+/24, so there is no native build
-  step. On older runtimes the gateway automatically uses the JSON store.
+- **Runtime:** `node:sqlite` is built into the supported Node.js 26 runtime, so
+  there is no native build step.
 - **Backups:** `GET /admin/backup` exports the JSON snapshot; restoring it writes back
   through the same transactional path.
 
