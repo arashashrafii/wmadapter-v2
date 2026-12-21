@@ -2560,7 +2560,7 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
                     )}
                   </div>
                   <p className="text-[11px] text-slate-500">
-                    A selector passes when it matches one visible control. Enabled is reported separately because Send may be disabled until a prompt is entered.
+                    Controls pass when one visible match is found. Response regions pass only when visible content is already present. An empty chat is reported as NOT OBSERVED.
                   </p>
 
                   <div className="grid grid-cols-1 gap-1.5">
@@ -2570,7 +2570,9 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
                         className="flex flex-wrap items-center justify-between gap-2 rounded border border-slate-800 bg-[#0B101B] px-3 py-2 font-mono text-[11px]"
                       >
                         <div className="flex items-center gap-2 min-w-0 flex-1">
-                          {v.passed ? (
+                          {v.observationStatus === "not_observed" ? (
+                            <span className="w-3.5 text-center text-slate-500 shrink-0">—</span>
+                          ) : v.passed ? (
                             <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
                           ) : (
                             <XCircle className="h-3.5 w-3.5 text-rose-400 shrink-0" />
@@ -2585,10 +2587,18 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
                           </span>
                           <span
                             className={
-                              v.passed ? "font-semibold text-emerald-400" : "font-semibold text-rose-400"
+                              v.observationStatus === "not_observed"
+                                ? "font-semibold text-slate-400"
+                                : v.passed
+                                  ? "font-semibold text-emerald-400"
+                                  : "font-semibold text-rose-400"
                             }
                           >
-                            {v.passed ? "PASS" : "FAIL"}
+                            {v.observationStatus === "not_observed"
+                              ? "NOT OBSERVED"
+                              : v.passed
+                                ? "PASS"
+                                : "FAIL"}
                           </span>
                         </div>
                       </div>
@@ -2602,7 +2612,7 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
                       </div>
                       <div className="space-y-1 font-mono text-[11px]">
                         {(
-                          ["promptInput", "sendButton", "modelPickerTrigger", "modelOptionList"] as const
+                          ["promptInput", "sendButton", "modelPickerTrigger", "modelOptionList", "responseContainer"] as const
                         ).map((slotKey) => (
                           <div key={slotKey} className="flex flex-wrap items-baseline gap-2">
                             <span className="text-cyan-300 w-36 shrink-0">{slotKey}:</span>
@@ -2619,10 +2629,10 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
                     <details className="rounded border border-slate-800 bg-[#0B101B]">
                       <summary className="cursor-pointer px-3 py-2 font-mono text-[11px] text-slate-400 hover:text-slate-200">
                         Sanitized DOM Snapshot ({healResult.snapshot.byteLength}B ·{" "}
-                        {healResult.snapshot.nodes.length} interactive nodes)
+                        {healResult.snapshot.nodes.length} controls · response {healResult.snapshot.responseRegions.status})
                       </summary>
                       <pre className="max-h-48 overflow-auto border-t border-slate-800 p-3 font-mono text-[10px] text-slate-300">
-                        {JSON.stringify(healResult.snapshot.nodes, null, 2)}
+                        {JSON.stringify({ controls: healResult.snapshot.nodes, responseRegions: healResult.snapshot.responseRegions }, null, 2)}
                       </pre>
                     </details>
                   )}

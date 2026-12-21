@@ -683,7 +683,7 @@ export const EvolutionCenterPage: React.FC<EvolutionCenterPageProps> = ({
                   {p.selectorVerification && p.selectorVerification.length > 0 && (
                     <div className="space-y-1.5">
                       <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-                        Live Selector Verification (unique · visible)
+                        Live Selector Verification (controls unique · response regions observed)
                       </div>
                       <p className="text-[11px] text-slate-500">
                         Enabled is diagnostic state. An idle Send button may be disabled while its visible selector is valid.
@@ -695,7 +695,9 @@ export const EvolutionCenterPage: React.FC<EvolutionCenterPageProps> = ({
                             className="flex items-center justify-between gap-2 rounded border border-slate-800 bg-[#0B101B] px-3 py-1.5 font-mono text-[11px]"
                           >
                             <span className="flex items-center gap-1.5 truncate text-slate-200">
-                              {v.passed ? (
+                              {v.observationStatus === "not_observed" ? (
+                                <span className="w-3.5 text-center text-slate-500 shrink-0">—</span>
+                              ) : v.passed ? (
                                 <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
                               ) : (
                                 <XCircle className="h-3.5 w-3.5 text-rose-400 shrink-0" />
@@ -704,11 +706,19 @@ export const EvolutionCenterPage: React.FC<EvolutionCenterPageProps> = ({
                             </span>
                             <span
                               className={`shrink-0 tabular-nums ${
-                                v.passed ? "text-emerald-400" : "text-rose-400"
+                                v.observationStatus === "not_observed"
+                                  ? "text-slate-400"
+                                  : v.passed
+                                    ? "text-emerald-400"
+                                    : "text-rose-400"
                               }`}
                             >
                               cnt={v.matchedCount} · {v.visible ? "vis" : "hid"} · {v.enabled ? "en" : "dis"} ·{" "}
-                              {v.passed ? "PASS" : "FAIL"}
+                              {v.observationStatus === "not_observed"
+                                ? "NOT OBSERVED"
+                                : v.passed
+                                  ? "PASS"
+                                  : "FAIL"}
                             </span>
                           </div>
                         ))}

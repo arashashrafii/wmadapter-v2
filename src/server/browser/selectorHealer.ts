@@ -26,6 +26,41 @@ export interface InteractiveDomNode {
   enabled: boolean;
 }
 
+/** Safe structural evidence for an output region. Never contains node text. */
+export interface ResponseRegionCandidate {
+  tag: string;
+  role: string | null;
+  id: string | null;
+  dataTestId: string | null;
+  dataRole: string | null;
+  dataMessageRole: string | null;
+  dataMessageAuthorRole: string | null;
+  dataTurnRole: string | null;
+  className: string | null;
+  visible: boolean;
+  hasContent: boolean;
+  evidenceSelector: string;
+}
+
+export interface ResponseRegionSnapshot {
+  status: "observed" | "not_observed";
+  candidates: ResponseRegionCandidate[];
+}
+
+const PROVIDER_RESPONSE_EVIDENCE_SELECTORS: Record<WebProviderId, string[]> = {
+  deepseek_web: ['[data-message-author-role="assistant"]', ".ds-markdown"],
+  qwen_web: ['[data-role="assistant"]', ".qwen-markdown"],
+  ai_studio_web: ['[data-turn-role="Model"]', '[data-message-role="model"]', "ms-text-chunk"],
+  z_ai_web: ['[data-message-role="assistant"]', ".markdown-body"],
+};
+
+export function responseRegionEvidenceSelectors(
+  providerId: WebProviderId,
+  configuredSelectors: string[],
+): string[] {
+  return [...new Set([...PROVIDER_RESPONSE_EVIDENCE_SELECTORS[providerId], ...configuredSelectors])];
+}
+
 export interface CompactDomSnapshot {
   providerId: WebProviderId;
   capturedAt: string;
@@ -33,6 +68,7 @@ export interface CompactDomSnapshot {
   byteLength: number;
   truncated: boolean;
   nodes: InteractiveDomNode[];
+  responseRegions: ResponseRegionSnapshot;
 }
 
 export interface HealSelectorsResult {
@@ -77,7 +113,12 @@ export type SelectorCaptureOutcome = "login_wall" | "challenge" | "timeout";
 export async function waitForInteractiveSnapshot(
   page: PlaywrightLikePage,
   providerId: WebProviderId,
-  opts: { timeoutMs?: number; pollMs?: number; pause?: (ms: number) => Promise<void> } = {},
+  opts: {
+    timeoutMs?: number;
+    pollMs?: number;
+    pause?: (ms: number) => Promise<void>;
+    responseSelectors?: string[];
+  } = {},
 ): Promise<CompactDomSnapshot> {
   const deadline = Date.now() + (opts.timeoutMs ?? 8_000);
   const pause = opts.pause ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
@@ -99,7 +140,7 @@ export async function waitForInteractiveSnapshot(
         '[class*="cf-turnstile"], iframe[src*="challenges.cloudflare.com"], [class*="captcha"], #captcha-container, #challenge-container',
       )),
     })).catch(() => ({ interactive: false, password: false, challenge: false }));
-    if (state.interactive) return extractPlaywrightInteractiveSnapshot(page, providerId);
+    if (state.interactive) return extractPlaywrightInteractiveSnapshot(page, providerId, opts.responseSelectors);
     sawLoginWall ||= state.password;
     sawChallenge ||= state.challenge;
     await pause(opts.pollMs ?? 250);
@@ -149,8 +190,10 @@ export interface AnchorLocator {
 export async function extractPlaywrightInteractiveSnapshot(
   page: PlaywrightLikePage,
   providerId: WebProviderId,
+  responseSelectors: string[] = [],
 ): Promise<CompactDomSnapshot> {
-  const rawNodes = await page.evaluate(() => {
+  const scanSelectors = responseRegionEvidenceSelectors(providerId, responseSelectors);
+  const rawSnapshot = await page.evaluate((selectors: string[]) => {
     const query =
       'textarea, input:not([type="password"]):not([type="hidden"]), [contenteditable="true"], button, [role="textbox"], [role="combobox"], [role="listbox"], [role="option"]';
     const els = Array.from(document.querySelectorAll(query));
@@ -184,12 +227,52 @@ export async function extractPlaywrightInteractiveSnapshot(
         enabled: !isDisabled,
       });
     }
-    return list;
-  });
+    const responseRegions: ResponseRegionCandidate[] = [];
+    const seen = new Set<Element>();
+    let responseRegionsTruncated = false;
+    for (const selector of selectors) {
+      let matches: Element[];
+      try {
+        matches = Array.from(document.querySelectorAll(selector));
+      } catch {
+        continue;
+      }
+      for (const element of matches) {
+        if (seen.has(element)) continue;
+        if (responseRegions.length >= 24) {
+          responseRegionsTruncated = true;
+          continue;
+        }
+        seen.add(element);
+        const htmlEl = element as HTMLElement;
+        const rect = htmlEl.getBoundingClientRect();
+        const style = window.getComputedStyle(htmlEl);
+        const visible = rect.width > 0 && rect.height > 0 &&
+          style.visibility !== "hidden" && style.display !== "none";
+        // Inspect presence only. Never serialize response text or session data.
+        const hasContent = Boolean((htmlEl.textContent || "").trim());
+        responseRegions.push({
+          tag: htmlEl.tagName.toLowerCase(),
+          role: htmlEl.getAttribute("role"),
+          id: htmlEl.id ? htmlEl.id.slice(0, 48) : null,
+          dataTestId: htmlEl.getAttribute("data-testid")?.slice(0, 48) ?? null,
+          dataRole: htmlEl.getAttribute("data-role")?.slice(0, 48) ?? null,
+          dataMessageRole: htmlEl.getAttribute("data-message-role")?.slice(0, 48) ?? null,
+          dataMessageAuthorRole: htmlEl.getAttribute("data-message-author-role")?.slice(0, 48) ?? null,
+          dataTurnRole: htmlEl.getAttribute("data-turn-role")?.slice(0, 48) ?? null,
+          className: (htmlEl.getAttribute("class") || "").slice(0, 120) || null,
+          visible,
+          hasContent,
+          evidenceSelector: selector,
+        });
+      }
+    }
+    return { nodes: list, responseRegions, responseRegionsTruncated };
+  }, scanSelectors);
 
   const nodes: InteractiveDomNode[] = [];
   let truncated = false;
-  for (const node of rawNodes) {
+  for (const node of rawSnapshot.nodes) {
     const candidate = [...nodes, node];
     if (Buffer.byteLength(JSON.stringify(candidate), "utf8") > 3900) {
       truncated = true;
@@ -198,15 +281,53 @@ export async function extractPlaywrightInteractiveSnapshot(
     nodes.push(node);
   }
 
-  const serialized = JSON.stringify(nodes);
+  const rawResponseRegions: ResponseRegionCandidate[] = (rawSnapshot.responseRegions ?? []).slice(0, 24).map((raw) => ({
+    tag: String(raw.tag ?? "").slice(0, 24),
+    role: typeof raw.role === "string" ? raw.role.slice(0, 40) : null,
+    id: typeof raw.id === "string" ? raw.id.slice(0, 48) : null,
+    dataTestId: typeof raw.dataTestId === "string" ? raw.dataTestId.slice(0, 48) : null,
+    dataRole: typeof raw.dataRole === "string" ? raw.dataRole.slice(0, 48) : null,
+    dataMessageRole: typeof raw.dataMessageRole === "string" ? raw.dataMessageRole.slice(0, 48) : null,
+    dataMessageAuthorRole: typeof raw.dataMessageAuthorRole === "string" ? raw.dataMessageAuthorRole.slice(0, 48) : null,
+    dataTurnRole: typeof raw.dataTurnRole === "string" ? raw.dataTurnRole.slice(0, 48) : null,
+    className: typeof raw.className === "string" ? raw.className.slice(0, 120) : null,
+    visible: raw.visible === true,
+    hasContent: raw.hasContent === true,
+    evidenceSelector: String(raw.evidenceSelector ?? "").slice(0, 180),
+  }));
+  const responseRegions: ResponseRegionCandidate[] = [];
+  let truncatedResponseRegions = rawSnapshot.responseRegionsTruncated === true;
+  for (const candidate of rawResponseRegions) {
+    if (responseRegions.length >= 24) break;
+    if (Buffer.byteLength(JSON.stringify({ nodes, responseRegions: [...responseRegions, candidate] }), "utf8") > 4_300) {
+      truncatedResponseRegions = true;
+      break;
+    }
+    responseRegions.push(candidate);
+  }
+  const serialized = JSON.stringify({ nodes, responseRegions });
   return {
     providerId,
     capturedAt: new Date().toISOString(),
-    url: page.url(),
+    url: safeSnapshotUrl(page.url()),
     byteLength: Buffer.byteLength(serialized, "utf8"),
-    truncated,
+    truncated: truncated || truncatedResponseRegions,
     nodes,
+    responseRegions: {
+      status: responseRegions.some((candidate) => candidate.visible && candidate.hasContent)
+        ? "observed"
+        : "not_observed",
+      candidates: responseRegions,
+    },
   };
+}
+
+function safeSnapshotUrl(rawUrl: string): string {
+  try {
+    return new URL(rawUrl).origin;
+  } catch {
+    return "";
+  }
 }
 
 /**
@@ -581,7 +702,7 @@ export function buildSimulatedDriftedSnapshot(cfg: StoredWebProviderConfig): Com
     return {
       providerId: cfg.id,
       capturedAt: now,
-      url: cfg.loginUrl,
+      url: safeSnapshotUrl(cfg.loginUrl),
       byteLength: 1420,
       truncated: false,
       nodes: [
@@ -642,13 +763,14 @@ export function buildSimulatedDriftedSnapshot(cfg: StoredWebProviderConfig): Com
           enabled: true,
         },
       ],
+      responseRegions: { status: "not_observed", candidates: [] },
     };
   }
 
   return {
     providerId: cfg.id,
     capturedAt: now,
-    url: cfg.loginUrl,
+    url: safeSnapshotUrl(cfg.loginUrl),
     byteLength: 1280,
     truncated: false,
     nodes: [
@@ -709,6 +831,7 @@ export function buildSimulatedDriftedSnapshot(cfg: StoredWebProviderConfig): Com
         enabled: true,
       },
     ],
+    responseRegions: { status: "not_observed", candidates: [] },
   };
 }
 
@@ -719,6 +842,20 @@ function buildSelectorFromNode(n: InteractiveDomNode): string {
   if (n.id) return `#${n.id}`;
   if (n.role) return `${n.tag}[role="${n.role}"]`;
   return n.tag;
+}
+
+function buildSelectorFromResponseRegion(candidate: ResponseRegionCandidate): string | null {
+  if (candidate.dataTestId) return `[data-testid="${candidate.dataTestId}"]`;
+  if (candidate.dataMessageAuthorRole) return `[data-message-author-role="${candidate.dataMessageAuthorRole}"]`;
+  if (candidate.dataMessageRole) return `[data-message-role="${candidate.dataMessageRole}"]`;
+  if (candidate.dataTurnRole) return `[data-turn-role="${candidate.dataTurnRole}"]`;
+  if (candidate.dataRole) return `[data-role="${candidate.dataRole}"]`;
+  if (candidate.id) return `#${candidate.id}`;
+  const stableClass = candidate.className
+    ?.split(/\s+/)
+    .find((name) => /^[a-z][a-z0-9_-]{2,40}$/i.test(name) && !/\d{5,}/.test(name));
+  if (stableClass) return `.${stableClass}`;
+  return candidate.evidenceSelector || null;
 }
 
 export function proposeSelectorsDeterministically(
@@ -775,6 +912,14 @@ export function proposeSelectorsDeterministically(
     next.modelOptionList = [sel, ...next.modelOptionList.filter((x) => x !== sel)].slice(0, 5);
   }
 
+  if (snapshot.responseRegions?.status === "observed") {
+    const candidate = snapshot.responseRegions.candidates.find((region) => region.visible && region.hasContent);
+    const selector = candidate ? buildSelectorFromResponseRegion(candidate) : null;
+    if (selector) {
+      next.responseContainer = [selector, ...next.responseContainer.filter((item) => item !== selector)].slice(0, 5);
+    }
+  }
+
   return next;
 }
 
@@ -791,6 +936,7 @@ export function verifySelectorsAgainstSnapshot(
     "sendButton",
     "modelPickerTrigger",
     "modelOptionList",
+    "responseContainer",
   ];
 
   const matchesNode = (sel: string, n: InteractiveDomNode): boolean => {
@@ -821,6 +967,48 @@ export function verifySelectorsAgainstSnapshot(
 
   return slotsToCheck.map((slot) => {
     const chain = selectors[slot] ?? [];
+    if (slot === "responseContainer") {
+      const observationStatus = snapshot.responseRegions?.status ?? "not_observed";
+      if (observationStatus === "not_observed") {
+        return {
+          slot,
+          selector: chain[0] ?? "(none)",
+          matchedCount: 0,
+          visible: false,
+          enabled: false,
+          passed: false,
+          observationStatus,
+        };
+      }
+      for (const sel of chain) {
+        const matched = (snapshot.responseRegions?.candidates ?? []).filter(
+          (candidate) =>
+            (candidate.evidenceSelector === sel || buildSelectorFromResponseRegion(candidate) === sel) &&
+            candidate.visible &&
+            candidate.hasContent,
+        );
+        if (matched.length > 0) {
+          return {
+            slot,
+            selector: sel,
+            matchedCount: matched.length,
+            visible: true,
+            enabled: true,
+            passed: true,
+            observationStatus: "observed" as const,
+          };
+        }
+      }
+      return {
+        slot,
+        selector: chain[0] ?? "(none)",
+        matchedCount: 0,
+        visible: false,
+        enabled: false,
+        passed: false,
+        observationStatus: "observed" as const,
+      };
+    }
     for (const sel of chain) {
       const matched = snapshot.nodes.filter((n) => matchesNode(sel, n));
       if (matched.length === 1 && matched[0].visible && matched[0].enabled) {
@@ -880,7 +1068,7 @@ export class SelectorHealerService {
         `Reason: ${params.reason ?? "DOM_DRIFT detected on UI anchor"}.`,
         `Current selectors: ${JSON.stringify(currentProfile.selectors)}`,
         `Sanitized interactive DOM snapshot: ${JSON.stringify(params.snapshot.nodes)}`,
-        `Return ONLY a JSON object with keys promptInput, sendButton, modelPickerTrigger, modelOptionList mapping to arrays of 2-4 CSS/ARIA selectors prioritizing [data-testid], [aria-label], [placeholder], and [role].`,
+        `Return ONLY a JSON object with keys promptInput, sendButton, modelPickerTrigger, modelOptionList mapping to arrays of 2-4 CSS/ARIA selectors prioritizing [data-testid], [aria-label], [placeholder], and [role]. Do not return responseContainer.`,
       ].join("\n");
 
       try {
@@ -892,6 +1080,12 @@ export class SelectorHealerService {
             .trim();
           const parsed = JSON.parse(cleaned) as Record<string, unknown>;
           proposedSelectors = sanitizeSelectorMap(parsed, proposedSelectors);
+          // Response selectors are evidence-only. A model cannot invent a
+          // response region or override an explicit not-observed result.
+          proposedSelectors.responseContainer = proposeSelectorsDeterministically(
+            params.snapshot,
+            currentProfile,
+          ).responseContainer;
           usedModel = healModel;
         }
       } catch {
@@ -919,7 +1113,8 @@ export class SelectorHealerService {
       evidence: [
         `Drift reason: ${params.reason ?? "Primary anchor selector did not resolve"}`,
         `Interactive snapshot: ${params.snapshot.nodes.length} nodes (${params.snapshot.byteLength} bytes)`,
-        `Live verification: ${verifications.filter((v) => v.passed).length}/${verifications.length} slots passed (count=1, visible, enabled)`,
+        `Response regions: ${params.snapshot.responseRegions.status} (${params.snapshot.responseRegions.candidates.length} sanitized structural candidates; response text omitted)`,
+        `Live verification: ${verifications.filter((v) => v.passed).length}/${verifications.length} slots passed; controls require one visible match and response regions require visible content`,
       ],
       beforeState: currentProfile.selectors,
       afterState: proposedSelectors,
