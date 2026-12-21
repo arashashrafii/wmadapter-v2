@@ -66,6 +66,42 @@ export interface PlaywrightLikePage {
   };
 }
 
+export type SelectorCaptureOutcome = "login_wall" | "challenge" | "timeout";
+
+/** Polls structural page state while a provider SPA hydrates, then captures DOM. */
+export async function waitForInteractiveSnapshot(
+  page: PlaywrightLikePage,
+  providerId: WebProviderId,
+  opts: { timeoutMs?: number; pollMs?: number; pause?: (ms: number) => Promise<void> } = {},
+): Promise<CompactDomSnapshot> {
+  const deadline = Date.now() + (opts.timeoutMs ?? 8_000);
+  const pause = opts.pause ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  let sawLoginWall = false;
+  let sawChallenge = false;
+  while (Date.now() < deadline) {
+    const state = await page.evaluate(() => ({
+      interactive: document.querySelectorAll(
+        'textarea, input:not([type="password"]):not([type="hidden"]), [contenteditable="true"], button, [role="textbox"], [role="combobox"], [role="listbox"], [role="option"]',
+      ).length > 0,
+      password: Boolean(document.querySelector('input[type="password"]')),
+      challenge: Boolean(document.querySelector(
+        '[class*="cf-turnstile"], iframe[src*="challenges.cloudflare.com"], [class*="captcha"], #captcha-container, #challenge-container',
+      )),
+    })).catch(() => ({ interactive: false, password: false, challenge: false }));
+    if (state.interactive) return extractPlaywrightInteractiveSnapshot(page, providerId);
+    sawLoginWall ||= state.password;
+    sawChallenge ||= state.challenge;
+    await pause(opts.pollMs ?? 250);
+  }
+  const outcome: SelectorCaptureOutcome = sawChallenge ? "challenge" : sawLoginWall ? "login_wall" : "timeout";
+  const message = outcome === "challenge"
+    ? "Provider challenge detected while waiting for chat controls"
+    : outcome === "login_wall"
+      ? "Provider login required before selector capture"
+      : "Provider chat controls did not become ready before selector capture timed out";
+  throw Object.assign(new Error(message), { selectorCaptureOutcome: outcome });
+}
+
 export interface ResponseTapHandle {
   waitForText: (timeoutMs: number) => Promise<string | null>;
   getLatestText: () => string | null;
