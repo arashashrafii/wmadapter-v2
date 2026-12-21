@@ -72,6 +72,9 @@ node --import tsx --test tests/audit-e2e.test.ts
   Chrome exists) drives a local mock console with a real browser.
 - `tests/store-sqlite.test.ts` covers migration, encryption at rest and
   concurrent writes; it skips when `node:sqlite` is unavailable.
+- `tests/humanized-browser.test.ts` also covers selector snapshot readiness,
+  login/challenge classification, response-tap parsing, DeepSeek token
+  normalization, and provider-profile discovery using mocks.
 
 Browser tests skip automatically when `/usr/bin/google-chrome` does not exist;
 set `WMADAPTER_BROWSER_EXECUTABLE` to another Chrome binary to run them.
@@ -86,8 +89,10 @@ set `WMADAPTER_BROWSER_EXECUTABLE` to another Chrome binary to run them.
    `http/helpers.ts` should be testable without Express or a browser.
 4. **Persistence changes go through the backend seam.** Implement
    `StorePersistenceBackend` instead of writing files from feature code.
-5. **Provider DOM code is isolated.** DeepSeek/Qwen-specific selectors and
-   interaction belong in `providers/` or the driver, never in the router.
+5. **Provider DOM code stays below the router.** Current provider-specific
+   selectors and interaction live in `browserDriver.ts` and, for AI Studio,
+   `providers/aiStudioWeb.ts`. The router handles provider policy and normalized
+   results, not page selectors.
 6. **Errors are typed.** Throw `HttpError` with a status and message; the
    terminal handler maps it to the OpenAI error envelope.
 7. **No secrets in code or logs.** Use `encryptSecret` / `decryptSecret` and the
@@ -109,13 +114,34 @@ to `tests/audit-e2e.test.ts`.
 
 ### Adding a browser provider
 
-1. Add the provider id and defaults in `src/server/store.ts`
-   (`WEB_PROVIDER_IDS`, `createDefaultWebProviders`, selector profile).
-2. Implement the adapter under `src/server/providers/` if it needs a different
-   turn flow; otherwise reuse `PlaywrightDriver` with its selectors.
-3. Add login guidance in `src/components/ProvidersPage.tsx` and
-   `docs/providers.md`.
-4. Add a mock-based browser test if the interaction is non-trivial.
+The current implementation does not yet have one adapter interface for every
+browser provider. `PlaywrightDriver` owns shared profile/session and generic
+turn handling, with provider branches in that file. AI Studio has a dedicated
+`AiStudioWebAdapter`; its behavior differs from the generic path. Avoid assuming
+that adding a file under `providers/` alone registers a complete browser
+provider.
+
+For a future provider change, make the scope explicit and account for each
+existing boundary:
+
+1. Add the provider id, config defaults, selector slots, and hydration behavior
+   in `src/server/store.ts`.
+2. Identify whether the turn can use the current generic `PlaywrightDriver`
+   path or requires provider-specific work. Today, provider branches are wired
+   in `browserDriver.ts`, and AI Studio uses `providers/aiStudioWeb.ts`.
+3. Keep pure selector planning and response parsing in page-port/data-driven
+   helpers. Do not import Express, a concrete Playwright package, or a store
+   singleton into those helpers.
+4. Add mock-based coverage for readiness, selector fallback, submission and
+   response capture. Use a local mock console for browser interaction tests
+   where appropriate. Add end-to-end coverage only for the shared router or
+   HTTP contract that the change affects.
+5. Update provider login guidance in `src/components/ProvidersPage.tsx` and
+   `docs/providers.md` when the operator flow changes.
+
+The adapter contract and migration order proposed in
+[ARCHITECTURE.md](ARCHITECTURE.md#proposed-adapter-contract) are design guidance
+only. They do not describe a production interface that exists today.
 
 ## Debugging
 
