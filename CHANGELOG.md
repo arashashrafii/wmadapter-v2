@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Selector snapshot capture waits briefly for provider chat controls to hydrate
+  and reports login walls, challenges, and readiness timeouts with safe details
+  instead of returning an empty snapshot (#74).
+
 ### Added
 
 - `WMADAPTER_PROXY_URL` (falling back to `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY`,
