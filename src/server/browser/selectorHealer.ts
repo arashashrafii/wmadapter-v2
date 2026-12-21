@@ -80,9 +80,15 @@ export async function waitForInteractiveSnapshot(
   let sawChallenge = false;
   while (Date.now() < deadline) {
     const state = await page.evaluate(() => ({
-      interactive: document.querySelectorAll(
-        'textarea, input:not([type="password"]):not([type="hidden"]), [contenteditable="true"], button, [role="textbox"], [role="combobox"], [role="listbox"], [role="option"]',
-      ).length > 0,
+      // Wait for a chat composer, rather than generic controls such as the
+      // account sign-in button or email field on a login page.
+      interactive: Array.from(document.querySelectorAll(
+        'textarea, [contenteditable="true"], [role="textbox"]',
+      )).some((element) => {
+        const style = window.getComputedStyle(element);
+        const rect = element.getBoundingClientRect();
+        return rect.width > 0 && rect.height > 0 && style.visibility !== "hidden" && style.display !== "none";
+      }),
       password: Boolean(document.querySelector('input[type="password"]')),
       challenge: Boolean(document.querySelector(
         '[class*="cf-turnstile"], iframe[src*="challenges.cloudflare.com"], [class*="captcha"], #captcha-container, #challenge-container',

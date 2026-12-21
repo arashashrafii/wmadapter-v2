@@ -21,10 +21,12 @@ import type { PlaywrightLikePage } from "../src/server/browser/selectorHealer";
 
 test("selector snapshot waits for SPA hydration and captures once controls appear", async () => {
   let polls = 0;
+  const readinessSource: string[] = [];
   const page = {
     url: () => "https://provider.example/chat",
     on: () => {},
-    evaluate: async <T>() => {
+    evaluate: async <T>(fn: () => unknown) => {
+      readinessSource.push(String(fn));
       polls += 1;
       if (polls < 3) return { interactive: false, password: false, challenge: false } as T;
       if (polls === 3) return { interactive: true, password: false, challenge: false } as T;
@@ -34,6 +36,8 @@ test("selector snapshot waits for SPA hydration and captures once controls appea
   } as unknown as PlaywrightLikePage;
   const snapshot = await waitForInteractiveSnapshot(page, "ai_studio_web", { pollMs: 0 });
   assert.equal(polls, 4);
+  assert.match(readinessSource[0], /textarea, \[contenteditable="true"\], \[role="textbox"\]/);
+  assert.doesNotMatch(readinessSource[0], /, button|input:not/);
   assert.deepEqual(snapshot.nodes, []);
 });
 
