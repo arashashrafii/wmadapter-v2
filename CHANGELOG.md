@@ -23,6 +23,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Provider cards now group infrequent health, model-discovery, session-state, selector, challenge-freeze and breaker controls under Diagnostics disclosures. Inline help explains their effects and relevant prerequisites while Login and Proxy remain easy to reach (#75).
+
 - Interactive sign-in (**Providers & Auth → Login**) now opens the live browser
   viewport for every web provider, not only Qwen: DeepSeek, Google AI Studio
   and Z.ai use the same headed session, Save-session and storage-state flow
