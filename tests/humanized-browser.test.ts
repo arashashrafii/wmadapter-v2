@@ -159,6 +159,7 @@ test("response metadata excludes content and session values and strips URL query
   assert.equal("ariaLabel" in snapshot.responseRegions.candidates[0], false);
   assert.doesNotMatch(evaluatedSource, /document\.cookie|localStorage|sessionStorage/);
   assert.doesNotMatch(evaluatedSource.slice(evaluatedSource.indexOf("for (const selector of selectors)")), /innerText|ariaLabel:/);
+  assert.match(evaluatedSource, /break scanResponseSelectors/);
 });
 
 test("response-region scan retains semantic candidates when configured selectors are stale", () => {

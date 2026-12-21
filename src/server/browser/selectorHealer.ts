@@ -230,7 +230,7 @@ export async function extractPlaywrightInteractiveSnapshot(
     const responseRegions: ResponseRegionCandidate[] = [];
     const seen = new Set<Element>();
     let responseRegionsTruncated = false;
-    for (const selector of selectors) {
+    scanResponseSelectors: for (const selector of selectors) {
       let matches: Element[];
       try {
         matches = Array.from(document.querySelectorAll(selector));
@@ -241,7 +241,7 @@ export async function extractPlaywrightInteractiveSnapshot(
         if (seen.has(element)) continue;
         if (responseRegions.length >= 24) {
           responseRegionsTruncated = true;
-          continue;
+          break scanResponseSelectors;
         }
         seen.add(element);
         const htmlEl = element as HTMLElement;
