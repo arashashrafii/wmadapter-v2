@@ -442,6 +442,75 @@ test("model picker verification distinguishes click failure, unconfirmed open, e
   }
 });
 
+test("model picker counts only real visible options in all trigger-related menus", async () => {
+  const { PlaywrightDriver, collectVisibleModelMenuOptions } = await import("../src/server/browserDriver");
+  type Node = { attrs: Record<string, string>; children: Node[]; visible: boolean; parent?: Node };
+  const node = (attrs: Record<string, string> = {}, children: Node[] = [], visible = true): Node => {
+    const result: Node = { attrs, children, visible };
+    children.forEach((child) => { child.parent = result; });
+    return result;
+  };
+  const fixtureMenuEvidence = (triggerId: string, menus: Node[], controls: string | null = null) => {
+    const all = menus.flatMap((menu) => [menu, ...menu.children]);
+    const element = (item: Node) => ({
+      __node: item,
+      getAttribute: (key: string) => item.attrs[key] ?? null,
+      querySelectorAll: (selector: string) => {
+        const parts = selector.split(", ");
+        return item.children.filter((candidate) => parts.some((part) => part === '[role="option"]'
+          ? candidate.attrs.role === "option" : part === '[role="menuitem"]' ? candidate.attrs.role === "menuitem"
+            : part === "mat-option" ? candidate.attrs.tag === "mat-option" : candidate.attrs["data-value"] !== undefined)).map((candidate) => Object.assign(element(candidate), { __node: candidate }));
+      },
+    }) as unknown as Element;
+    const byId = new Map(all.filter((item) => item.attrs.id).map((item) => [item.attrs.id, element(item)]));
+    const collection = all.filter((item) => ["menu", "listbox"].includes(item.attrs.role ?? "")).map(element);
+    return collectVisibleModelMenuOptions({
+      controls, triggerId, expanded: "false",
+      doc: { getElementById: (id) => byId.get(id) ?? null, querySelectorAll: () => collection } as any,
+    isVisible: (item) => (item as any).__node?.visible ?? true,
+    });
+  };
+  const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), "wmadapter-model-trigger-"));
+  const driver = new PlaywrightDriver() as any;
+  let clickedLocator = "";
+  let escapeSent = false;
+  const triggerLocator = { count: async () => 1, first: () => ({
+    isVisible: async () => true, isEnabled: async () => true,
+    click: async () => { clickedLocator = ":has-text('Choose a model')"; },
+    press: async (key: string) => { escapeSent = key === "Escape"; },
+    evaluate: async <T>() => ({ expanded: "false", controls: null, id: "trigger-id" }) as T,
+  }) };
+  const page = {
+    url: () => "https://provider.example/chat", on: () => {}, goto: async () => {},
+    evaluate: async <T>() => ({ interactive: true, password: false, challenge: false, nodes: [], responseRegions: [] }) as T,
+    locator: (selector: string) => { assert.equal(selector, ":has-text('Choose a model')"); return triggerLocator; },
+  };
+  driver.loadPlaywright = async () => ({});
+  driver.prepareProfileMaintenance = async () => {};
+  driver.restoreSession = async () => {};
+  driver.openContext = async () => ({ pages: () => [page], newPage: async () => page, close: async () => {} });
+  try {
+    const output = await driver.verifySelectors({ id: "z_ai_web", enabled: true, profileDir, loginUrl: "https://provider.example/chat" } as any, {
+      promptInput: [], sendButton: [], modelPickerTrigger: [":has-text('Choose a model')"], modelOptionList: [],
+    });
+    assert.equal(output.find((result: { slot: string }) => result.slot === "modelPickerTrigger")?.passed, true);
+    assert.equal(clickedLocator, ":has-text('Choose a model')");
+    assert.equal(escapeSent, true);
+  } finally { fs.rmSync(profileDir, { recursive: true, force: true }); }
+  const option = node({ role: "option", "data-value": "real" });
+  const titleNode = node({ role: "heading" });
+  const hiddenOption = node({ role: "option", "data-value": "hidden" }, [], false);
+  const relatedWithoutId = node({ role: "listbox", "aria-labelledby": "trigger" }, [option, titleNode, hiddenOption]);
+  const unrelatedMenu = node({ role: "menu", "aria-labelledby": "other" }, [node({ role: "option", "data-value": "unrelated" })]);
+  const evidence = fixtureMenuEvidence("trigger", [relatedWithoutId, unrelatedMenu]);
+  assert.equal(evidence.open, true);
+  assert.equal(evidence.options.length, 1);
+  assert.equal((evidence.options[0] as any).__node, option);
+  const second = node({ role: "menu", "aria-labelledby": "trigger" }, [node({ role: "menuitem", "data-value": "second" })]);
+  const multi = fixtureMenuEvidence("trigger", [relatedWithoutId, second, unrelatedMenu]);
+  assert.equal(multi.options.length, 2);
+});
+
 /* -------------------------------------------------------------------------- */
 /* Pure planning logic                                                        */
 /* -------------------------------------------------------------------------- */

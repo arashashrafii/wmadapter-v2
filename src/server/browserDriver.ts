@@ -171,6 +171,25 @@ export function classifyModelMenuEvidence(input: {
   return { ...input, outcome, escapePressed: false };
 }
 
+export function collectVisibleModelMenuOptions(input: {
+  controls: string | null;
+  triggerId: string | null;
+  expanded: string | null;
+  doc: Pick<Document, "getElementById" | "querySelectorAll">;
+  isVisible: (node: Element) => boolean;
+}): { open: boolean; options: Element[] } {
+  const controlled = input.controls ? input.doc.getElementById(input.controls) : null;
+  const menus = controlled ? [controlled] : input.triggerId
+    ? Array.from(input.doc.querySelectorAll('[role="listbox"], [role="menu"]'))
+      .filter((node) => node.getAttribute("aria-labelledby")?.split(/\s+/).includes(input.triggerId!))
+    : [];
+  const open = input.expanded === "true" || menus.some((node) =>
+    input.isVisible(node) && node.getAttribute("aria-hidden") !== "true");
+  const options = Array.from(new Set(menus.flatMap((menu) =>
+    Array.from(menu.querySelectorAll('[role="option"], [role="menuitem"], mat-option, [data-value]')).filter(input.isVisible))));
+  return { open, options };
+}
+
 function msgText(content: unknown): string {
   if (typeof content === "string") return content;
   if (Array.isArray(content)) {
@@ -1971,13 +1990,14 @@ export class PlaywrightDriver implements BrowserDriver {
           let pickerClicked = false;
           let pickerOpenConfirmed = false;
           let pickerTriggerLocator: ReturnType<PlaywrightLikePage["locator"]> | null = null;
+          let verifiedTriggerLocator: ReturnType<PlaywrightLikePage["locator"]> | null = null;
           let menuEvidence: SelectorVerificationSummary["menuEvidence"];
           const relatedOptionCounts = new Map<string, { count: number; enabled: boolean }>();
           if (slot === "modelOptionList") {
             const trigger = results.find((result) => result.slot === "modelPickerTrigger" && result.passed);
             if (trigger) {
               try {
-                const triggerLocator = page.locator(trigger.selector);
+                const triggerLocator = verifiedTriggerLocator ?? page.locator(trigger.selector);
                 await triggerLocator.first().click();
                 pickerClicked = true;
                 pickerTriggerLocator = triggerLocator;
@@ -1995,6 +2015,7 @@ export class PlaywrightDriver implements BrowserDriver {
             const optionSelectors = selectors[slot] ?? [];
             let visibleRelevantOptionCount = 0;
             let selectorMatchedCount = 0;
+            let relevantOptionElements: string[] = [];
             for (let attempt = 0; attempt < 20; attempt++) {
               const triggerState = await pickerTriggerLocator.first().evaluate?.((trigger) => ({
                 expanded: trigger.getAttribute("aria-expanded"),
@@ -2007,17 +2028,17 @@ export class PlaywrightDriver implements BrowserDriver {
                   const rect = node.getBoundingClientRect();
                   return style.display !== "none" && style.visibility !== "hidden" && rect.width > 0 && rect.height > 0;
                 };
-                const controlled = arg.controls ? document.getElementById(arg.controls) : null;
-                const menus = controlled ? [controlled] : arg.id ? Array.from(document.querySelectorAll('[role="listbox"], [role="menu"]'))
-                  .filter((node) => node.getAttribute("aria-labelledby")?.split(/\s+/).includes(arg.id)) : [];
-                const open = arg.expanded === "true" ||
-                  menus.some((node) => visible(node) && node.getAttribute("aria-hidden") !== "true");
-                const count = menus.reduce((sum, menu) => sum +
-                  Array.from(menu.querySelectorAll('[role="option"], [role="menuitem"], mat-option, [data-value]')).filter(visible).length, 0);
-                return { open, count, menuId: menus.length === 1 ? menus[0].id : null };
-              }, triggerState).catch(() => ({ open: false, count: 0, menuId: null })) : { open: false, count: 0, menuId: null };
+                const { open, options } = collectVisibleModelMenuOptions({
+                  controls: arg.controls, triggerId: arg.id, expanded: arg.expanded, doc: document, isVisible: visible,
+                });
+                const token = `wm-model-option-${Math.random().toString(36).slice(2)}`;
+                const registry = (window as Window & { __wmModelOptions?: WeakMap<Element, string> }).__wmModelOptions ??= new WeakMap();
+                options.forEach((option, index) => registry.set(option, `${token}-${index}`));
+                return { open, count: options.length, token, options: options.map((_, index) => `${token}-${index}`) };
+              }, triggerState).catch(() => ({ open: false, count: 0, options: [] })) : { open: false, count: 0, options: [] };
               pickerOpenConfirmed = state.open;
               visibleRelevantOptionCount = state.count;
+              relevantOptionElements = state.options ?? [];
               if (state.open && state.count > 0) {
                 for (const selector of optionSelectors) {
                   try {
@@ -2028,8 +2049,10 @@ export class PlaywrightDriver implements BrowserDriver {
                     for (let index = 0; index < count; index++) {
                       const option = locator.nth?.(index) ?? (index === 0 ? locator.first() : null);
                       const visible = option && await option.isVisible().catch(() => false);
-                      const related = visible && state.menuId && await option?.evaluate?.((element, menuId) =>
-                        Boolean(document.getElementById(menuId)?.contains(element)), state.menuId,
+                      const related = visible && await option?.evaluate?.((element, tokens) => {
+                        const registry = (window as Window & { __wmModelOptions?: WeakMap<Element, string> }).__wmModelOptions;
+                        return tokens.includes(registry?.get(element) ?? "");
+                      }, relevantOptionElements,
                       ).catch(() => false);
                       if (related) {
                         visibleCount++;
@@ -2078,6 +2101,7 @@ export class PlaywrightDriver implements BrowserDriver {
                   // Enabled state is reported separately because an idle send button may
                   // be disabled until the user enters a prompt.
                   verified = { slot, selector: sel, matchedCount: count, visible, enabled, passed: true };
+                  if (slot === "modelPickerTrigger") verifiedTriggerLocator = loc;
                   break;
                 }
               } catch {
