@@ -159,6 +159,37 @@ export interface BrowserDriver {
 const MOCK_PNG_BASE64 =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
 
+export function classifyModelMenuEvidence(input: {
+  clickSucceeded: boolean;
+  openConfirmed: boolean;
+  visibleRelevantOptionCount: number;
+  selectorMatchedCount: number;
+}): NonNullable<SelectorVerificationSummary["menuEvidence"]> {
+  const outcome = !input.clickSucceeded ? "click_failed" : !input.openConfirmed ? "open_unconfirmed"
+    : input.visibleRelevantOptionCount <= 0 ? "open_without_options"
+      : input.selectorMatchedCount <= 0 ? "options_unmatched" : "options_matched";
+  return { ...input, outcome, escapePressed: false };
+}
+
+export function collectVisibleModelMenuOptions(input: {
+  controls: string | null;
+  triggerId: string | null;
+  expanded: string | null;
+  doc: Pick<Document, "getElementById" | "querySelectorAll">;
+  isVisible: (node: Element) => boolean;
+}): { open: boolean; options: Element[] } {
+  const controlled = input.controls ? input.doc.getElementById(input.controls) : null;
+  const menus = controlled ? [controlled] : input.triggerId
+    ? Array.from(input.doc.querySelectorAll('[role="listbox"], [role="menu"]'))
+      .filter((node) => node.getAttribute("aria-labelledby")?.split(/\s+/).includes(input.triggerId!))
+    : [];
+  const open = input.expanded === "true" || menus.some((node) =>
+    input.isVisible(node) && node.getAttribute("aria-hidden") !== "true");
+  const options = Array.from(new Set(menus.flatMap((menu) =>
+    Array.from(menu.querySelectorAll('[role="option"], [role="menuitem"], mat-option, [data-value]')).filter(input.isVisible))));
+  return { open, options };
+}
+
 function msgText(content: unknown): string {
   if (typeof content === "string") return content;
   if (Array.isArray(content)) {
@@ -1956,70 +1987,156 @@ export class PlaywrightDriver implements BrowserDriver {
         };
         const results: SelectorVerificationSummary[] = [];
         for (const slot of slots) {
-          let pickerOpened = false;
-          let pickerTriggerSelector: string | null = null;
+          let pickerClicked = false;
+          let pickerOpenConfirmed = false;
+          let pickerTriggerLocator: ReturnType<PlaywrightLikePage["locator"]> | null = null;
+          let verifiedTriggerLocator: ReturnType<PlaywrightLikePage["locator"]> | null = null;
+          let menuEvidence: SelectorVerificationSummary["menuEvidence"];
+          const relatedOptionCounts = new Map<string, { count: number; enabled: boolean }>();
           if (slot === "modelOptionList") {
             const trigger = results.find((result) => result.slot === "modelPickerTrigger" && result.passed);
             if (trigger) {
               try {
-                await page.locator(trigger.selector).first().click();
-                pickerOpened = true;
-                pickerTriggerSelector = trigger.selector;
+                const triggerLocator = verifiedTriggerLocator ?? page.locator(trigger.selector);
+                await triggerLocator.first().click();
+                pickerClicked = true;
+                pickerTriggerLocator = triggerLocator;
               } catch {
-                // The option-list slot will report its actual live locator state below.
+                menuEvidence = classifyModelMenuEvidence({
+                  clickSucceeded: false,
+                  openConfirmed: false,
+                  visibleRelevantOptionCount: 0,
+                  selectorMatchedCount: 0,
+                });
               }
             }
           }
-          if (slot === "modelOptionList" && pickerOpened) {
+          if (slot === "modelOptionList" && pickerClicked && pickerTriggerLocator) {
             const optionSelectors = selectors[slot] ?? [];
+            let visibleRelevantOptionCount = 0;
+            let selectorMatchedCount = 0;
+            let relevantOptionElements: string[] = [];
             for (let attempt = 0; attempt < 20; attempt++) {
-              let foundOptions = false;
-              for (const selector of optionSelectors) {
-                try {
+              const triggerState = await pickerTriggerLocator.first().evaluate?.((trigger) => ({
+                expanded: trigger.getAttribute("aria-expanded"),
+                controls: trigger.getAttribute("aria-controls"),
+                id: trigger.id,
+              })).catch(() => null);
+              const collectInBrowser = new Function("arg", `
+                const visible = (node) => {
+                  const style = getComputedStyle(node);
+                  const rect = node.getBoundingClientRect();
+                  return style.display !== "none" && style.visibility !== "hidden" && rect.width > 0 && rect.height > 0;
+                };
+                const controlled = arg.controls ? document.getElementById(arg.controls) : null;
+                const menus = controlled ? [controlled] : [];
+                if (!controlled && arg.id) {
+                  const candidates = document.querySelectorAll('[role="listbox"], [role="menu"]');
+                  for (let index = 0; index < candidates.length; index++) {
+                    const menu = candidates[index];
+                    if (menu.getAttribute("aria-labelledby")?.split(/\s+/).includes(arg.id)) menus.push(menu);
+                  }
+                }
+                let open = arg.expanded === "true";
+                const options = [];
+                for (const menu of menus) {
+                  if (visible(menu) && menu.getAttribute("aria-hidden") !== "true") open = true;
+                  const candidates = menu.querySelectorAll('[role="option"], [role="menuitem"], mat-option, [data-value]');
+                  for (let index = 0; index < candidates.length; index++) {
+                    const option = candidates[index];
+                    if (visible(option) && !options.includes(option)) options.push(option);
+                  }
+                }
+                const token = 'wm-model-option-' + Math.random().toString(36).slice(2);
+                const registry = window.__wmModelOptions || (window.__wmModelOptions = new WeakMap());
+                const optionTokens = [];
+                for (let index = 0; index < options.length; index++) {
+                  const value = token + '-' + index;
+                  registry.set(options[index], value);
+                  optionTokens.push(value);
+                }
+                return { open, count: options.length, options: optionTokens };
+              `) as (arg: { controls: string | null; id: string | null; expanded: string | null }) => { open: boolean; count: number; options: string[] };
+              const state = triggerState ? await page.evaluate<{ open: boolean; count: number; options: string[] }, { controls: string | null; id: string | null; expanded: string | null }>(collectInBrowser, triggerState)
+                .catch(() => ({ open: false, count: 0, options: [] })) : { open: false, count: 0, options: [] };
+              pickerOpenConfirmed = state.open;
+              visibleRelevantOptionCount = state.count;
+              relevantOptionElements = state.options ?? [];
+              if (state.open && state.count > 0) {
+                for (const selector of optionSelectors) {
+                  try {
                     const locator = page.locator(selector);
                     const count = await locator.count();
-                    if (await findVisibleMatch(locator, count)) {
-                      foundOptions = true;
-                      break;
-                  }
-                } catch {
-                  // Another selector in the fallback chain may match the opened menu.
+                    let visibleCount = 0;
+                    let matchedEnabled = false;
+                    for (let index = 0; index < count; index++) {
+                      const option = locator.nth?.(index) ?? (index === 0 ? locator.first() : null);
+                      const visible = option && await option.isVisible().catch(() => false);
+                      const related = visible && await option?.evaluate?.((element, tokens) => {
+                        const registry = (window as Window & { __wmModelOptions?: WeakMap<Element, string> }).__wmModelOptions;
+                        return tokens.includes(registry?.get(element) ?? "");
+                      }, relevantOptionElements,
+                      ).catch(() => false);
+                      if (related) {
+                        visibleCount++;
+                        if (visibleCount === 1) matchedEnabled = await option?.isEnabled().catch(() => false) ?? false;
+                      }
+                    }
+                    if (visibleCount > 0) {
+                      selectorMatchedCount = visibleCount;
+                    }
+                    relatedOptionCounts.set(selector, { count: visibleCount, enabled: matchedEnabled });
+                    if (visibleCount > 0) break;
+                  } catch { /* try the next saved selector */ }
                 }
+                break;
               }
-              if (foundOptions) break;
               await new Promise((resolve) => setTimeout(resolve, 250));
             }
+            menuEvidence = classifyModelMenuEvidence({ clickSucceeded: true, openConfirmed: pickerOpenConfirmed, visibleRelevantOptionCount, selectorMatchedCount });
           }
           let verified: SelectorVerificationSummary | null = null;
           let observed: SelectorVerificationSummary | null = null;
           try {
+            if (slot === "modelOptionList" && menuEvidence?.outcome === "click_failed") {
+              observed = { slot, selector: selectors[slot]?.[0] ?? "(none)", matchedCount: 0, visible: false, enabled: false, passed: false };
+            } else {
             for (const sel of selectors[slot] ?? []) {
               try {
                 const loc = page.locator(sel);
-                const count = await loc.count();
                 const uniqueControl = slot !== "modelOptionList";
+                const scopedOption = slot === "modelOptionList" ? relatedOptionCounts.get(sel) : undefined;
+                const count = slot === "modelOptionList" ? scopedOption?.count ?? 0 : await loc.count();
                 const matchState = (uniqueControl ? count === 1 : count > 0)
-                  ? await findVisibleMatch(loc, uniqueControl ? 1 : count)
+                  ? slot === "modelOptionList"
+                    ? { visible: true, enabled: scopedOption?.enabled ?? false }
+                    : await findVisibleMatch(loc, 1)
                   : null;
                 const visible = matchState !== null;
                 const enabled = matchState?.enabled ?? false;
                 if (!observed || count > observed.matchedCount) {
                   observed = { slot, selector: sel, matchedCount: count, visible, enabled, passed: false };
                 }
-                if ((uniqueControl ? count === 1 : count > 0) && visible) {
+                const menuCanPass = slot !== "modelOptionList" ||
+                  (menuEvidence?.outcome === "options_matched" && count > 0);
+                if ((uniqueControl ? count === 1 : count > 0) && visible && menuCanPass) {
                   // `passed` means the selector identifies the intended visible control.
                   // Enabled state is reported separately because an idle send button may
                   // be disabled until the user enters a prompt.
                   verified = { slot, selector: sel, matchedCount: count, visible, enabled, passed: true };
+                  if (slot === "modelPickerTrigger") verifiedTriggerLocator = loc;
                   break;
                 }
               } catch {
                 // check next fallback selector
               }
             }
+            }
           } finally {
-            if (pickerOpened && pickerTriggerSelector) {
-              await page.locator(pickerTriggerSelector).first().press?.("Escape").catch(() => {});
+            if (pickerClicked && pickerTriggerLocator) {
+              const escapePressed = await pickerTriggerLocator.first().press?.("Escape")
+                .then(() => true).catch(() => false) ?? false;
+              if (menuEvidence) menuEvidence.escapePressed = escapePressed;
             }
           }
           results.push(
@@ -2032,6 +2149,7 @@ export class PlaywrightDriver implements BrowserDriver {
               passed: false,
             },
           );
+          if (slot === "modelOptionList" && menuEvidence) results[results.length - 1].menuEvidence = menuEvidence;
         }
         // Output evidence is separate from controls and never submits a prompt.
         const responseVerification = verifySelectorsAgainstSnapshot(snapshot, selectors)

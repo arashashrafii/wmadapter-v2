@@ -2565,8 +2565,8 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
 
                   <div className="grid grid-cols-1 gap-1.5">
                     {selectorVerifications.map((v) => (
+                      <div key={v.slot}>
                       <div
-                        key={v.slot}
                         className="flex flex-wrap items-center justify-between gap-2 rounded border border-slate-800 bg-[#0B101B] px-3 py-2 font-mono text-[11px]"
                       >
                         <div className="flex items-center gap-2 min-w-0 flex-1">
@@ -2601,6 +2601,12 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
                                 : "FAIL"}
                           </span>
                         </div>
+                      </div>
+                      {v.slot === "modelOptionList" && v.menuEvidence && (
+                        <div className="pl-2 text-[10px] text-slate-400">
+                          {`click=${v.menuEvidence.clickSucceeded ? "ok" : "failed"} · menu=${v.menuEvidence.outcome} · open=${v.menuEvidence.openConfirmed ? "yes" : "unconfirmed"} · related visible options=${v.menuEvidence.visibleRelevantOptionCount} · selector visible matches=${v.menuEvidence.selectorMatchedCount} · Escape=${v.menuEvidence.escapePressed ? "sent" : "not sent"}`}
+                        </div>
+                      )}
                       </div>
                     ))}
                   </div>

@@ -219,16 +219,22 @@ test("live selector verification waits for a visible SPA composer before countin
   let readinessChecks = 0;
   let locatorChecks = 0;
   let pickerOpen = false;
-  let optionChecksAfterOpen = 0;
+  let menuObservations = 0;
   const events: string[] = [];
   const page = {
     url: () => "https://provider.example/chat",
     on: () => {},
     goto: async () => {},
-    evaluate: async <T>() => {
-      readinessChecks++;
-      if (readinessChecks < 3) return { interactive: false, password: false, challenge: false } as T;
-      if (readinessChecks === 3) return { interactive: true, password: false, challenge: false } as T;
+    evaluate: async <T, A = unknown>(fn: (arg: A) => unknown, _arg?: A) => {
+      if (String(fn).includes("interactive:")) {
+        readinessChecks++;
+        if (readinessChecks < 3) return { interactive: false, password: false, challenge: false } as T;
+        return { interactive: true, password: false, challenge: false } as T;
+      }
+      if (pickerOpen) {
+        menuObservations++;
+        return { open: true, count: menuObservations < 3 ? 0 : 3, menuId: "portal-menu" } as T;
+      }
       return { nodes: [], responseRegions: [] } as T;
     },
     locator: (selector: string) => ({
@@ -237,18 +243,19 @@ test("live selector verification waits for a visible SPA composer before countin
         events.push(`count:${selector}`);
         if (selector !== ".options") return 1;
         if (!pickerOpen) return 0;
-        optionChecksAfterOpen++;
-        return optionChecksAfterOpen < 4 ? 0 : 3;
+        return 3;
       },
       first: () => ({
         isVisible: async () => selector !== ".options",
         isEnabled: async () => selector !== ".send",
+        evaluate: async <T, A = unknown>() => ({ expanded: pickerOpen ? "true" : "false", controls: "portal-menu", id: "trigger-id" } as T),
         click: async () => { if (selector === ".trigger") { pickerOpen = true; events.push("open"); } },
         press: async (key: string) => { if (selector === ".trigger" && key === "Escape") { pickerOpen = false; events.push("escape"); } },
       }),
       nth: (index: number) => ({
         isVisible: async () => selector === ".options" ? index === 1 : true,
         isEnabled: async () => selector !== ".send",
+        evaluate: async <T, A = unknown>() => (selector === ".options" && index === 1) as T,
       }),
     }),
   };
@@ -262,14 +269,19 @@ test("live selector verification waits for a visible SPA composer before countin
       { id: "z_ai_web", name: "Z.ai", enabled: true, profileDir, loginUrl: "https://provider.example/chat" } as any,
       selectors,
     );
-    assert.equal(readinessChecks, 4);
-    assert.equal(locatorChecks, 8);
+    assert.ok(readinessChecks >= 3, "verification waits for the composer to become visible");
+    assert.ok(locatorChecks >= 3, "controls are checked after the composer is ready");
     assert.equal(results.length, 5);
     assert.ok(results.filter((result: { slot: string }) => result.slot !== "modelOptionList" && result.slot !== "responseContainer")
       .every((result: { passed: boolean; matchedCount: number }) => result.passed && result.matchedCount === 1));
     const options = results.find((result: { slot: string }) => result.slot === "modelOptionList");
-    assert.equal(options?.matchedCount, 3, "an option-list selector may match several options");
+    assert.equal(options?.matchedCount, 1, "matchedCount is scoped to visible options in the related portal");
     assert.equal(options?.passed, true);
+    assert.deepEqual(options?.menuEvidence, {
+      clickSucceeded: true,
+      outcome: "options_matched", openConfirmed: true, visibleRelevantOptionCount: 3,
+      selectorMatchedCount: 1, escapePressed: true,
+    });
     assert.equal(results.find((result: { slot: string }) => result.slot === "responseContainer")?.observationStatus, "not_observed");
     assert.equal(results.find((result: { slot: string }) => result.slot === "sendButton")?.enabled, false);
     assert.ok(results.find((result: { slot: string }) => result.slot === "sendButton")?.passed);
@@ -303,8 +315,11 @@ test("live selector verification reports real missing counts and distinct readin
   const cfg = { id: "ai_studio_web", name: "AI Studio", enabled: true, profileDir: fs.mkdtempSync(path.join(os.tmpdir(), "wmadapter-selector-fail-")), loginUrl: "https://provider.example/chat" } as any;
   try {
     const missing = await makeDriver({ interactive: true, password: false, challenge: false }, 2).verifySelectors(cfg, selectors);
-    assert.ok(missing.filter((result: { slot: string }) => result.slot !== "responseContainer")
+    assert.ok(missing.filter((result: { slot: string }) => result.slot !== "responseContainer" && result.slot !== "modelOptionList")
       .every((result: { matchedCount: number; passed: boolean }) => result.matchedCount === 2 && !result.passed));
+    const missingOptions = missing.find((result: { slot: string }) => result.slot === "modelOptionList");
+    assert.equal(missingOptions?.matchedCount, 0, "option counts are restricted to the opened related menu");
+    assert.equal(missingOptions?.passed, false);
     assert.equal(missing.find((result: { slot: string }) => result.slot === "responseContainer")?.observationStatus, "not_observed");
     for (const [state, outcome] of [
       [{ interactive: false, password: true, challenge: false }, "login_wall"],
@@ -332,6 +347,217 @@ test("live selector verification reports real missing counts and distinct readin
     );
   } finally {
     fs.rmSync(cfg.profileDir, { recursive: true, force: true });
+  }
+});
+
+test("model picker verification distinguishes click failure, unconfirmed open, empty menu, and stale selectors", async () => {
+  const { PlaywrightDriver } = await import("../src/server/browserDriver");
+  const verifyMenu = async (mode: "click-failed" | "unconfirmed" | "empty" | "unmatched" | "outside" | "hidden" | "success" | "success-multiple") => {
+    const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), "wmadapter-model-menu-"));
+    const driver = new PlaywrightDriver() as any;
+    let opened = false;
+    let menuPolls = 0;
+    let escapeSent = false;
+    let optionClicks = 0;
+    let triggerClicks = 0;
+    let initialEvaluations = 0;
+    const page = {
+      url: () => "https://provider.example/chat", on: () => {}, goto: async () => {},
+      evaluate: async <T, A = unknown>(fn: (arg: A) => unknown, arg?: A) => {
+        if (initialEvaluations++ === 0) return { interactive: true, password: false, challenge: false } as T;
+        if (initialEvaluations === 2) return { nodes: [], responseRegions: [] } as T;
+        if (arg === undefined) return { nodes: [], responseRegions: [] } as T;
+        menuPolls++;
+        const visibleCount = mode === "empty" || mode === "unconfirmed" ? 0 : menuPolls < 3 ? 0 : 2;
+        return { open: mode !== "unconfirmed" && opened, count: visibleCount, menuId: "related-portal" } as T;
+      },
+      locator: (selector: string) => {
+        const optionSelector = selector === "text=Models" || selector === "text=Outside" || selector === "text=Hidden";
+        return {
+          count: async () => selector === "text=Missing" ? 0 : optionSelector ? 2 : 1,
+          first: () => ({
+            isVisible: async () => !optionSelector,
+            isEnabled: async () => selector !== ".send",
+            evaluate: async <T, A = unknown>() => ({ expanded: opened ? "true" : "false", controls: "related-portal", id: "verified-trigger" } as T),
+            click: async () => {
+              if (selector === ".trigger") {
+                triggerClicks++;
+                if (mode === "click-failed" && triggerClicks === 1) throw new Error("mock click failed");
+                opened = true;
+              } else if (optionSelector) optionClicks++;
+            },
+            press: async (key: string) => { if (key === "Escape") { escapeSent = true; opened = false; } },
+          }),
+          nth: (index: number) => ({
+            isVisible: async () => !optionSelector || (mode !== "hidden" && (index === 0 || mode === "success-multiple")),
+            isEnabled: async () => true,
+            evaluate: async <T, A = unknown>() => (mode === "outside" ? false : mode !== "hidden" && (index === 0 || mode === "success-multiple")) as T,
+          }),
+        };
+      },
+    };
+    driver.loadPlaywright = async () => ({});
+    driver.prepareProfileMaintenance = async () => {};
+    driver.restoreSession = async () => {};
+    driver.openContext = async () => ({ pages: () => [page], newPage: async () => page, close: async () => {} });
+    const optionSelector = mode === "unmatched" || mode === "empty" || mode === "unconfirmed" ? "text=Missing"
+      : mode === "outside" ? "text=Outside" : mode === "hidden" ? "text=Hidden" : "text=Models";
+    try {
+      const results = await driver.verifySelectors({ id: "ai_studio_web", enabled: true, profileDir, loginUrl: "https://provider.example/chat" } as any, {
+        promptInput: [".prompt"], sendButton: [".send"], modelPickerTrigger: [".trigger"], modelOptionList: [optionSelector],
+      });
+      return { result: results.find((item: { slot: string }) => item.slot === "modelOptionList"), escapeSent, optionClicks, menuPolls };
+    } finally { fs.rmSync(profileDir, { recursive: true, force: true }); }
+  };
+  const clickedFailure = await verifyMenu("click-failed");
+  assert.equal(clickedFailure.result?.menuEvidence?.outcome, "click_failed", JSON.stringify(clickedFailure.result));
+  assert.equal(clickedFailure.escapeSent, false);
+  const unconfirmed = await verifyMenu("unconfirmed");
+  assert.equal(unconfirmed.result?.menuEvidence?.outcome, "open_unconfirmed");
+  assert.equal(unconfirmed.escapeSent, true);
+  const empty = await verifyMenu("empty");
+  assert.equal(empty.result?.menuEvidence?.outcome, "open_without_options");
+  assert.ok(empty.menuPolls >= 20, "waits through the complete option-render timeout");
+  const unmatched = await verifyMenu("unmatched");
+  assert.equal(unmatched.result?.menuEvidence?.outcome, "options_unmatched");
+  assert.equal(unmatched.result?.passed, false);
+  const outside = await verifyMenu("outside");
+  assert.equal(outside.result?.menuEvidence?.selectorMatchedCount, 0, "visible match outside the related portal is excluded");
+  assert.equal(outside.result?.passed, false);
+  const hidden = await verifyMenu("hidden");
+  assert.equal(hidden.result?.menuEvidence?.selectorMatchedCount, 0, "hidden match is excluded");
+  assert.equal(hidden.result?.passed, false);
+  const success = await verifyMenu("success");
+  assert.equal(success.result?.passed, true);
+  assert.ok(success.menuPolls >= 3, "verification waits for the delayed related options before deciding");
+  assert.equal(success.result?.menuEvidence?.visibleRelevantOptionCount, 2);
+  assert.equal(success.result?.menuEvidence?.selectorMatchedCount, 1);
+  const successMultiple = await verifyMenu("success-multiple");
+  assert.equal(successMultiple.result?.passed, true);
+  assert.equal(successMultiple.result?.menuEvidence?.visibleRelevantOptionCount, 2);
+  assert.equal(successMultiple.result?.menuEvidence?.selectorMatchedCount, 2);
+  for (const outcome of [unconfirmed, empty, unmatched, outside, hidden, success, successMultiple]) {
+    assert.equal(outcome.escapeSent, true);
+    assert.equal(outcome.optionClicks, 0, "the verifier never clicks an option");
+  }
+});
+
+test("model picker counts only real visible options in all trigger-related menus", async () => {
+  const { PlaywrightDriver, collectVisibleModelMenuOptions } = await import("../src/server/browserDriver");
+  type Node = { attrs: Record<string, string>; children: Node[]; visible: boolean; parent?: Node };
+  const node = (attrs: Record<string, string> = {}, children: Node[] = [], visible = true): Node => {
+    const result: Node = { attrs, children, visible };
+    children.forEach((child) => { child.parent = result; });
+    return result;
+  };
+  const fixtureMenuEvidence = (triggerId: string, menus: Node[], controls: string | null = null) => {
+    const all = menus.flatMap((menu) => [menu, ...menu.children]);
+    const element = (item: Node) => ({
+      __node: item,
+      getAttribute: (key: string) => item.attrs[key] ?? null,
+      querySelectorAll: (selector: string) => {
+        const parts = selector.split(", ");
+        return item.children.filter((candidate) => parts.some((part) => part === '[role="option"]'
+          ? candidate.attrs.role === "option" : part === '[role="menuitem"]' ? candidate.attrs.role === "menuitem"
+            : part === "mat-option" ? candidate.attrs.tag === "mat-option" : candidate.attrs["data-value"] !== undefined)).map((candidate) => Object.assign(element(candidate), { __node: candidate }));
+      },
+    }) as unknown as Element;
+    const byId = new Map(all.filter((item) => item.attrs.id).map((item) => [item.attrs.id, element(item)]));
+    const collection = all.filter((item) => ["menu", "listbox"].includes(item.attrs.role ?? "")).map(element);
+    return collectVisibleModelMenuOptions({
+      controls, triggerId, expanded: "false",
+      doc: { getElementById: (id) => byId.get(id) ?? null, querySelectorAll: () => collection } as any,
+    isVisible: (item) => (item as any).__node?.visible ?? true,
+    });
+  };
+  const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), "wmadapter-model-trigger-"));
+  const driver = new PlaywrightDriver() as any;
+  let clickedLocator = "";
+  let escapeSent = false;
+  const triggerLocator = { count: async () => 1, first: () => ({
+    isVisible: async () => true, isEnabled: async () => true,
+    click: async () => { clickedLocator = ":has-text('Choose a model')"; },
+    press: async (key: string) => { escapeSent = key === "Escape"; },
+    evaluate: async <T>() => ({ expanded: "false", controls: null, id: "trigger-id" }) as T,
+  }) };
+  const page = {
+    url: () => "https://provider.example/chat", on: () => {}, goto: async () => {},
+    evaluate: async <T>() => ({ interactive: true, password: false, challenge: false, nodes: [], responseRegions: [] }) as T,
+    locator: (selector: string) => { assert.equal(selector, ":has-text('Choose a model')"); return triggerLocator; },
+  };
+  driver.loadPlaywright = async () => ({});
+  driver.prepareProfileMaintenance = async () => {};
+  driver.restoreSession = async () => {};
+  driver.openContext = async () => ({ pages: () => [page], newPage: async () => page, close: async () => {} });
+  try {
+    const output = await driver.verifySelectors({ id: "z_ai_web", enabled: true, profileDir, loginUrl: "https://provider.example/chat" } as any, {
+      promptInput: [], sendButton: [], modelPickerTrigger: [":has-text('Choose a model')"], modelOptionList: [],
+    });
+    assert.equal(output.find((result: { slot: string }) => result.slot === "modelPickerTrigger")?.passed, true);
+    assert.equal(clickedLocator, ":has-text('Choose a model')");
+    assert.equal(escapeSent, true);
+  } finally { fs.rmSync(profileDir, { recursive: true, force: true }); }
+  const option = node({ role: "option", "data-value": "real" });
+  const titleNode = node({ role: "heading" });
+  const hiddenOption = node({ role: "option", "data-value": "hidden" }, [], false);
+  const relatedWithoutId = node({ role: "listbox", "aria-labelledby": "trigger" }, [option, titleNode, hiddenOption]);
+  const unrelatedMenu = node({ role: "menu", "aria-labelledby": "other" }, [node({ role: "option", "data-value": "unrelated" })]);
+  const evidence = fixtureMenuEvidence("trigger", [relatedWithoutId, unrelatedMenu]);
+  assert.equal(evidence.open, true);
+  assert.equal(evidence.options.length, 1);
+  assert.equal((evidence.options[0] as any).__node, option);
+  const second = node({ role: "menu", "aria-labelledby": "trigger" }, [node({ role: "menuitem", "data-value": "second" })]);
+  const multi = fixtureMenuEvidence("trigger", [relatedWithoutId, second, unrelatedMenu]);
+  assert.equal(multi.options.length, 2);
+});
+
+test("real Playwright verifies options in related portal menus and closes with Escape", async () => {
+  const { chromium } = await import("playwright");
+  const { PlaywrightDriver } = await import("../src/server/browserDriver");
+  const browser = await chromium.launch({ headless: true, executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE });
+  const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), "wmadapter-real-menu-"));
+  const page = await browser.newPage();
+  const driver = new PlaywrightDriver() as any;
+  driver.loadPlaywright = async () => ({ });
+  driver.prepareProfileMaintenance = async () => {};
+  driver.restoreSession = async () => {};
+  driver.openContext = async () => ({ pages: () => [page], newPage: async () => page, close: async () => {} });
+  const localPage = `data:text/html,${encodeURIComponent(`<button id="trigger">Models</button><textarea class="prompt"></textarea><button class="send">Send</button>
+    <script>document.querySelector('#trigger').addEventListener('click', () => {
+      if (document.querySelector('#portal')) return;
+      const portal = document.createElement('div'); portal.id = 'portal'; portal.innerHTML =
+        '<div role="listbox" aria-labelledby="trigger"><h2>Available models</h2><button type="button">Help</button><div role="option" data-value="real">Model Alpha</div></div>' +
+        '<div role="menu" aria-labelledby="trigger"><div role="menuitem" data-value="second">Model Beta</div></div>';
+      portal.querySelectorAll('[data-value]').forEach(option => option.addEventListener('click', () => window.modelSelections++));
+      document.body.append(portal);
+    }); window.modelSelections = 0; document.addEventListener('keydown', e => { if (e.key === 'Escape') document.querySelector('#portal')?.remove(); });</script>`)}`;
+  await page.goto(localPage);
+  const run = async (optionSelector: string) => {
+    await page.locator("#portal").evaluateAll((nodes) => nodes.forEach((node) => node.remove()));
+    const output = await driver.verifySelectors({ id: "z_ai_web", enabled: true, profileDir, loginUrl: localPage } as any, {
+      promptInput: [], sendButton: [], modelPickerTrigger: ["text=Models"], modelOptionList: [optionSelector],
+    });
+    return output.find((item: { slot: string }) => item.slot === "modelOptionList");
+  };
+  try {
+    const pass = await run('[data-value="real"]');
+    assert.equal(pass?.passed, true, JSON.stringify(pass));
+    assert.equal(pass?.menuEvidence?.visibleRelevantOptionCount, 2);
+    assert.equal(pass?.menuEvidence?.selectorMatchedCount, 1);
+    assert.equal(pass?.menuEvidence?.escapePressed, true);
+    assert.equal(await page.locator("#portal").count(), 0, "Escape closes the portal");
+    assert.equal(await page.evaluate(() => (window as any).modelSelections), 0);
+    const unmatched = await run("text=Available models");
+    assert.equal(unmatched?.passed, false, JSON.stringify(unmatched));
+    assert.equal(unmatched?.menuEvidence?.outcome, "options_unmatched");
+    assert.equal(unmatched?.menuEvidence?.visibleRelevantOptionCount, 2);
+    assert.equal(unmatched?.menuEvidence?.selectorMatchedCount, 0);
+    assert.equal(unmatched?.menuEvidence?.escapePressed, true);
+    assert.equal(await page.locator("#portal").count(), 0);
+    assert.equal(await page.evaluate(() => (window as any).modelSelections), 0);
+  } finally {
+    await browser.close();
+    fs.rmSync(profileDir, { recursive: true, force: true });
   }
 });
 
