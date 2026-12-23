@@ -511,6 +511,56 @@ test("model picker counts only real visible options in all trigger-related menus
   assert.equal(multi.options.length, 2);
 });
 
+test("real Playwright verifies options in related portal menus and closes with Escape", async () => {
+  const { chromium } = await import("playwright");
+  const { PlaywrightDriver } = await import("../src/server/browserDriver");
+  const browser = await chromium.launch({ headless: true, executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE });
+  const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), "wmadapter-real-menu-"));
+  const page = await browser.newPage();
+  const driver = new PlaywrightDriver() as any;
+  driver.loadPlaywright = async () => ({ });
+  driver.prepareProfileMaintenance = async () => {};
+  driver.restoreSession = async () => {};
+  driver.openContext = async () => ({ pages: () => [page], newPage: async () => page, close: async () => {} });
+  const localPage = `data:text/html,${encodeURIComponent(`<button id="trigger">Models</button><textarea class="prompt"></textarea><button class="send">Send</button>
+    <script>document.querySelector('#trigger').addEventListener('click', () => {
+      if (document.querySelector('#portal')) return;
+      const portal = document.createElement('div'); portal.id = 'portal'; portal.innerHTML =
+        '<div role="listbox" aria-labelledby="trigger"><h2>Available models</h2><button type="button">Help</button><div role="option" data-value="real">Model Alpha</div></div>' +
+        '<div role="menu" aria-labelledby="trigger"><div role="menuitem" data-value="second">Model Beta</div></div>';
+      portal.querySelectorAll('[data-value]').forEach(option => option.addEventListener('click', () => window.modelSelections++));
+      document.body.append(portal);
+    }); window.modelSelections = 0; document.addEventListener('keydown', e => { if (e.key === 'Escape') document.querySelector('#portal')?.remove(); });</script>`)}`;
+  await page.goto(localPage);
+  const run = async (optionSelector: string) => {
+    await page.locator("#portal").evaluateAll((nodes) => nodes.forEach((node) => node.remove()));
+    const output = await driver.verifySelectors({ id: "z_ai_web", enabled: true, profileDir, loginUrl: localPage } as any, {
+      promptInput: [], sendButton: [], modelPickerTrigger: ["text=Models"], modelOptionList: [optionSelector],
+    });
+    return output.find((item: { slot: string }) => item.slot === "modelOptionList");
+  };
+  try {
+    const pass = await run('[data-value="real"]');
+    assert.equal(pass?.passed, true, JSON.stringify(pass));
+    assert.equal(pass?.menuEvidence?.visibleRelevantOptionCount, 2);
+    assert.equal(pass?.menuEvidence?.selectorMatchedCount, 1);
+    assert.equal(pass?.menuEvidence?.escapePressed, true);
+    assert.equal(await page.locator("#portal").count(), 0, "Escape closes the portal");
+    assert.equal(await page.evaluate(() => (window as any).modelSelections), 0);
+    const unmatched = await run("text=Available models");
+    assert.equal(unmatched?.passed, false, JSON.stringify(unmatched));
+    assert.equal(unmatched?.menuEvidence?.outcome, "options_unmatched");
+    assert.equal(unmatched?.menuEvidence?.visibleRelevantOptionCount, 2);
+    assert.equal(unmatched?.menuEvidence?.selectorMatchedCount, 0);
+    assert.equal(unmatched?.menuEvidence?.escapePressed, true);
+    assert.equal(await page.locator("#portal").count(), 0);
+    assert.equal(await page.evaluate(() => (window as any).modelSelections), 0);
+  } finally {
+    await browser.close();
+    fs.rmSync(profileDir, { recursive: true, force: true });
+  }
+});
+
 /* -------------------------------------------------------------------------- */
 /* Pure planning logic                                                        */
 /* -------------------------------------------------------------------------- */

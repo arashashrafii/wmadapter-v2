@@ -2022,20 +2022,43 @@ export class PlaywrightDriver implements BrowserDriver {
                 controls: trigger.getAttribute("aria-controls"),
                 id: trigger.id,
               })).catch(() => null);
-              const state = triggerState ? await page.evaluate((arg) => {
-                const visible = (node: Element) => {
+              const collectInBrowser = new Function("arg", `
+                const visible = (node) => {
                   const style = getComputedStyle(node);
                   const rect = node.getBoundingClientRect();
                   return style.display !== "none" && style.visibility !== "hidden" && rect.width > 0 && rect.height > 0;
                 };
-                const { open, options } = collectVisibleModelMenuOptions({
-                  controls: arg.controls, triggerId: arg.id, expanded: arg.expanded, doc: document, isVisible: visible,
-                });
-                const token = `wm-model-option-${Math.random().toString(36).slice(2)}`;
-                const registry = (window as Window & { __wmModelOptions?: WeakMap<Element, string> }).__wmModelOptions ??= new WeakMap();
-                options.forEach((option, index) => registry.set(option, `${token}-${index}`));
-                return { open, count: options.length, token, options: options.map((_, index) => `${token}-${index}`) };
-              }, triggerState).catch(() => ({ open: false, count: 0, options: [] })) : { open: false, count: 0, options: [] };
+                const controlled = arg.controls ? document.getElementById(arg.controls) : null;
+                const menus = controlled ? [controlled] : [];
+                if (!controlled && arg.id) {
+                  const candidates = document.querySelectorAll('[role="listbox"], [role="menu"]');
+                  for (let index = 0; index < candidates.length; index++) {
+                    const menu = candidates[index];
+                    if (menu.getAttribute("aria-labelledby")?.split(/\s+/).includes(arg.id)) menus.push(menu);
+                  }
+                }
+                let open = arg.expanded === "true";
+                const options = [];
+                for (const menu of menus) {
+                  if (visible(menu) && menu.getAttribute("aria-hidden") !== "true") open = true;
+                  const candidates = menu.querySelectorAll('[role="option"], [role="menuitem"], mat-option, [data-value]');
+                  for (let index = 0; index < candidates.length; index++) {
+                    const option = candidates[index];
+                    if (visible(option) && !options.includes(option)) options.push(option);
+                  }
+                }
+                const token = 'wm-model-option-' + Math.random().toString(36).slice(2);
+                const registry = window.__wmModelOptions || (window.__wmModelOptions = new WeakMap());
+                const optionTokens = [];
+                for (let index = 0; index < options.length; index++) {
+                  const value = token + '-' + index;
+                  registry.set(options[index], value);
+                  optionTokens.push(value);
+                }
+                return { open, count: options.length, options: optionTokens };
+              `) as (arg: { controls: string | null; id: string | null; expanded: string | null }) => { open: boolean; count: number; options: string[] };
+              const state = triggerState ? await page.evaluate<{ open: boolean; count: number; options: string[] }, { controls: string | null; id: string | null; expanded: string | null }>(collectInBrowser, triggerState)
+                .catch(() => ({ open: false, count: 0, options: [] })) : { open: false, count: 0, options: [] };
               pickerOpenConfirmed = state.open;
               visibleRelevantOptionCount = state.count;
               relevantOptionElements = state.options ?? [];
