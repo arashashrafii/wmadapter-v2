@@ -22,6 +22,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   unconfirmed, the related menu has no visible options, or visible options do
   not match the saved chain. Counts are limited to the trigger-associated menu,
   including portals, and verification closes with Escape without choosing a model.
+  Verification can recognize a uniquely newly visible role-less model panel;
+  ambiguous panels and DOM evaluation failures are reported separately.
 
 ### Added
 
