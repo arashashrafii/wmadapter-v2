@@ -171,6 +171,241 @@ export function classifyModelMenuEvidence(input: {
   return { ...input, outcome, escapePressed: false };
 }
 
+interface ModelMenuStructuralRecord {
+  token: string;
+  tag: string;
+  role: string | null;
+  visible: boolean;
+  expanded: string | null;
+  controlsPresent: boolean;
+  controlsResolves: boolean;
+  labelledByPresent: boolean;
+  labelledByMatchesTrigger: boolean;
+  relationship: "trigger" | "parent" | "panel";
+  ariaLinked: boolean;
+  componentOwned: boolean;
+  studioCarousel?: boolean;
+  directlyControlled?: boolean;
+  optionTokens: string[];
+  visibleOptionCount: number;
+  matOptionCount: number;
+  visibleMatOptionCount: number;
+}
+
+interface ModelMenuStructuralSnapshot {
+  trigger: ModelMenuStructuralRecord;
+  parents: ModelMenuStructuralRecord[];
+  panels: ModelMenuStructuralRecord[];
+  truncated: boolean;
+}
+
+/**
+ * Runs in the context of the verified trigger locator. Structural matching is
+ * intentionally DOM-only and returns no labels, ids, classes, text, or values.
+ */
+function captureModelMenuStructure(trigger: Element): ModelMenuStructuralSnapshot {
+  const maxVisited = 1_200;
+  const maxCandidates = 80;
+  const maxOptionsPerPanel = 160;
+  const w = window as Window & { __wmModelMenuScan?: { refs: WeakMap<Element, string>; next: number } };
+  const registry = w.__wmModelMenuScan ?? (w.__wmModelMenuScan = { refs: new WeakMap<Element, string>(), next: 0 });
+  const tokenFor = (element: Element) => {
+    let token = registry.refs.get(element);
+    if (!token) {
+      token = `n${++registry.next}`;
+      registry.refs.set(element, token);
+    }
+    return token;
+  };
+  const visible = (element: Element) => {
+    const node = element as HTMLElement;
+    const style = getComputedStyle(node);
+    const box = node.getBoundingClientRect();
+    return style.display !== "none" && style.visibility !== "hidden" && style.visibility !== "collapse" &&
+      element.getAttribute("aria-hidden") !== "true" && box.width > 0 && box.height > 0;
+  };
+  const nodes: Element[] = [];
+  const root = trigger.getRootNode();
+  const stack: Node[] = [document.documentElement];
+  if (root instanceof ShadowRoot) stack.push(root);
+  const visited = new Set<Node>();
+  let truncated = false;
+  while (stack.length > 0) {
+    const current = stack.pop()!;
+    if (visited.has(current)) continue;
+    visited.add(current);
+    if (current.nodeType === 1) {
+      nodes.push(current as Element);
+      const shadow = (current as Element).shadowRoot;
+      if (shadow) stack.push(shadow);
+    }
+    const children = current.childNodes;
+    for (let index = children.length - 1; index >= 0; index--) {
+      if (stack.length >= maxVisited) {
+        truncated = true;
+        break;
+      }
+      stack.push(children[index]);
+    }
+    if (nodes.length >= maxVisited) {
+      truncated = stack.length > 0;
+      break;
+    }
+  }
+  const byId = new Map<string, Element>();
+  const strongOptions: Element[] = [];
+  const explicitPanels = new Set<Element>();
+  for (const element of nodes) {
+    const id = element.getAttribute("id");
+    if (id) byId.set(id, element);
+    const role = element.getAttribute("role");
+    const tag = element.tagName.toLowerCase();
+    const studioCarousel = element.matches('mat-dialog-container ms-model-carousel.in-model-selector');
+    if (studioCarousel || role === "listbox" || role === "menu" || role === "dialog" || role === "tree" || role === "grid" ||
+        tag === "mat-select-panel") explicitPanels.add(element);
+       if ((tag === "ms-model-carousel-row" && element.closest('mat-dialog-container ms-model-carousel.in-model-selector')) || tag === "mat-option" || tag === "option" || role === "option" || role === "menuitem" ||
+        element.hasAttribute("data-value") || element.hasAttribute("aria-selected") ||
+        (element.hasAttribute("tabindex") && element.getAttribute("tabindex") !== "0")) strongOptions.push(element);
+  }
+  if (strongOptions.length > maxOptionsPerPanel) truncated = true;
+  const triggerId = trigger.getAttribute("id");
+  const triggerControls = trigger.getAttribute("aria-controls");
+  const controlled = triggerControls ? byId.get(triggerControls) : undefined;
+  if (controlled) explicitPanels.add(controlled);
+  const candidateSet = new Set<Element>(explicitPanels);
+  const optionLimit = Math.min(strongOptions.length, maxOptionsPerPanel);
+  if (strongOptions.length > optionLimit) truncated = true;
+  for (let index = 0; index < optionLimit; index++) {
+    const option = strongOptions[index];
+    for (let ancestor = option.parentElement, depth = 0; ancestor && depth < 8; ancestor = ancestor.parentElement, depth++) {
+      const tag = ancestor.tagName.toLowerCase();
+      if (tag !== "body" && tag !== "html" && tag !== "main") candidateSet.add(ancestor);
+    }
+  }
+  const candidates: Element[] = [];
+  for (const candidate of candidateSet) {
+    const tag = candidate.tagName.toLowerCase();
+    if (candidate === trigger || tag === "body" || tag === "html" || tag === "main") continue;
+    if (candidates.length >= maxCandidates) {
+      truncated = true;
+      break;
+    }
+    candidates.push(candidate);
+  }
+  if (candidateSet.size > maxCandidates) truncated = true;
+  const roleSummary = (element: Element): string | null => {
+    const role = element.getAttribute("role");
+    return role && ["menu", "listbox", "option", "menuitem", "dialog", "tree", "grid", "combobox", "button"].includes(role)
+      ? role : null;
+  };
+  const tagSummary = (element: Element): string => {
+    const tag = element.tagName.toLowerCase();
+    return ["button", "div", "section", "ul", "ol", "li", "main", "nav", "aside", "dialog", "select", "option", "mat-option", "mat-select-panel", "body", "html"].includes(tag)
+      ? tag : "custom-element";
+  };
+  const recordFor = (
+    element: Element,
+    relationship: ModelMenuStructuralRecord["relationship"],
+    options: Element[] = [],
+  ): ModelMenuStructuralRecord => {
+    const labelled = element.getAttribute("aria-labelledby");
+    const labelledByMatchesTrigger = Boolean(triggerId && labelled?.split(/\s+/).includes(triggerId));
+    const isPanelLinked = Boolean(controlled && (controlled === element || element.contains(controlled))) ||
+      labelledByMatchesTrigger;
+    const triggerParent = trigger.parentElement;
+    const componentOwned = element === trigger || element.contains(trigger) ||
+      Boolean(triggerParent && triggerParent !== document.body && element === triggerParent);
+    let visibleOptionCount = 0;
+    let matOptionCount = 0;
+    let visibleMatOptionCount = 0;
+    const optionTokens: string[] = [];
+    const optionCount = Math.min(options.length, maxOptionsPerPanel);
+    if (options.length > optionCount) truncated = true;
+    for (let index = 0; index < optionCount; index++) {
+      const option = options[index];
+      optionTokens.push(tokenFor(option));
+      const isVisible = visible(option);
+      if (isVisible) visibleOptionCount++;
+      if (option.tagName.toLowerCase() === "mat-option") {
+        matOptionCount++;
+        if (isVisible) visibleMatOptionCount++;
+      }
+    }
+    return {
+      token: tokenFor(element),
+      tag: tagSummary(element),
+      role: roleSummary(element),
+      visible: visible(element),
+      expanded: ["true", "false"].includes(element.getAttribute("aria-expanded") ?? "")
+        ? element.getAttribute("aria-expanded") : null,
+      controlsPresent: Boolean(element.getAttribute("aria-controls")),
+      controlsResolves: Boolean(element.getAttribute("aria-controls") && byId.has(element.getAttribute("aria-controls")!)),
+      labelledByPresent: Boolean(labelled),
+      labelledByMatchesTrigger,
+      relationship,
+      ariaLinked: isPanelLinked,
+      componentOwned,
+      studioCarousel: element.matches('mat-dialog-container ms-model-carousel.in-model-selector'),
+      directlyControlled: element === controlled,
+      optionTokens,
+      visibleOptionCount,
+      matOptionCount,
+      visibleMatOptionCount,
+    };
+  };
+  const triggerRecord = recordFor(trigger, "trigger");
+  const parents: ModelMenuStructuralRecord[] = [];
+  for (let ancestor = trigger.parentElement, depth = 0; ancestor && depth < 3; ancestor = ancestor.parentElement, depth++) {
+    parents.push(recordFor(ancestor, "parent", strongOptions.filter((option) => ancestor!.contains(option))));
+  }
+  const panelRecords: ModelMenuStructuralRecord[] = [];
+  const panelCandidateLimit = Math.min(candidates.length, maxCandidates);
+  if (candidates.length > panelCandidateLimit) truncated = true;
+  for (let candidateIndex = 0; candidateIndex < panelCandidateLimit; candidateIndex++) {
+    const candidate = candidates[candidateIndex];
+    const options: Element[] = [];
+    for (const option of strongOptions) {
+      if (option !== trigger && (candidate === option || candidate.contains(option))) options.push(option);
+    }
+    const record = recordFor(candidate, "panel", options);
+    if (record.optionTokens.length > 0 || record.ariaLinked || record.role === "listbox" || record.role === "menu") panelRecords.push(record);
+  }
+  // Nested wrappers often wrap the same actual panel. Keep only the innermost
+  // representative when the option identity set is identical.
+  const dedupedPanels: ModelMenuStructuralRecord[] = [];
+  for (const record of panelRecords) {
+    let containsNestedPanel = false;
+    for (const other of panelRecords) {
+      if (other.token === record.token || record.studioCarousel || record.directlyControlled) continue;
+      let sharesOption = false;
+      for (const token of record.optionTokens) if (other.optionTokens.includes(token)) sharesOption = true;
+      if (!sharesOption) continue;
+      const recordElement = candidates.find((candidate) => registry.refs.get(candidate) === record.token);
+      const otherElement = candidates.find((candidate) => registry.refs.get(candidate) === other.token);
+      if (recordElement && otherElement && recordElement !== otherElement && recordElement.contains(otherElement)) {
+        containsNestedPanel = true;
+        break;
+      }
+    }
+    if (!containsNestedPanel) dedupedPanels.push(record);
+  }
+  return { trigger: triggerRecord, parents, panels: dedupedPanels.slice(0, 24), truncated: truncated || dedupedPanels.length > 24 };
+}
+
+function errorType(error: unknown): string {
+  const value = error as { name?: unknown; constructor?: { name?: unknown } } | null;
+  const name = typeof value?.name === "string" ? value.name : typeof value?.constructor?.name === "string" ? value.constructor.name : "Error";
+  return /^[A-Za-z][A-Za-z0-9_]{0,47}$/.test(name) ? name : "Error";
+}
+
+const MODEL_MENU_STRUCTURE_EVALUATOR = new Function(
+  "element",
+  // tsx/esbuild can wrap local functions in __name. The serialized callback
+  // runs in Chrome, where the module's helper is not available.
+  `const __name = (fn) => fn; return (${captureModelMenuStructure.toString()})(element);`,
+) as (element: Element) => ModelMenuStructuralSnapshot;
+
+
 export function collectVisibleModelMenuOptions(input: {
   controls: string | null;
   triggerId: string | null;
@@ -1979,107 +2214,173 @@ export class PlaywrightDriver implements BrowserDriver {
           for (let index = 0; index < count; index++) {
             const item = loc.nth?.(index) ?? (index === 0 ? loc.first() : null);
             if (!item) break;
-            if (await item.isVisible().catch(() => false)) {
-              return { visible: true, enabled: await item.isEnabled().catch(() => false) };
+            let visible = false;
+            try { visible = await item.isVisible(); }
+            catch (error) {
+              if (locatorOperationErrors.length < 24) locatorOperationErrors.push({ operation: "control.isVisible", errorType: errorType(error) });
+              continue;
+            }
+            if (visible) {
+              let enabled = false;
+              try { enabled = await item.isEnabled(); }
+              catch (error) {
+                if (locatorOperationErrors.length < 24) locatorOperationErrors.push({ operation: "control.isEnabled", errorType: errorType(error) });
+              }
+              return { visible: true, enabled };
             }
           }
           return null;
         };
         const results: SelectorVerificationSummary[] = [];
+        let verifiedTriggerLocator: ReturnType<PlaywrightLikePage["locator"]> | null = null;
+        const locatorOperationErrors: NonNullable<NonNullable<SelectorVerificationSummary["menuEvidence"]>["diagnostic"]>["locatorOperationErrors"] = [];
         for (const slot of slots) {
           let pickerClicked = false;
           let pickerOpenConfirmed = false;
+          let pickerWasOpen = false;
           let pickerTriggerLocator: ReturnType<PlaywrightLikePage["locator"]> | null = null;
-          let verifiedTriggerLocator: ReturnType<PlaywrightLikePage["locator"]> | null = null;
           let menuEvidence: SelectorVerificationSummary["menuEvidence"];
+          let beforeStructure: ModelMenuStructuralSnapshot | null = null;
+          let afterStructure: ModelMenuStructuralSnapshot | null = null;
+          let afterEscapeStructure: ModelMenuStructuralSnapshot | null = null;
+          let locatorEvaluateErrorType: string | null = null;
+          let clickErrorType: string | null = null;
+          let escapeErrorType: string | null = null;
+          let panelRelationship: NonNullable<NonNullable<SelectorVerificationSummary["menuEvidence"]>["diagnostic"]>["panelRelationship"] = "none";
+          let ambiguous = false;
+          let selectedPanelTokens: string[] = [];
           const relatedOptionCounts = new Map<string, { count: number; enabled: boolean }>();
+          const optionSelectors = [...(selectors.modelOptionList ?? [])];
+          if (cfg.id === "ai_studio_web" && optionSelectors.includes('[data-testid="model-option-item"]')) {
+            optionSelectors.push('mat-dialog-container ms-model-carousel.in-model-selector ms-model-carousel-row');
+          }
+          if (cfg.id === "z_ai_web" && optionSelectors.includes('[role="listbox"] [role="option"]')) {
+            optionSelectors.push('[role="option"], [role="menuitem"], [data-value]');
+          }
           if (slot === "modelOptionList") {
             const trigger = results.find((result) => result.slot === "modelPickerTrigger" && result.passed);
             if (trigger) {
-              try {
-                const triggerLocator = verifiedTriggerLocator ?? page.locator(trigger.selector);
-                await triggerLocator.first().click();
-                pickerClicked = true;
-                pickerTriggerLocator = triggerLocator;
-              } catch {
+              // Reuse the locator that was already verified. Re-resolving its
+              // selector can escape the provider's Playwright/shadow-root scope.
+              const triggerLocator = verifiedTriggerLocator;
+              if (!triggerLocator) {
+                clickErrorType = "LocatorUnavailable";
                 menuEvidence = classifyModelMenuEvidence({
                   clickSucceeded: false,
                   openConfirmed: false,
                   visibleRelevantOptionCount: 0,
                   selectorMatchedCount: 0,
                 });
+              } else {
+                pickerTriggerLocator = triggerLocator;
+                try {
+                  const triggerNode = triggerLocator.first();
+                  if (!triggerNode.evaluate) throw Object.assign(new Error(), { name: "EvaluateUnavailable" });
+                beforeStructure = await triggerNode.evaluate(MODEL_MENU_STRUCTURE_EVALUATOR, null);
+                } catch (error) {
+                  locatorEvaluateErrorType = errorType(error);
+                }
+                try {
+                   if (cfg.id === "z_ai_web" && await triggerLocator.first().evaluate?.((el) => {
+                     const rect = el.getBoundingClientRect();
+                     const hit = document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2);
+                     return hit?.parentElement === document.body && hit.classList.contains("fixed") &&
+                       hit.classList.contains("inset-0") && hit.classList.contains("backdrop-blur-[2px]");
+                   }).then((result) => result === true).catch(() => false)) {
+                     const close = page.locator('button[aria-label="Close" i]:visible, button:text-is("Close"):visible');
+                     const next = page.locator('button[aria-label="Next" i]:visible, button:text-is("Next"):visible');
+                     if (await close.count() === 1 && await next.count() === 1) await close.first().click({ timeout: 2_000 });
+                   }
+                   await triggerLocator.first().click({ timeout: 5_000 });
+                  pickerClicked = true;
+                } catch (error) {
+                  clickErrorType = errorType(error);
+                  menuEvidence = classifyModelMenuEvidence({
+                    clickSucceeded: false,
+                    openConfirmed: false,
+                    visibleRelevantOptionCount: 0,
+                    selectorMatchedCount: 0,
+                  });
+                }
               }
             }
           }
           if (slot === "modelOptionList" && pickerClicked && pickerTriggerLocator) {
-            const optionSelectors = selectors[slot] ?? [];
             let visibleRelevantOptionCount = 0;
             let selectorMatchedCount = 0;
-            let relevantOptionElements: string[] = [];
+            let matchedEnabled = false;
+            const beforePanelStates = new Map((beforeStructure?.panels ?? []).map((panel) => [panel.token, panel.visible]));
             for (let attempt = 0; attempt < 20; attempt++) {
-              const triggerState = await pickerTriggerLocator.first().evaluate?.((trigger) => ({
-                expanded: trigger.getAttribute("aria-expanded"),
-                controls: trigger.getAttribute("aria-controls"),
-                id: trigger.id,
-              })).catch(() => null);
-              const collectInBrowser = new Function("arg", `
-                const visible = (node) => {
-                  const style = getComputedStyle(node);
-                  const rect = node.getBoundingClientRect();
-                  return style.display !== "none" && style.visibility !== "hidden" && rect.width > 0 && rect.height > 0;
-                };
-                const controlled = arg.controls ? document.getElementById(arg.controls) : null;
-                const menus = controlled ? [controlled] : [];
-                if (!controlled && arg.id) {
-                  const candidates = document.querySelectorAll('[role="listbox"], [role="menu"]');
-                  for (let index = 0; index < candidates.length; index++) {
-                    const menu = candidates[index];
-                    if (menu.getAttribute("aria-labelledby")?.split(/\s+/).includes(arg.id)) menus.push(menu);
-                  }
-                }
-                let open = arg.expanded === "true";
-                const options = [];
-                for (const menu of menus) {
-                  if (visible(menu) && menu.getAttribute("aria-hidden") !== "true") open = true;
-                  const candidates = menu.querySelectorAll('[role="option"], [role="menuitem"], mat-option, [data-value]');
-                  for (let index = 0; index < candidates.length; index++) {
-                    const option = candidates[index];
-                    if (visible(option) && !options.includes(option)) options.push(option);
-                  }
-                }
-                const token = 'wm-model-option-' + Math.random().toString(36).slice(2);
-                const registry = window.__wmModelOptions || (window.__wmModelOptions = new WeakMap());
-                const optionTokens = [];
-                for (let index = 0; index < options.length; index++) {
-                  const value = token + '-' + index;
-                  registry.set(options[index], value);
-                  optionTokens.push(value);
-                }
-                return { open, count: options.length, options: optionTokens };
-              `) as (arg: { controls: string | null; id: string | null; expanded: string | null }) => { open: boolean; count: number; options: string[] };
-              const state = triggerState ? await page.evaluate<{ open: boolean; count: number; options: string[] }, { controls: string | null; id: string | null; expanded: string | null }>(collectInBrowser, triggerState)
-                .catch(() => ({ open: false, count: 0, options: [] })) : { open: false, count: 0, options: [] };
-              pickerOpenConfirmed = state.open;
-              visibleRelevantOptionCount = state.count;
-              relevantOptionElements = state.options ?? [];
-              if (state.open && state.count > 0) {
+              try {
+                const triggerNode = pickerTriggerLocator.first();
+                if (!triggerNode.evaluate) throw Object.assign(new Error(), { name: "EvaluateUnavailable" });
+                afterStructure = await triggerNode.evaluate(MODEL_MENU_STRUCTURE_EVALUATOR, null);
+              } catch (error) {
+                locatorEvaluateErrorType ??= errorType(error);
+                break;
+              }
+               const studioPanels = cfg.id === "ai_studio_web" ? afterStructure.panels.filter((panel) =>
+                 panel.studioCarousel && panel.visible && panel.visibleOptionCount > 0 && beforePanelStates.get(panel.token) !== true) : [];
+               const directPanels = afterStructure.panels.filter((panel) => panel.visible && panel.directlyControlled);
+               const relatedPanels = directPanels.length > 0 ? directPanels : afterStructure.panels.filter((panel) => panel.visible &&
+                (panel.ariaLinked || panel.componentOwned));
+              const transitionedPanels = afterStructure.panels.filter((panel) => panel.visible && panel.visibleOptionCount > 0 &&
+                beforePanelStates.get(panel.token) === false && !panel.ariaLinked && !panel.componentOwned);
+              const freshPanels = afterStructure.panels.filter((panel) => panel.visible && panel.visibleOptionCount > 0 &&
+                !beforePanelStates.has(panel.token) && !panel.ariaLinked && !panel.componentOwned);
+              // An incomplete baseline cannot prove that a portal is new.
+              const canComparePortals = beforeStructure && !beforeStructure.truncated && !afterStructure.truncated;
+               const candidates = studioPanels.length > 0 ? studioPanels : relatedPanels.length > 0 ? relatedPanels
+                : canComparePortals ? [...transitionedPanels, ...freshPanels] : [];
+              const uniqueCandidates = [...new Map(candidates.map((panel) => [panel.token, panel])).values()];
+               if (uniqueCandidates.length > 1 && (studioPanels.length > 0 || relatedPanels.length === 0)) {
+                ambiguous = true;
+                panelRelationship = "ambiguous";
+                selectedPanelTokens = uniqueCandidates.map((panel) => panel.token);
+                visibleRelevantOptionCount = uniqueCandidates.reduce((sum, panel) => sum + panel.visibleOptionCount, 0);
+                pickerOpenConfirmed = true;
+                pickerWasOpen = true;
+                break;
+              }
+              const selectedPanels = uniqueCandidates;
+              selectedPanelTokens = selectedPanels.map((panel) => panel.token);
+              const optionTokens = [...new Set(selectedPanels.flatMap((panel) => panel.optionTokens))];
+              visibleRelevantOptionCount = selectedPanels.reduce((sum, panel) => sum + panel.visibleOptionCount, 0);
+              pickerOpenConfirmed = afterStructure.trigger.expanded === "true" ||
+                selectedPanels.some((panel) => panel.visible);
+              pickerWasOpen ||= pickerOpenConfirmed;
+              panelRelationship = selectedPanels.length === 0 ? "none"
+                : selectedPanels.some((panel) => panel.ariaLinked) ? "aria-linked"
+                  : selectedPanels.some((panel) => panel.componentOwned) ? "component-owned" : "unique-fresh-portal";
+              if (pickerOpenConfirmed && optionTokens.length > 0) {
                 for (const selector of optionSelectors) {
                   try {
                     const locator = page.locator(selector);
-                    const count = await locator.count();
+                    const count = Math.min(await locator.count(), 200);
                     let visibleCount = 0;
-                    let matchedEnabled = false;
                     for (let index = 0; index < count; index++) {
                       const option = locator.nth?.(index) ?? (index === 0 ? locator.first() : null);
-                      const visible = option && await option.isVisible().catch(() => false);
-                      const related = visible && await option?.evaluate?.((element, tokens) => {
-                        const registry = (window as Window & { __wmModelOptions?: WeakMap<Element, string> }).__wmModelOptions;
-                        return tokens.includes(registry?.get(element) ?? "");
-                      }, relevantOptionElements,
-                      ).catch(() => false);
-                      if (related) {
-                        visibleCount++;
-                        if (visibleCount === 1) matchedEnabled = await option?.isEnabled().catch(() => false) ?? false;
+                      if (!option) break;
+                      let optionVisible = false;
+                      try { optionVisible = await option.isVisible(); }
+                      catch (error) { locatorOperationErrors.push({ operation: "option.isVisible", errorType: errorType(error) }); continue; }
+                      if (!optionVisible) continue;
+                      let related = false;
+                      try {
+                        if (!option.evaluate) throw Object.assign(new Error(), { name: "EvaluateUnavailable" });
+                        related = await option.evaluate((element, tokens) => {
+                          const registry = (window as Window & { __wmModelMenuScan?: { refs: WeakMap<Element, string>; next: number } }).__wmModelMenuScan;
+                          return tokens.includes(registry?.refs.get(element) ?? "");
+                        }, optionTokens);
+                      } catch (error) {
+                        locatorOperationErrors.push({ operation: "option.evaluate", errorType: errorType(error) });
+                        continue;
+                      }
+                      if (!related) continue;
+                      visibleCount++;
+                      if (visibleCount === 1) {
+                        try { matchedEnabled = await option.isEnabled(); }
+                        catch (error) { locatorOperationErrors.push({ operation: "option.isEnabled", errorType: errorType(error) }); }
                       }
                     }
                     if (visibleCount > 0) {
@@ -2087,13 +2388,24 @@ export class PlaywrightDriver implements BrowserDriver {
                     }
                     relatedOptionCounts.set(selector, { count: visibleCount, enabled: matchedEnabled });
                     if (visibleCount > 0) break;
-                  } catch { /* try the next saved selector */ }
+                  } catch (error) {
+                    locatorOperationErrors.push({ operation: "selector.count", errorType: errorType(error) });
+                  }
                 }
                 break;
               }
               await new Promise((resolve) => setTimeout(resolve, 250));
             }
-            menuEvidence = classifyModelMenuEvidence({ clickSucceeded: true, openConfirmed: pickerOpenConfirmed, visibleRelevantOptionCount, selectorMatchedCount });
+            if (ambiguous) {
+              menuEvidence = { clickSucceeded: true, outcome: "ambiguous", openConfirmed: pickerOpenConfirmed,
+                visibleRelevantOptionCount: 0, selectorMatchedCount: 0, escapePressed: false };
+            } else if (locatorEvaluateErrorType && !afterStructure) {
+              menuEvidence = { clickSucceeded: true, outcome: "evaluate_failed", openConfirmed: false,
+                visibleRelevantOptionCount: 0, selectorMatchedCount: 0, escapePressed: false };
+            } else {
+              menuEvidence = classifyModelMenuEvidence({ clickSucceeded: true, openConfirmed: pickerOpenConfirmed,
+                visibleRelevantOptionCount, selectorMatchedCount });
+            }
           }
           let verified: SelectorVerificationSummary | null = null;
           let observed: SelectorVerificationSummary | null = null;
@@ -2101,12 +2413,22 @@ export class PlaywrightDriver implements BrowserDriver {
             if (slot === "modelOptionList" && menuEvidence?.outcome === "click_failed") {
               observed = { slot, selector: selectors[slot]?.[0] ?? "(none)", matchedCount: 0, visible: false, enabled: false, passed: false };
             } else {
-            for (const sel of selectors[slot] ?? []) {
+             for (const sel of slot === "modelOptionList" ? optionSelectors : selectors[slot] ?? []) {
               try {
                 const loc = page.locator(sel);
                 const uniqueControl = slot !== "modelOptionList";
                 const scopedOption = slot === "modelOptionList" ? relatedOptionCounts.get(sel) : undefined;
-                const count = slot === "modelOptionList" ? scopedOption?.count ?? 0 : await loc.count();
+                let count = 0;
+                if (slot === "modelOptionList") count = scopedOption?.count ?? 0;
+                else {
+                  try { count = await loc.count(); }
+                  catch (error) {
+                    if (slot === "modelPickerTrigger" && locatorOperationErrors.length < 24) {
+                      locatorOperationErrors.push({ operation: "selector.count", errorType: errorType(error) });
+                    }
+                    continue;
+                  }
+                }
                 const matchState = (uniqueControl ? count === 1 : count > 0)
                   ? slot === "modelOptionList"
                     ? { visible: true, enabled: scopedOption?.enabled ?? false }
@@ -2134,10 +2456,39 @@ export class PlaywrightDriver implements BrowserDriver {
             }
           } finally {
             if (pickerClicked && pickerTriggerLocator) {
-              const escapePressed = await pickerTriggerLocator.first().press?.("Escape")
-                .then(() => true).catch(() => false) ?? false;
-              if (menuEvidence) menuEvidence.escapePressed = escapePressed;
+              if (pickerWasOpen) {
+                try {
+                  await pickerTriggerLocator.first().press?.("Escape");
+                  if (menuEvidence) menuEvidence.escapePressed = true;
+                } catch (error) {
+                  escapeErrorType = errorType(error);
+                  if (menuEvidence) menuEvidence.escapePressed = false;
+                }
+                try {
+                  const triggerNode = pickerTriggerLocator.first();
+                  if (triggerNode.evaluate) afterEscapeStructure = await triggerNode.evaluate(MODEL_MENU_STRUCTURE_EVALUATOR, null);
+                } catch (error) {
+                  locatorEvaluateErrorType ??= errorType(error);
+                }
+              }
             }
+          }
+          if (slot === "modelOptionList" && menuEvidence && !menuEvidence.diagnostic) {
+            menuEvidence.diagnostic = {
+              click: pickerClicked ? "ok" : "failed",
+              clickErrorType,
+              locatorEvaluateErrorType,
+              pageEvaluateErrorType: null,
+              locatorOperationErrors: locatorOperationErrors.slice(0, 24),
+              panelRelationship,
+              truncated: locatorOperationErrors.length > 24,
+              before: [], after: [], afterEscape: [], escapeErrorType,
+              escapeClosed: null,
+              relatedVisiblePanelCount: 0,
+              relatedVisibleOptionCount: 0,
+              relatedMatOptionCount: 0,
+              relatedVisibleMatOptionCount: 0,
+            };
           }
           results.push(
             verified ?? observed ?? {
@@ -2149,7 +2500,75 @@ export class PlaywrightDriver implements BrowserDriver {
               passed: false,
             },
           );
-          if (slot === "modelOptionList" && menuEvidence) results[results.length - 1].menuEvidence = menuEvidence;
+          if (slot === "modelOptionList" && !menuEvidence) {
+            results.pop();
+            const missingOptionSelector = selectors[slot]?.[0] ?? "(none)";
+            results.push({ slot, selector: missingOptionSelector, matchedCount: 0, visible: false, enabled: false, passed: false });
+            menuEvidence = {
+              clickSucceeded: pickerClicked,
+              outcome: "open_unconfirmed",
+              openConfirmed: false,
+              visibleRelevantOptionCount: 0,
+              selectorMatchedCount: 0,
+              escapePressed: false,
+            };
+          }
+          if (slot === "modelOptionList" && menuEvidence) {
+            const evidenceIndex = results.length - 1;
+            const structuralEntries = (structure: ModelMenuStructuralSnapshot | null) => {
+              if (!structure) return [];
+              const records = [structure.trigger, ...structure.parents, ...structure.panels];
+              return [...new Map(records.map((record) => [record.token, record])).values()].slice(0, 48);
+            };
+            const mapStructure = (structure: ModelMenuStructuralSnapshot | null) => {
+              const records = structuralEntries(structure);
+              return records.map((record) => ({
+                tag: record.tag,
+                role: record.role,
+                visible: record.visible,
+                expanded: record.expanded,
+                controlsPresent: record.controlsPresent,
+                controlsResolves: record.controlsResolves,
+                labelledByPresent: record.labelledByPresent,
+                labelledByMatchesTrigger: record.labelledByMatchesTrigger,
+                relationship: record.relationship,
+                ...(record.relationship === "panel" ? {
+                  fresh: !(beforeStructure?.panels.some((before) => before.token === record.token) ?? false),
+                  becameVisible: record.visible && !(beforeStructure?.panels.some((before) => before.token === record.token && before.visible) ?? false),
+                  visibleOptionCount: record.visibleOptionCount,
+                  matOptionCount: record.matOptionCount,
+                  visibleMatOptionCount: record.visibleMatOptionCount,
+                } : {}),
+              }));
+            };
+            const panelRecords = (afterStructure?.panels ?? []).filter((panel) => selectedPanelTokens.includes(panel.token));
+            const diagnostic = {
+              click: pickerClicked ? "ok" as const : "failed" as const,
+              clickErrorType,
+              locatorEvaluateErrorType,
+              pageEvaluateErrorType: null,
+              locatorOperationErrors: locatorOperationErrors.slice(0, 24),
+              panelRelationship,
+              truncated: Boolean(beforeStructure?.truncated || afterStructure?.truncated || afterEscapeStructure?.truncated ||
+                locatorOperationErrors.length > 24 || structuralEntries(beforeStructure).length >= 48 ||
+                structuralEntries(afterStructure).length >= 48 || structuralEntries(afterEscapeStructure).length >= 48),
+              before: mapStructure(beforeStructure),
+              after: mapStructure(afterStructure),
+              afterEscape: mapStructure(afterEscapeStructure),
+              escapeErrorType,
+              escapeClosed: menuEvidence.escapePressed && pickerWasOpen && afterEscapeStructure && !afterEscapeStructure.truncated
+                ? (afterEscapeStructure.trigger.expanded !== "true" && (panelRecords.length > 0
+                  ? panelRecords.every((panel) => !afterEscapeStructure?.panels.some((afterPanel) => afterPanel.token === panel.token && afterPanel.visible))
+                  : afterEscapeStructure.trigger.expanded === "false"))
+                : null,
+              relatedVisiblePanelCount: panelRecords.filter((panel) => panel.visible).length,
+              relatedVisibleOptionCount: menuEvidence.visibleRelevantOptionCount,
+              relatedMatOptionCount: panelRecords.reduce((sum, panel) => sum + panel.matOptionCount, 0),
+              relatedVisibleMatOptionCount: panelRecords.reduce((sum, panel) => sum + panel.visibleMatOptionCount, 0),
+            };
+            menuEvidence.diagnostic = diagnostic;
+            results[evidenceIndex].menuEvidence = menuEvidence;
+          }
         }
         // Output evidence is separate from controls and never submits a prompt.
         const responseVerification = verifySelectorsAgainstSnapshot(snapshot, selectors)

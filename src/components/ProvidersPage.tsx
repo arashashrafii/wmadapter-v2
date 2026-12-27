@@ -2560,7 +2560,7 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
                     )}
                   </div>
                   <p className="text-[11px] text-slate-500">
-                    Controls pass when one visible match is found. Response regions pass only when visible content is already present. An empty chat is reported as NOT OBSERVED.
+                    Controls pass when one visible match is found; enabled is diagnostic only. Model options are counted inside the related panel. An empty chat response is reported as NOT OBSERVED.
                   </p>
 
                   <div className="grid grid-cols-1 gap-1.5">
@@ -2605,6 +2605,9 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
                       {v.slot === "modelOptionList" && v.menuEvidence && (
                         <div className="pl-2 text-[10px] text-slate-400">
                           {`click=${v.menuEvidence.clickSucceeded ? "ok" : "failed"} · menu=${v.menuEvidence.outcome} · open=${v.menuEvidence.openConfirmed ? "yes" : "unconfirmed"} · related visible options=${v.menuEvidence.visibleRelevantOptionCount} · selector visible matches=${v.menuEvidence.selectorMatchedCount} · Escape=${v.menuEvidence.escapePressed ? "sent" : "not sent"}`}
+                          {v.menuEvidence.diagnostic && (
+                            <div>{`panel=${v.menuEvidence.diagnostic.panelRelationship} · visible mat-option=${v.menuEvidence.diagnostic.relatedVisibleMatOptionCount} · closed=${v.menuEvidence.diagnostic.escapeClosed === null ? "unconfirmed" : v.menuEvidence.diagnostic.escapeClosed ? "yes" : "no"}${v.menuEvidence.diagnostic.truncated ? " · scan incomplete" : ""}`}</div>
+                          )}
                         </div>
                       )}
                       </div>

@@ -293,11 +293,29 @@ export interface SelectorVerificationSummary {
   observationStatus?: "observed" | "not_observed";
   menuEvidence?: {
     clickSucceeded: boolean;
-    outcome: "click_failed" | "open_unconfirmed" | "open_without_options" | "options_unmatched" | "options_matched";
+    outcome: "click_failed" | "open_unconfirmed" | "open_without_options" | "options_unmatched" | "options_matched" | "evaluate_failed" | "ambiguous";
     openConfirmed: boolean;
     visibleRelevantOptionCount: number;
     selectorMatchedCount: number;
     escapePressed: boolean;
+    diagnostic?: {
+      click: "ok" | "failed";
+      clickErrorType: string | null;
+      locatorEvaluateErrorType: string | null;
+      pageEvaluateErrorType: null;
+      locatorOperationErrors: Array<{ operation: "trigger.isVisible" | "trigger.isEnabled" | "control.isVisible" | "control.isEnabled" | "option.isVisible" | "option.isEnabled" | "option.evaluate" | "selector.count"; errorType: string }>;
+      panelRelationship: "aria-linked" | "component-owned" | "unique-fresh-portal" | "ambiguous" | "none";
+      truncated: boolean;
+      escapeErrorType: string | null;
+      before: Array<{ tag: string; role: string | null; visible: boolean; expanded: string | null; controlsPresent: boolean; controlsResolves: boolean; labelledByPresent: boolean; labelledByMatchesTrigger: boolean; relationship: "trigger" | "parent" | "panel"; fresh?: boolean; becameVisible?: boolean; visibleOptionCount?: number; matOptionCount?: number; visibleMatOptionCount?: number }>;
+      after: Array<{ tag: string; role: string | null; visible: boolean; expanded: string | null; controlsPresent: boolean; controlsResolves: boolean; labelledByPresent: boolean; labelledByMatchesTrigger: boolean; relationship: "trigger" | "parent" | "panel"; fresh?: boolean; becameVisible?: boolean; visibleOptionCount?: number; matOptionCount?: number; visibleMatOptionCount?: number }>;
+      afterEscape: Array<{ tag: string; role: string | null; visible: boolean; expanded: string | null; controlsPresent: boolean; controlsResolves: boolean; labelledByPresent: boolean; labelledByMatchesTrigger: boolean; relationship: "trigger" | "parent" | "panel"; fresh?: boolean; becameVisible?: boolean; visibleOptionCount?: number; matOptionCount?: number; visibleMatOptionCount?: number }>;
+      escapeClosed: boolean | null;
+      relatedVisiblePanelCount: number;
+      relatedVisibleOptionCount: number;
+      relatedMatOptionCount: number;
+      relatedVisibleMatOptionCount: number;
+    };
   };
 }
 
