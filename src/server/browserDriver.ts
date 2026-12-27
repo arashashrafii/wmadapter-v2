@@ -184,6 +184,8 @@ interface ModelMenuStructuralRecord {
   relationship: "trigger" | "parent" | "panel";
   ariaLinked: boolean;
   componentOwned: boolean;
+  studioCarousel?: boolean;
+  directlyControlled?: boolean;
   optionTokens: string[];
   visibleOptionCount: number;
   matOptionCount: number;
@@ -258,9 +260,10 @@ function captureModelMenuStructure(trigger: Element): ModelMenuStructuralSnapsho
     if (id) byId.set(id, element);
     const role = element.getAttribute("role");
     const tag = element.tagName.toLowerCase();
-    if (role === "listbox" || role === "menu" || role === "dialog" || role === "tree" || role === "grid" ||
+    const studioCarousel = element.matches('mat-dialog-container ms-model-carousel.in-model-selector');
+    if (studioCarousel || role === "listbox" || role === "menu" || role === "dialog" || role === "tree" || role === "grid" ||
         tag === "mat-select-panel") explicitPanels.add(element);
-      if (tag === "mat-option" || tag === "option" || role === "option" || role === "menuitem" ||
+       if ((tag === "ms-model-carousel-row" && element.closest('mat-dialog-container ms-model-carousel.in-model-selector')) || tag === "mat-option" || tag === "option" || role === "option" || role === "menuitem" ||
         element.hasAttribute("data-value") || element.hasAttribute("aria-selected") ||
         (element.hasAttribute("tabindex") && element.getAttribute("tabindex") !== "0")) strongOptions.push(element);
   }
@@ -342,6 +345,8 @@ function captureModelMenuStructure(trigger: Element): ModelMenuStructuralSnapsho
       relationship,
       ariaLinked: isPanelLinked,
       componentOwned,
+      studioCarousel: element.matches('mat-dialog-container ms-model-carousel.in-model-selector'),
+      directlyControlled: element === controlled,
       optionTokens,
       visibleOptionCount,
       matOptionCount,
@@ -371,7 +376,7 @@ function captureModelMenuStructure(trigger: Element): ModelMenuStructuralSnapsho
   for (const record of panelRecords) {
     let containsNestedPanel = false;
     for (const other of panelRecords) {
-      if (other.token === record.token) continue;
+      if (other.token === record.token || record.studioCarousel || record.directlyControlled) continue;
       let sharesOption = false;
       for (const token of record.optionTokens) if (other.optionTokens.includes(token)) sharesOption = true;
       if (!sharesOption) continue;
@@ -2245,6 +2250,13 @@ export class PlaywrightDriver implements BrowserDriver {
           let ambiguous = false;
           let selectedPanelTokens: string[] = [];
           const relatedOptionCounts = new Map<string, { count: number; enabled: boolean }>();
+          const optionSelectors = [...(selectors.modelOptionList ?? [])];
+          if (cfg.id === "ai_studio_web" && optionSelectors.includes('[data-testid="model-option-item"]')) {
+            optionSelectors.push('mat-dialog-container ms-model-carousel.in-model-selector ms-model-carousel-row');
+          }
+          if (cfg.id === "z_ai_web" && optionSelectors.includes('[role="listbox"] [role="option"]')) {
+            optionSelectors.push('[role="option"], [role="menuitem"], [data-value]');
+          }
           if (slot === "modelOptionList") {
             const trigger = results.find((result) => result.slot === "modelPickerTrigger" && result.passed);
             if (trigger) {
@@ -2269,7 +2281,17 @@ export class PlaywrightDriver implements BrowserDriver {
                   locatorEvaluateErrorType = errorType(error);
                 }
                 try {
-                  await triggerLocator.first().click();
+                   if (cfg.id === "z_ai_web" && await triggerLocator.first().evaluate?.((el) => {
+                     const rect = el.getBoundingClientRect();
+                     const hit = document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2);
+                     return hit?.parentElement === document.body && hit.classList.contains("fixed") &&
+                       hit.classList.contains("inset-0") && hit.classList.contains("backdrop-blur-[2px]");
+                   }).then((result) => result === true).catch(() => false)) {
+                     const close = page.locator('button[aria-label="Close" i]:visible, button:text-is("Close"):visible');
+                     const next = page.locator('button[aria-label="Next" i]:visible, button:text-is("Next"):visible');
+                     if (await close.count() === 1 && await next.count() === 1) await close.first().click({ timeout: 2_000 });
+                   }
+                   await triggerLocator.first().click({ timeout: 5_000 });
                   pickerClicked = true;
                 } catch (error) {
                   clickErrorType = errorType(error);
@@ -2284,7 +2306,6 @@ export class PlaywrightDriver implements BrowserDriver {
             }
           }
           if (slot === "modelOptionList" && pickerClicked && pickerTriggerLocator) {
-            const optionSelectors = selectors[slot] ?? [];
             let visibleRelevantOptionCount = 0;
             let selectorMatchedCount = 0;
             let matchedEnabled = false;
@@ -2298,7 +2319,10 @@ export class PlaywrightDriver implements BrowserDriver {
                 locatorEvaluateErrorType ??= errorType(error);
                 break;
               }
-              const relatedPanels = afterStructure.panels.filter((panel) => panel.visible &&
+               const studioPanels = cfg.id === "ai_studio_web" ? afterStructure.panels.filter((panel) =>
+                 panel.studioCarousel && panel.visible && panel.visibleOptionCount > 0 && beforePanelStates.get(panel.token) !== true) : [];
+               const directPanels = afterStructure.panels.filter((panel) => panel.visible && panel.directlyControlled);
+               const relatedPanels = directPanels.length > 0 ? directPanels : afterStructure.panels.filter((panel) => panel.visible &&
                 (panel.ariaLinked || panel.componentOwned));
               const transitionedPanels = afterStructure.panels.filter((panel) => panel.visible && panel.visibleOptionCount > 0 &&
                 beforePanelStates.get(panel.token) === false && !panel.ariaLinked && !panel.componentOwned);
@@ -2306,10 +2330,10 @@ export class PlaywrightDriver implements BrowserDriver {
                 !beforePanelStates.has(panel.token) && !panel.ariaLinked && !panel.componentOwned);
               // An incomplete baseline cannot prove that a portal is new.
               const canComparePortals = beforeStructure && !beforeStructure.truncated && !afterStructure.truncated;
-              const candidates = relatedPanels.length > 0 ? relatedPanels
+               const candidates = studioPanels.length > 0 ? studioPanels : relatedPanels.length > 0 ? relatedPanels
                 : canComparePortals ? [...transitionedPanels, ...freshPanels] : [];
               const uniqueCandidates = [...new Map(candidates.map((panel) => [panel.token, panel])).values()];
-              if (uniqueCandidates.length > 1 && relatedPanels.length === 0) {
+               if (uniqueCandidates.length > 1 && (studioPanels.length > 0 || relatedPanels.length === 0)) {
                 ambiguous = true;
                 panelRelationship = "ambiguous";
                 selectedPanelTokens = uniqueCandidates.map((panel) => panel.token);
@@ -2389,7 +2413,7 @@ export class PlaywrightDriver implements BrowserDriver {
             if (slot === "modelOptionList" && menuEvidence?.outcome === "click_failed") {
               observed = { slot, selector: selectors[slot]?.[0] ?? "(none)", matchedCount: 0, visible: false, enabled: false, passed: false };
             } else {
-            for (const sel of selectors[slot] ?? []) {
+             for (const sel of slot === "modelOptionList" ? optionSelectors : selectors[slot] ?? []) {
               try {
                 const loc = page.locator(sel);
                 const uniqueControl = slot !== "modelOptionList";
