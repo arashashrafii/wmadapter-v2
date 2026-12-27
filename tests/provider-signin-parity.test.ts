@@ -25,7 +25,9 @@ import { createDefaultSelectorProfile, type WebProviderId } from "../src/server/
 process.env.WMADAPTER_MASTER_KEY ||= "provider-signin-parity-test-key";
 
 test("remote login opening distinguishes sanitized navigation timeout and closed context", () => {
-  const timeout = classifyRemoteLoginOpenError(new Error("Navigation timeout at private-url?token=secret"));
+  const timeout = classifyRemoteLoginOpenError(
+    new Error("page.goto: Navigation timeout at https://example.invalid/closed?token=secret"),
+  );
   const closed = classifyRemoteLoginOpenError(new Error("Target page, context or browser has been closed"));
   const unknown = classifyRemoteLoginOpenError(new Error("private cookie and URL"));
   assert.match(timeout, /took too long to open/i);
@@ -217,10 +219,15 @@ async function listenFakeDisplay(displayNumber: number): Promise<{ server: Serve
   return { server, socketPath };
 }
 
-function fakeInteractivePlaywright(captured: Array<Record<string, unknown>>, navigations: string[]) {
+function fakeInteractivePlaywright(
+  captured: Array<Record<string, unknown>>,
+  navigations: string[],
+  navigationError?: Error,
+) {
   const page = {
     goto: async (url: string) => {
       navigations.push(url);
+      if (navigationError) throw navigationError;
       return { status: () => 200 };
     },
     url: () => navigations[navigations.length - 1] ?? "about:blank",
@@ -310,6 +317,45 @@ test(
     }
   },
 );
+
+test("initial navigation fails when the context closes but keeps a timed-out preview available", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "wmadapter-signin-navigation-"));
+  const driver = new PlaywrightDriver() as any;
+  const cfg = cfgFor("deepseek_web", path.join(root, "profile"));
+  t.after(async () => {
+    await driver.shutdown();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  let closeCount = 0;
+  let frames = 0;
+  function useBrowserWithNavigationError(error: Error) {
+    const browser = fakeInteractivePlaywright([], [], error);
+    driver.loadPlaywright = async () => browser;
+    driver.openContext = async () => ({
+      ...await browser.chromium.launchPersistentContext(cfg.profileDir, {}),
+      close: async () => { closeCount++; },
+    });
+  }
+
+  const contextClosed = new Error("Target page, context or browser has been closed");
+  useBrowserWithNavigationError(contextClosed);
+  await assert.rejects(driver.openInteractiveStream(cfg, () => { frames++; }), contextClosed);
+  assert.equal(closeCount, 1, "The closed context should be cleaned up on failure");
+  assert.equal(frames, 0, "A closed context cannot deliver a usable preview");
+
+  useBrowserWithNavigationError(
+    new Error("page.goto: Navigation timeout at https://example.invalid/closed"),
+  );
+  const session = await driver.openInteractiveStream(cfg, () => { frames++; });
+  try {
+    assert.match(session.initialNavigationMessage, /could not finish loading.*try Go again/i);
+    assert.equal(frames, 1, "A timed-out navigation can still deliver a usable preview");
+  } finally {
+    await session.close();
+  }
+  assert.equal(closeCount, 2);
+});
 
 /* -------------------------------------------------------------------------- */
 /* Health probe: visible password = login wall                               */

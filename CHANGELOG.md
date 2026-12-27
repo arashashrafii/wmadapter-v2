@@ -10,7 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Remote browser login preview failures now distinguish navigation timeouts
-  from closed browser sessions with sanitized messages (#88).
+  from closed browser sessions with sanitized messages. A browser that closes
+  during initial navigation now fails the preview open, while a navigation
+  timeout leaves the preview available for retry (#88).
 
 - Selector snapshot capture waits briefly for provider chat controls to hydrate
   and reports login walls, challenges, and readiness timeouts with safe details
