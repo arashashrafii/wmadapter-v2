@@ -1,15 +1,17 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import { createServer as createHttpServer } from "node:http";
 import { createServer, type Server } from "node:net";
 import { once } from "node:events";
 import os from "node:os";
 import path from "node:path";
+import { WebSocket } from "ws";
 
 import { PlaywrightDriver } from "../src/server/browserDriver";
-import { classifyRemoteLoginOpenError } from "../src/server/app/websocket";
+import { attachWebSockets, classifyRemoteLoginOpenError } from "../src/server/app/websocket";
 import { WEBGL_FALLBACK_ARGS } from "../src/server/browser/externalChrome";
-import { encryptSecret, decryptSecret } from "../src/server/crypto";
+import { encryptSecret, decryptSecret, signSessionToken } from "../src/server/crypto";
 import { createDefaultSelectorProfile, type WebProviderId } from "../src/server/store";
 
 /**
@@ -36,6 +38,96 @@ test("remote login opening distinguishes sanitized navigation timeout and closed
   for (const message of [timeout, closed, unknown]) {
     assert.doesNotMatch(message, /secret|private|cookie|token/i);
   }
+});
+
+test("browser-auth WebSocket closes on a closed context and keeps a timeout retryable", async (t) => {
+  process.env.WMADAPTER_SESSION_SECRET ||= "provider-signin-websocket-test-secret";
+  const provider = cfgFor("deepseek_web", path.join(os.tmpdir(), "wmadapter-preview-websocket-profile"));
+  const calls = { navigation: 0 };
+  let closedContext = true;
+  const driver = {
+    async openInteractiveStream(
+      _cfg: unknown,
+      onFrame: (frame: Record<string, unknown>) => void,
+    ) {
+      if (closedContext) {
+        throw new Error("Target page, context or browser has been closed: https://private.invalid/?token=secret");
+      }
+      onFrame({ type: "frame", driverMode: "playwright", mime: "image/jpeg", dataBase64: "frame" });
+      return {
+        initialNavigationMessage:
+          "The provider page could not finish loading. Check the connection and try Go again.",
+        navigate: async () => { calls.navigation += 1; },
+        close: async () => {},
+      };
+    },
+  };
+  const store = { get: () => ({ webProviders: { deepseek_web: provider } }) };
+  const ctx = {
+    store,
+    resilience: {},
+    router: { getBrowserDriver: () => driver },
+  };
+  const server = createHttpServer();
+  const sockets = attachWebSockets(server, ctx as never);
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+
+  t.after(() => {
+    for (const socket of sockets) {
+      for (const client of socket.clients) client.terminate();
+      socket.close();
+    }
+    server.closeAllConnections();
+    server.close();
+  });
+
+  const connect = async () => {
+    const ws = new WebSocket(
+      `ws://127.0.0.1:${address.port}/ws/browser-auth/deepseek_web?token=${signSessionToken()}`,
+    );
+    const messages: Array<Record<string, unknown>> = [];
+    ws.on("message", (raw) => messages.push(JSON.parse(raw.toString()) as Record<string, unknown>));
+    const closed = once(ws, "close");
+    await once(ws, "open");
+    return { ws, messages, closed };
+  };
+  const waitFor = async (
+    messages: Array<Record<string, unknown>>,
+    predicate: (message: Record<string, unknown>) => boolean,
+    label: string,
+  ) => {
+    for (let attempt = 0; attempt < 200; attempt++) {
+      const message = messages.find(predicate);
+      if (message) return message;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.fail(`timed out waiting for ${label}`);
+  };
+
+  const closed = await connect();
+  const closedError = await waitFor(closed.messages, (message) => message.type === "error", "closed-context error");
+  await closed.closed;
+  assert.deepEqual(closed.messages.map((message) => message.type), ["error"]);
+  assert.match(String(closedError.message), /browser session closed/i);
+  assert.doesNotMatch(String(closedError.message), /private|token|secret|invalid/i);
+  assert.equal(closed.messages.some((message) => message.type === "ready" || message.type === "frame"), false);
+
+  closedContext = false;
+  const timeout = await connect();
+  const ready = await waitFor(timeout.messages, (message) => message.type === "ready", "timeout readiness warning");
+  assert.ok(timeout.messages.some((message) => message.type === "frame"));
+  assert.match(String(ready.message), /could not finish loading.*try Go again/i);
+  assert.equal(timeout.ws.readyState, WebSocket.OPEN, "timeout preview remains connected");
+  timeout.ws.send(JSON.stringify({ type: "navigate", url: "https://chat.deepseek.com/" }));
+  for (let attempt = 0; calls.navigation === 0 && attempt < 200; attempt++) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.equal(calls.navigation, 1, "timeout preview accepts a retry navigation");
+  timeout.ws.close();
+  await timeout.closed;
 });
 
 const LOGIN_URLS: Record<WebProviderId, string> = {
