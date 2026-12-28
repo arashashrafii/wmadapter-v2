@@ -1,15 +1,17 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import { createServer as createHttpServer } from "node:http";
 import { createServer, type Server } from "node:net";
 import { once } from "node:events";
 import os from "node:os";
 import path from "node:path";
+import { WebSocket } from "ws";
 
 import { PlaywrightDriver } from "../src/server/browserDriver";
-import { classifyRemoteLoginOpenError } from "../src/server/app/websocket";
+import { attachWebSockets, classifyRemoteLoginOpenError } from "../src/server/app/websocket";
 import { WEBGL_FALLBACK_ARGS } from "../src/server/browser/externalChrome";
-import { encryptSecret, decryptSecret } from "../src/server/crypto";
+import { encryptSecret, decryptSecret, signSessionToken } from "../src/server/crypto";
 import { createDefaultSelectorProfile, type WebProviderId } from "../src/server/store";
 
 /**
@@ -25,7 +27,9 @@ import { createDefaultSelectorProfile, type WebProviderId } from "../src/server/
 process.env.WMADAPTER_MASTER_KEY ||= "provider-signin-parity-test-key";
 
 test("remote login opening distinguishes sanitized navigation timeout and closed context", () => {
-  const timeout = classifyRemoteLoginOpenError(new Error("Navigation timeout at private-url?token=secret"));
+  const timeout = classifyRemoteLoginOpenError(
+    new Error("page.goto: Navigation timeout at https://example.invalid/closed?token=secret"),
+  );
   const closed = classifyRemoteLoginOpenError(new Error("Target page, context or browser has been closed"));
   const unknown = classifyRemoteLoginOpenError(new Error("private cookie and URL"));
   assert.match(timeout, /took too long to open/i);
@@ -34,6 +38,96 @@ test("remote login opening distinguishes sanitized navigation timeout and closed
   for (const message of [timeout, closed, unknown]) {
     assert.doesNotMatch(message, /secret|private|cookie|token/i);
   }
+});
+
+test("browser-auth WebSocket closes on a closed context and keeps a timeout retryable", async (t) => {
+  process.env.WMADAPTER_SESSION_SECRET ||= "provider-signin-websocket-test-secret";
+  const provider = cfgFor("deepseek_web", path.join(os.tmpdir(), "wmadapter-preview-websocket-profile"));
+  const calls = { navigation: 0 };
+  let closedContext = true;
+  const driver = {
+    async openInteractiveStream(
+      _cfg: unknown,
+      onFrame: (frame: Record<string, unknown>) => void,
+    ) {
+      if (closedContext) {
+        throw new Error("Target page, context or browser has been closed: https://private.invalid/?token=secret");
+      }
+      onFrame({ type: "frame", driverMode: "playwright", mime: "image/jpeg", dataBase64: "frame" });
+      return {
+        initialNavigationMessage:
+          "The provider page could not finish loading. Check the connection and try Go again.",
+        navigate: async () => { calls.navigation += 1; },
+        close: async () => {},
+      };
+    },
+  };
+  const store = { get: () => ({ webProviders: { deepseek_web: provider } }) };
+  const ctx = {
+    store,
+    resilience: {},
+    router: { getBrowserDriver: () => driver },
+  };
+  const server = createHttpServer();
+  const sockets = attachWebSockets(server, ctx as never);
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+
+  t.after(() => {
+    for (const socket of sockets) {
+      for (const client of socket.clients) client.terminate();
+      socket.close();
+    }
+    server.closeAllConnections();
+    server.close();
+  });
+
+  const connect = async () => {
+    const ws = new WebSocket(
+      `ws://127.0.0.1:${address.port}/ws/browser-auth/deepseek_web?token=${signSessionToken()}`,
+    );
+    const messages: Array<Record<string, unknown>> = [];
+    ws.on("message", (raw) => messages.push(JSON.parse(raw.toString()) as Record<string, unknown>));
+    const closed = once(ws, "close");
+    await once(ws, "open");
+    return { ws, messages, closed };
+  };
+  const waitFor = async (
+    messages: Array<Record<string, unknown>>,
+    predicate: (message: Record<string, unknown>) => boolean,
+    label: string,
+  ) => {
+    for (let attempt = 0; attempt < 200; attempt++) {
+      const message = messages.find(predicate);
+      if (message) return message;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.fail(`timed out waiting for ${label}`);
+  };
+
+  const closed = await connect();
+  const closedError = await waitFor(closed.messages, (message) => message.type === "error", "closed-context error");
+  await closed.closed;
+  assert.deepEqual(closed.messages.map((message) => message.type), ["error"]);
+  assert.match(String(closedError.message), /browser session closed/i);
+  assert.doesNotMatch(String(closedError.message), /private|token|secret|invalid/i);
+  assert.equal(closed.messages.some((message) => message.type === "ready" || message.type === "frame"), false);
+
+  closedContext = false;
+  const timeout = await connect();
+  const ready = await waitFor(timeout.messages, (message) => message.type === "ready", "timeout readiness warning");
+  assert.ok(timeout.messages.some((message) => message.type === "frame"));
+  assert.match(String(ready.message), /could not finish loading.*try Go again/i);
+  assert.equal(timeout.ws.readyState, WebSocket.OPEN, "timeout preview remains connected");
+  timeout.ws.send(JSON.stringify({ type: "navigate", url: "https://chat.deepseek.com/" }));
+  for (let attempt = 0; calls.navigation === 0 && attempt < 200; attempt++) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.equal(calls.navigation, 1, "timeout preview accepts a retry navigation");
+  timeout.ws.close();
+  await timeout.closed;
 });
 
 const LOGIN_URLS: Record<WebProviderId, string> = {
@@ -217,10 +311,15 @@ async function listenFakeDisplay(displayNumber: number): Promise<{ server: Serve
   return { server, socketPath };
 }
 
-function fakeInteractivePlaywright(captured: Array<Record<string, unknown>>, navigations: string[]) {
+function fakeInteractivePlaywright(
+  captured: Array<Record<string, unknown>>,
+  navigations: string[],
+  navigationError?: Error,
+) {
   const page = {
     goto: async (url: string) => {
       navigations.push(url);
+      if (navigationError) throw navigationError;
       return { status: () => 200 };
     },
     url: () => navigations[navigations.length - 1] ?? "about:blank",
@@ -310,6 +409,45 @@ test(
     }
   },
 );
+
+test("initial navigation fails when the context closes but keeps a timed-out preview available", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "wmadapter-signin-navigation-"));
+  const driver = new PlaywrightDriver() as any;
+  const cfg = cfgFor("deepseek_web", path.join(root, "profile"));
+  t.after(async () => {
+    await driver.shutdown();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  let closeCount = 0;
+  let frames = 0;
+  function useBrowserWithNavigationError(error: Error) {
+    const browser = fakeInteractivePlaywright([], [], error);
+    driver.loadPlaywright = async () => browser;
+    driver.openContext = async () => ({
+      ...await browser.chromium.launchPersistentContext(cfg.profileDir, {}),
+      close: async () => { closeCount++; },
+    });
+  }
+
+  const contextClosed = new Error("Target page, context or browser has been closed");
+  useBrowserWithNavigationError(contextClosed);
+  await assert.rejects(driver.openInteractiveStream(cfg, () => { frames++; }), contextClosed);
+  assert.equal(closeCount, 1, "The closed context should be cleaned up on failure");
+  assert.equal(frames, 0, "A closed context cannot deliver a usable preview");
+
+  useBrowserWithNavigationError(
+    new Error("page.goto: Navigation timeout at https://example.invalid/closed"),
+  );
+  const session = await driver.openInteractiveStream(cfg, () => { frames++; });
+  try {
+    assert.match(session.initialNavigationMessage, /could not finish loading.*try Go again/i);
+    assert.equal(frames, 1, "A timed-out navigation can still deliver a usable preview");
+  } finally {
+    await session.close();
+  }
+  assert.equal(closeCount, 2);
+});
 
 /* -------------------------------------------------------------------------- */
 /* Health probe: visible password = login wall                               */

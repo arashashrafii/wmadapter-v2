@@ -47,6 +47,7 @@ import {
 import { decryptSecret } from "./crypto";
 import { browserProxyFor, chromiumProxyBypass, parseProxyUrl } from "./outbound";
 import { normalizeDeepSeekUserToken } from "./deepseekToken";
+import { isBrowserTargetClosed } from "./browser/remoteLogin";
 import {
   AI_STUDIO_WEB_PLAYGROUND_MODELS,
   AiStudioWebAdapter,
@@ -3043,7 +3044,8 @@ export class PlaywrightDriver implements BrowserDriver {
             initialNavigationMessage = `The provider edge blocked this network (CloudFront/WAF "Request blocked"), so the page in the preview is not the sign-in form. The egress IP is the problem, not your account: set NO_PROXY for ${new URL(signInUrl).hostname} if direct access works, or use a different proxy/VPN exit.`;
           }
         }
-      } catch {
+      } catch (error) {
+        if (isBrowserTargetClosed(error)) throw error;
         initialNavigationMessage =
           "The provider page could not finish loading. Check the connection and try Go again.";
       }

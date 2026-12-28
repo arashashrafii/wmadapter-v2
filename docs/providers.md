@@ -81,7 +81,10 @@ AI Studio and Z.ai, so a saved session survives a container restart even when
 the profile is recreated. Qwen keeps its shared CDP-attached Chromium profile
 as the source of truth.
 
-The preview shows the gateway’s Chromium browser over a WebSocket. **Connected** describes that connection. A **Demo browser** appears in simulation mode and cannot authenticate with the provider. In Playwright mode, the dialog reports a browser startup failure.
+The preview shows the gateway’s Chromium browser over a WebSocket. **Connected** describes that connection. A **Demo browser** appears in simulation mode and cannot authenticate with the provider.
+
+In Playwright mode, reopen the preview if the browser context closes while
+loading. If the page times out and the preview stays open, use **Go** to retry.
 
 
 ### DeepSeek token format (important)
