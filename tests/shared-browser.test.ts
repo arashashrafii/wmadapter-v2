@@ -64,6 +64,7 @@ test(
     const cfg = {
       id: "qwen_web",
       name: "Qwen",
+      enabled: true,
       profileDir,
       loginUrl: `http://127.0.0.1:${address.port}/`,
       encryptedStorageState: "",
