@@ -537,6 +537,62 @@ test("model picker counts only real visible options in all trigger-related menus
   assert.equal(multi.options.length, 2);
 });
 
+test("AI Studio opens Playground from Apps, waits for Run and returns only a fresh model turn", async (t) => {
+  const { chromium } = await import("playwright");
+  const { AiStudioWebAdapter } = await import("../src/server/providers/aiStudioWeb");
+  const browser = await chromium.launch({ executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  const pages: string[] = [];
+  await page.route("**/*", async (route) => {
+    const path = new URL(route.request().url()).pathname;
+    pages.push(path);
+    const body = path === "/apps" ? `<textarea></textarea><button class="build-button">Send</button>` : `
+      <ms-chat-turn data-turn-role="Model"><ms-text-chunk>stale</ms-text-chunk></ms-chat-turn>
+      <textarea class="cdk-textarea-autosize textarea"></textarea>
+      <button class="ctrl-enter-submits ms-button-primary" disabled>Run</button>
+      <script>
+        const send = document.querySelector('button');
+        const input = document.querySelector('textarea');
+        input.oninput = () => setTimeout(() => { send.disabled = false }, 150);
+        send.onclick = () => {
+          send.disabled = true;
+          document.body.insertAdjacentHTML('beforeend', '<ms-chat-turn class="user-turn"><div class="markdown-wrapper">echo</div></ms-chat-turn><ms-chat-turn class="agent-turn"><div class="markdown-wrapper">partial</div></ms-chat-turn>');
+          setTimeout(() => {document.querySelector('.agent-turn .markdown-wrapper').textContent = 'fresh';}, 600);
+        };
+      </script>`;
+    await route.fulfill({ contentType: "text/html", body });
+  });
+  await page.goto("https://aistudio.google.com/apps");
+  const adapter = new AiStudioWebAdapter();
+  let sends = 0;
+  const result = await adapter.inferOnPlaywrightPage(
+    page as unknown as Parameters<typeof adapter.inferOnPlaywrightPage>[0],
+    { selectorProfile: createDefaultSelectorProfile("ai_studio_web") } as never,
+    "", [{ role: "user", content: "test" }], () => { sends++; },
+  );
+  assert.deepEqual(pages, ["/apps", "/prompts/new_chat"]);
+  assert.equal(await page.locator("textarea").inputValue(), "test");
+  assert.equal(sends, 1);
+  assert.equal(result.content, "fresh");
+  assert.equal(result.submissionConfirmed, true);
+
+  // An error card also looks like an agent turn. Do not report it as an answer.
+  await page.route("**/GenerateContent", (route) => route.fulfill({ status: 403, body: "permission denied" }));
+  await page.evaluate(() => {
+    document.querySelector("button")!.onclick = async () => {
+      await fetch("/GenerateContent", { method: "POST" });
+      document.body.insertAdjacentHTML("beforeend", '<ms-chat-turn class="agent-turn"><div class="markdown-wrapper">Rejected</div></ms-chat-turn>');
+    };
+  });
+  await assert.rejects(adapter.inferOnPlaywrightPage(
+    page as unknown as Parameters<typeof adapter.inferOnPlaywrightPage>[0],
+    { selectorProfile: createDefaultSelectorProfile("ai_studio_web") } as never,
+    "", [{ role: "user", content: "second test" }], () => { sends++; },
+  ), /AI Studio rejected generation \(HTTP 403\)/);
+  assert.equal(sends, 2);
+});
+
 test("real Playwright verifies options in related portal menus and closes with Escape", async () => {
   const { chromium } = await import("playwright");
   const { PlaywrightDriver } = await import("../src/server/browserDriver");
@@ -701,10 +757,10 @@ test("browser fingerprint is internally consistent and desktop-like", () => {
 /* Streaming response tap                                                     */
 /* -------------------------------------------------------------------------- */
 
-function fakePageWithResponse(body: string): PlaywrightLikePage {
+function fakePageWithResponse(body: string, url = "https://chat.deepseek.com/api/v0/chat/completion"): PlaywrightLikePage {
   let listener: ((res: unknown) => void) | null = null;
   const fakeResponse = {
-    url: () => "https://chat.deepseek.com/api/v0/chat/completion",
+    url: () => url,
     status: () => 200,
     text: async () => body,
   };
@@ -723,6 +779,30 @@ function fakePageWithResponse(body: string): PlaywrightLikePage {
   setImmediate(() => listener?.(fakeResponse));
   return page;
 }
+
+test("browser taps keep only DeepSeek response fragments and Qwen's final answer phase", async () => {
+  const ds = attachResponseInterceptor(fakePageWithResponse([
+    'data: {"v":{"response":{"fragments":[{"type":"THINK","content":"not an answer"},{"type":"RESPONSE","content":"OK"}]}}}',
+    'data: {"p":"response/status","o":"SET","v":"FINISHED"}',
+  ].join("\n")), "deepseek_web");
+  assert.equal(await ds.waitForText(1000), "OK");
+  ds.detach();
+  const qwen = attachResponseInterceptor(fakePageWithResponse([
+    'data: {"choices":[{"delta":{"phase":"thinking_summary","status":"finished","content":"ignore"}}]}',
+    'data: {"choices":[{"delta":{"phase":"answer","status":"typing","content":"OK"}}]}',
+    'data: {"choices":[{"delta":{"phase":"answer","status":"finished","content":""}}]}',
+  ].join("\n"), "https://chat.qwen.ai/api/v2/chat/completions"), "qwen_web");
+  assert.equal(await qwen.waitForText(1000), "OK");
+  qwen.detach();
+});
+
+test("chat setup responses cannot complete a browser generation", async () => {
+  for (const [provider, path] of [["deepseek_web", "/api/v0/chat_session/create"], ["qwen_web", "/api/v2/chats/new"]] as const) {
+    const tap = attachResponseInterceptor(fakePageWithResponse('{"text":"setup"}', `https://example.test${path}`), provider);
+    assert.equal(await tap.waitForText(50), null);
+    tap.detach();
+  }
+});
 
 test("response tap accepts fully-terminated SSE streams", async () => {
   const sse = [

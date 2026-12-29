@@ -826,6 +826,7 @@ export class WMAdapterClient {
   testProviderChat(providerId: string): Promise<{
     reply?: string;
     pending?: boolean;
+    expiresInSeconds?: number;
     state?: ManualVerificationState;
     attemptId?: string;
     challengeUrl?: string;
@@ -835,12 +836,49 @@ export class WMAdapterClient {
     return this.requestJson<{
       reply?: string;
       pending?: boolean;
+      expiresInSeconds?: number;
       state?: ManualVerificationState;
       attemptId?: string;
       challengeUrl?: string;
       challengeType?: string;
       verificationNote?: string;
     }>(`/admin/providers/${encodeURIComponent(providerId)}/test-chat`, { method: "POST" });
+  }
+
+  /** One live test, pinned to this provider. The server alone resumes a held turn. */
+  async runProviderChatTest(providerId: string, onVerification: (url: string | null) => void): Promise<string> {
+    const test = await this.testProviderChat(providerId);
+    const noReply = "No live reply received. Check Login and Proxy, then retry Test chat.";
+    if (!test.pending) {
+      if (!test.reply?.trim()) throw new Error(noReply);
+      return test.reply.trim();
+    }
+    const { attemptId, challengeUrl } = test;
+    if (!attemptId || !challengeUrl) throw new Error("Missing verification link. Reopen Login and retry.");
+    onVerification(challengeUrl);
+    const deadline = Date.now() + (test.expiresInSeconds ?? 600) * 1000;
+    let resumed = false;
+    while (Date.now() < deadline) {
+      const status = await this.getManualVerificationStatus(attemptId);
+      if (status.providerId !== providerId || status.attemptId !== attemptId || status.purpose !== "provider_test_chat") {
+        throw new Error("The verification result does not belong to this chat test.");
+      }
+      if (status.state === "expired" || status.state === "cancelled") {
+        throw new Error(`Human verification ${status.state}. Start the test again.`);
+      }
+      if (status.state === "resolved") {
+        // The link is consumed before the resumed browser request finishes.
+        if (!resumed) onVerification(null);
+        resumed = true;
+        if (status.error !== undefined) throw new Error(noReply);
+        if (status.result !== undefined) {
+          if (!status.result.trim()) throw new Error(noReply);
+          return status.result.trim();
+        }
+      }
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+    }
+    throw new Error("Verification timed out. Start the chat test again.");
   }
 
   getManualVerificationStatus(attemptId: string): Promise<ManualVerificationStatus> {

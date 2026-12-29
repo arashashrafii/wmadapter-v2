@@ -2,21 +2,15 @@ import React, { useRef, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
-  Download,
-  FileJson,
   Globe,
   KeyRound,
   Pause,
   Play,
   Plus,
   RefreshCw,
-  RotateCcw,
   ScanSearch,
-  ShieldAlert,
   Sparkles,
-  Stethoscope,
   Trash2,
-  Upload,
   Wrench,
   X,
   XCircle,
@@ -34,43 +28,8 @@ import {
   wmadapterClient,
 } from "../api/wmadapterClient";
 import { ManualVerificationLink } from "./ManualVerificationLink";
-import { CircuitBreakerBadge, ProviderStateBadge, TosClassTag } from "./StatusBadge";
+import { ProviderStateBadge, TosClassTag } from "./StatusBadge";
 import { HelpTip } from "./ui/HelpTip";
-
-const SESSION_GUIDES: Record<string, { url: string; steps: string[]; field?: string }> = {
-  deepseek_web: {
-    url: "https://chat.deepseek.com/",
-    field: "DeepSeek userToken",
-    steps: [
-      "Open DeepSeek in Chrome and sign in.",
-      "Open DevTools → Application → Local Storage → https://chat.deepseek.com.",
-      "Copy the complete value of userToken, including the braces if it is JSON.",
-    ],
-  },
-  qwen_web: {
-    url: "https://chat.qwen.ai/",
-    field: "Qwen Cookie request header",
-    steps: [
-      "Open Qwen in Chrome and sign in.",
-      "In DevTools → Network, select an authenticated request to chat.qwen.ai.",
-      "Under Request Headers, copy the Cookie value.",
-    ],
-  },
-  ai_studio_web: {
-    url: "https://aistudio.google.com/",
-    steps: [
-      "Sign in to AI Studio in its dedicated Chrome profile.",
-      "Close the dedicated Chrome window before testing the profile.",
-    ],
-  },
-  z_ai_web: {
-    url: "https://chat.z.ai/",
-    steps: [
-      "Sign in to Z.ai in its dedicated Chrome profile.",
-      "Close the dedicated Chrome window before testing the profile.",
-    ],
-  },
-};
 
 const SELECTOR_SLOTS: Array<{ key: SelectorSlotKey; label: string }> = [
   { key: "promptInput", label: "Prompt Input" },
@@ -109,9 +68,6 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
   onRefresh,
   onNotify,
 }) => {
-  const [doctorReports, setDoctorReports] = useState<
-    Record<string, NonNullable<ProviderActionResponse["doctorChecks"]>>
-  >({});
   const [keyDrawerProviderId, setKeyDrawerProviderId] = useState<string | null>(null);
   // Snapshot of the provider shown in the drawer. Keeping it independent of the
   // live props list means a background refresh cannot unmount the drawer and
@@ -165,18 +121,12 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
   } | null>(null);
   const [apiProxyTarget, setApiProxyTarget] = useState<{ id: string; name: string } | null>(null);
 
-  // StorageState Import/Export Modal
-  const [stateProvider, setStateProvider] = useState<AdminProvider | null>(null);
-  const [importCookies, setImportCookies] = useState(true);
-  const [testChallengeUrl, setTestChallengeUrl] = useState<string | null>(null);
-  const [cookieValidationAttempt, setCookieValidationAttempt] = useState<string | null>(null);
-  const [stateImportNote, setStateImportNote] = useState("");
-  const [stateImportTone, setStateImportTone] = useState<"info" | "ok" | "err">("info");
-  const [stateImportPending, setStateImportPending] = useState(false);
-  const [tokenValidated, setTokenValidated] = useState(false);
-  const [stateJson, setStateJson] = useState("");
-
-  // Selectors & Health Drawer
+  // Keep live tests attached to their provider even when the drawer is closed.
+  const [chatTests, setChatTests] = useState<Record<string, {
+    status: "pending" | "ok" | "err";
+    message: string;
+    challengeUrl?: string;
+  }>>({});
   const [selectorDrawerProviderId, setSelectorDrawerProviderId] = useState<string | null>(null);
   const [selectorDraftText, setSelectorDraftText] = useState<Record<SelectorSlotKey, string>>({
     promptInput: "",
@@ -199,38 +149,7 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
   const keyDrawerProvider =
     providers.find((p) => p.id === keyDrawerProviderId) ?? keyDrawerSnapshot;
   const selectorDrawerProvider = providers.find((p) => p.id === selectorDrawerProviderId) ?? null;
-
-  const [doctorVerifications, setDoctorVerifications] = useState<
-    Record<
-      string,
-      NonNullable<ProviderActionResponse["verification"]> & { result?: string; error?: string }
-    >
-  >({});
-
-  const handleDoctor = async (providerId: string) => {
-    const res = await onProviderAction(providerId, "run_doctor");
-    if (res && res.doctorChecks) {
-      setDoctorReports((prev) => ({ ...prev, [providerId]: res.doctorChecks! }));
-    }
-    if (res?.verification) {
-      const attempt = res.verification;
-      setDoctorVerifications((prev) => ({ ...prev, [providerId]: attempt }));
-      // Poll the shared #24 attempt until the user verifies (or it ends).
-      const deadline = Date.now() + Math.max(5_000, attempt.expiresInSeconds * 1000);
-      for (;;) {
-        await new Promise((resolve) => window.setTimeout(resolve, 1_500));
-        const status = await wmadapterClient
-          .getManualVerificationStatus(attempt.attemptId)
-          .catch(() => null);
-        if (!status || Date.now() > deadline) break;
-        setDoctorVerifications((prev) => ({
-          ...prev,
-          [providerId]: { ...attempt, state: status.state, result: status.result, error: status.error },
-        }));
-        if (status.state !== "waiting") break;
-      }
-    }
-  };
+  const chatTest = selectorDrawerProviderId ? chatTests[selectorDrawerProviderId] : undefined;
 
   const handleDiscoverModels = async (provider: AdminProvider) => {
     setDiscoveringProviderId(provider.id);
@@ -555,199 +474,25 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
     }
   };
 
-  const openStorageStateModal = async (p: AdminProvider) => {
-    setStateProvider(p);
-    setImportCookies(false);
-    setStateImportNote("");
-    setStateImportTone("info");
-    setTestChallengeUrl(null);
-    try {
-      const res = await wmadapterClient.getStorageState(p.id);
-      setStateJson(res.storageStateJson);
-    } catch {
-      setStateJson("{}");
-    }
-  };
-
-  /** Opens the manual credential form (token/cookie header) for a provider. */
-  const openCredentialImport = (p: AdminProvider) => {
-    setStateJson("");
-    // Providers with a documented single credential (DeepSeek token, Qwen
-    // cookie header) get that field; the rest paste a storageState JSON.
-    setImportCookies(Boolean(SESSION_GUIDES[p.id]?.field));
-    setTokenValidated(false);
-    setStateImportNote("");
-    setStateImportTone("info");
-    setStateProvider(p);
-  };
-
-  const handleImportState = async (checkOnly = false) => {
-    if (!stateProvider || stateImportPending) return;
-    setStateImportPending(true);
-    setStateImportNote("");
-    setStateImportTone("info");
-    if (checkOnly) setTokenValidated(false);
-    try {
-      const pastedToken = stateProvider.id === "deepseek_web" ? stateJson.trim() : "";
-      const result = await wmadapterClient.importStorageState(
-        stateProvider.id,
-        importCookies
-          ? stateProvider.id === "deepseek_web"
-            ? { sessionToken: pastedToken, checkOnly }
-            : { cookieHeader: stateJson, checkOnly }
-          : { storageStateJson: stateJson },
-      );
-      if (checkOnly && result.pending && result.attemptId) {
-        const attemptId = result.attemptId;
-        setCookieValidationAttempt(attemptId);
-        setTestChallengeUrl(result.challengeUrl ?? null);
-        setStateImportNote(result.verificationNote ?? "Waiting for human verification to resume validation…");
-        for (;;) {
-          await new Promise((resolve) => window.setTimeout(resolve, 1000));
-          const status = await wmadapterClient.getCookieValidationStatus(attemptId);
-          if (status.challengeUrl) setTestChallengeUrl(status.challengeUrl);
-          if (status.status === "succeeded") {
-            setTestChallengeUrl(null);
-            setCookieValidationAttempt(null);
-            setStateImportTone("ok");
-            setStateImportNote(status.result || "Provider session validated. Nothing was saved.");
-            return;
-          }
-          // "validating" and "finishing" mean the user is still completing the challenge.
-          if (["failed", "cancelled", "expired"].includes(status.status)) {
-            setTestChallengeUrl(null);
-            setCookieValidationAttempt(null);
-            throw new Error(`${status.result || `Cookie validation ${status.status}.`} No session was saved.`);
-          }
-        }
-      }
-      if (result.verificationNote) {
-        if (stateProvider.id === "deepseek_web") setTokenValidated(true);
-        // A pasted DeepSeek token is validated and then stored in one action:
-        // an accepted credential that is not persisted is the most common
-        // "my token disappeared" report.
-        if (checkOnly && pastedToken) {
-          await wmadapterClient.importStorageState("deepseek_web", { sessionToken: pastedToken });
-          setStateJson("");
-          setStateProvider({ ...stateProvider, hasStorageState: true });
-          setStateImportTone("ok");
-          setStateImportNote(
-            driverMode === "playwright"
-              ? "Token validated and saved. Use Test chat to run a live turn."
-              : "Token validated and saved encrypted. Live Test chat requires Chrome (unavailable in Simulation Mode).",
-          );
-          void onRefresh();
-          return;
-        }
-        setStateImportTone("ok");
-        setStateImportNote(result.verificationNote);
-        return;
-      }
-      if (importCookies) {
-        setStateProvider({ ...stateProvider, hasStorageState: true });
-        setStateJson("");
-        setStateImportTone("ok");
-        setStateImportNote(
-          driverMode === "playwright"
-            ? "Session saved. Use Test chat to try it."
-            : "Session saved encrypted. Live Test chat requires Chrome (unavailable in Simulation Mode).",
-        );
-        void onRefresh();
-        return;
-      }
-      onNotify("ok", `Session data saved for ${stateProvider.name}. Send a test request to verify it.`);
-      setStateProvider(null);
-      setStateJson("");
-      await onRefresh();
-    } catch (err) {
-      setStateImportTone("err");
-      setTestChallengeUrl((err as Error & { challengeUrl?: string }).challengeUrl ?? null);
-      setStateImportNote(err instanceof Error ? err.message : "Failed to import session.");
-    } finally {
-      setStateImportPending(false);
-    }
-  };
-
   const handleTestChat = async () => {
-    if (!stateProvider || stateImportPending) return;
-    setStateImportPending(true);
-    setStateImportTone("info");
-    setTestChallengeUrl(null);
-    const draft = stateProvider.id === "deepseek_web" ? stateJson.trim() : "";
-    setStateImportNote(
-      draft ? "Saving the validated token and testing chat…" : "Testing chat with the saved session…",
-    );
-    // Every browser-backed provider uses the same streamed test (#24): a
-    // challenge emits a one-time link and holds this stream until the user
-    // verifies, then the original test turn resumes exactly once.
-    let streamChallengeState: "expired" | "cancelled" | undefined;
+    if (!selectorDrawerProvider || chatTest?.status === "pending" || driverMode !== "playwright") return;
+    const { id } = selectorDrawerProvider;
+    const report = (status: "pending" | "ok" | "err", message: string, challengeUrl?: string) => {
+      setChatTests((prev) => ({ ...prev, [id]: { status, message, challengeUrl } }));
+    };
+    report("pending", "Testing chat with the saved session…");
     try {
-      if (draft) {
-        await wmadapterClient.importStorageState(stateProvider.id, { sessionToken: draft });
-        setStateProvider({ ...stateProvider, hasStorageState: true });
-        setStateJson("");
-        void onRefresh();
-      }
-      let reply = "";
-      let streamError: string | undefined;
-      await wmadapterClient.streamPlaygroundChat(
-        {
-          model: `${stateProvider.id}/${stateProvider.models?.[0] ?? stateProvider.id}`,
-          prompt: "Reply with OK.",
-          enableTestTool: false,
-          providerTestId: stateProvider.id,
-        },
-        {
-          onChallengeLink: ({ challengeUrl }) => {
-            setTestChallengeUrl(challengeUrl);
-            setStateImportNote("Waiting for human verification. This test will resume after you confirm.");
-          },
-          onResult: ({ content }) => { reply = content ?? ""; },
-          onError: ({ message, challengeUrl, challengeState }) => {
-            streamError = message;
-            if (challengeState === "expired" || challengeState === "cancelled") {
-              streamChallengeState = challengeState;
-            }
-            if (challengeUrl) setTestChallengeUrl(challengeUrl);
-          },
-        },
-      );
-      if (streamError) {
-        if (streamChallengeState === "expired") {
-          throw new Error("Human verification expired before the chat test could resume. Start the test again.");
-        }
-        if (streamChallengeState === "cancelled") {
-          throw new Error("Human verification was cancelled before the chat test could resume. Start the test again.");
-        }
-        throw new Error(streamError);
-      }
-      if (!reply.trim()) throw new Error(`${stateProvider.name} did not return a live chat response.`);
-      setStateImportTone("ok");
-      setStateImportNote(`Live chat replied: ${reply}`);
+      const reply = await wmadapterClient.runProviderChatTest(id, (challengeUrl) => {
+        if (challengeUrl) report("pending", "Complete human verification to resume the test.", challengeUrl);
+        else report("pending", "Verified. Waiting for the live reply…");
+      });
+      report("ok", `Live chat replied: ${reply}`);
     } catch (err) {
       const message = err instanceof Error ? err.message : "Live chat test failed.";
-      setStateImportTone("err");
-      setStateImportNote(
-        message === "Provider page returned HTTP 403."
-          ? "Chat test stopped before sending a message. The provider blocked the browser page (HTTP 403). Use Validate token to verify the credential separately."
-          : message,
-      );
-    } finally {
-      // Keep the link visible on expired/cancelled so its state stays clear.
-      if (!streamChallengeState) setTestChallengeUrl(null);
-      setStateImportPending(false);
+      report("err", message === "The provider did not return a live chat response."
+        ? `${message} Check Login and Proxy, then retry Test chat.`
+        : message);
     }
-  };
-
-  const handleDownloadState = () => {
-    if (!stateProvider) return;
-    const blob = new Blob([stateJson], { type: "application/json" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `${stateProvider.id}-storageState.json`;
-    a.click();
-    URL.revokeObjectURL(url);
   };
 
   const toggleModelSelection = (modelId: string) => {
@@ -876,7 +621,6 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
     const isBusy = busyProviderId === provider.id;
     const isEnabled = provider.enabled !== false;
     const isPaused = provider.state === "DISABLED";
-    const checks = doctorReports[provider.id];
 
     return (
       <div
@@ -989,49 +733,6 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
                 {provider.models.join(" · ")}
               </div>
             )}
-          </div>
-
-          {/* 3-Layer Resilience */}
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3 divide-y sm:divide-y-0 sm:divide-x divide-slate-800 rounded-md border border-slate-800/90 bg-[#0B101B] p-3">
-            <div className="pb-2 sm:pb-0 sm:pr-3">
-              <div className="text-[11px] text-slate-400">1. Circuit Breaker</div>
-              <div className="mt-1 flex items-center justify-between">
-                <CircuitBreakerBadge state={provider.resilience.circuitBreaker.state} />
-                <span className="font-mono text-xs text-slate-400 tabular-nums">
-                  {provider.resilience.circuitBreaker.failureCount}/
-                  {provider.resilience.circuitBreaker.failureThreshold} fails
-                </span>
-              </div>
-            </div>
-
-            <div className="pt-2 sm:pt-0 sm:px-3">
-              <div className="text-[11px] text-slate-400">2. Cooldown / Backoff</div>
-              <div className="mt-1 font-mono text-xs tabular-nums">
-                {provider.resilience.cooldownRemainingSeconds > 0 ? (
-                  <span className="text-amber-300">
-                    {provider.resilience.cooldownRemainingSeconds}s remaining
-                  </span>
-                ) : (
-                  <span className="text-emerald-400">0s · Ready</span>
-                )}
-              </div>
-            </div>
-
-            <div className="pt-2 sm:pt-0 sm:pl-3">
-              <div className="text-[11px] text-slate-400">3. Auth / Challenge / DOM</div>
-              <div className="mt-1 font-mono text-xs flex items-center justify-between gap-2">
-                {provider.state === "DOM_DRIFT" ? (
-                  <span className="text-orange-300">{provider.reasonCode}</span>
-                ) : provider.state === "CHALLENGE_PAUSED" || provider.state === "NEEDS_AUTH" ? (
-                  <span className="text-rose-300">{provider.reasonCode}</span>
-                ) : (
-                  <span className="text-slate-300">Clear</span>
-                )}
-                {provider.selectorProfile && (
-                  <span className="text-[10px] text-slate-500">sel v{provider.selectorProfile.version}</span>
-                )}
-              </div>
-            </div>
           </div>
 
           {/* Google AI Studio Web VPS Warning + Playground Capabilities */}
@@ -1157,68 +858,11 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
               )}
             </div>
           )}
-
-          {/* Doctor Output */}
-          {checks && (
-            <div className="rounded-md border border-slate-700/80 bg-[#0B101B] p-3 space-y-1.5">
-              <div className="text-xs font-medium text-slate-200">Diagnostic Probe</div>
-              {checks.map((c) => (
-                <div key={c.check} className="flex items-center justify-between gap-2 text-xs">
-                  <span className="inline-flex items-center gap-1.5 text-slate-300">
-                    {c.status === "pass" ? (
-                      <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" />
-                    ) : c.status === "warn" ? (
-                      <AlertTriangle className="h-3.5 w-3.5 text-amber-400" />
-                    ) : (
-                      <ShieldAlert className="h-3.5 w-3.5 text-rose-400" />
-                    )}
-                    {c.check}
-                  </span>
-                  <span className="font-mono text-[11px] text-slate-400">{c.detail}</span>
-                </div>
-              ))}
-              {doctorVerifications[provider.id] && (
-                <div className="flex items-center justify-between gap-2 pt-1 text-xs">
-                  <span className="text-amber-300">
-                    Human verification: {doctorVerifications[provider.id].state}
-                    {doctorVerifications[provider.id].result
-                      ? ` — ${doctorVerifications[provider.id].result}`
-                      : doctorVerifications[provider.id].error
-                        ? ` — ${doctorVerifications[provider.id].error}`
-                        : ""}
-                  </span>
-                  {doctorVerifications[provider.id].state === "waiting" && (
-                    <ManualVerificationLink
-                      url={doctorVerifications[provider.id].challengeUrl}
-                      className="underline text-amber-200"
-                    />
-                  )}
-                </div>
-              )}
-            </div>
-          )}
         </div>
 
         {/* Action Footer */}
         <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-800 bg-[#0D1320] px-5 py-3 rounded-b-lg">
           <div className="flex flex-wrap items-center gap-2">
-            <details className="group relative">
-              <summary className="list-none inline-flex cursor-pointer items-center rounded border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs font-medium text-slate-300 hover:bg-slate-800 [&::-webkit-details-marker]:hidden">
-                Diagnostics <span className="ml-1 text-slate-500">▾</span>
-              </summary>
-              <div className="absolute left-0 top-9 z-20 flex min-w-[17rem] flex-col gap-2 rounded-lg border border-slate-700 bg-[#0B101B] p-3 shadow-xl">
-                <p className="text-[11px] leading-relaxed text-slate-400">Troubleshooting tools. Use when checking provider health, session state, models, or browser selectors.</p>
-            <button
-              type="button"
-              disabled={isBusy}
-              onClick={() => void handleDoctor(provider.id)}
-              className="inline-flex items-center gap-1.5 rounded border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800 whitespace-nowrap cursor-pointer"
-            >
-              <Stethoscope className="h-3.5 w-3.5 text-cyan-400" />
-              Doctor
-              <span title="Checks provider health. Browser checks may pause the queue on a detected challenge and offer a manual verification link. Review the reported check results to choose the next step." aria-label="Doctor help" className="cursor-help text-slate-500">ⓘ</span>
-            </button>
-
             <button
               type="button"
               disabled={discoveringProviderId === provider.id}
@@ -1231,10 +875,7 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
                 }`}
               />
               {discoveringProviderId === provider.id ? "Discovering..." : "Discover Models"}
-              <span title="Queries the provider’s model discovery source, which may be live or cached, then updates the discovered model list. Browser providers may need an active signed-in session." aria-label="Discover Models help" className="cursor-help text-slate-500">ⓘ</span>
             </button>
-              </div>
-            </details>
 
             {provider.kind === "browser_session" && (
               <>
@@ -1248,41 +889,12 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
                 </button>
                 <button
                   type="button"
-                  onClick={() => {
-                    if (driverMode === "playwright") {
-                      onOpenRemoteAuth(provider);
-                      return;
-                    }
-                    openCredentialImport(provider);
-                  }}
-                  className="rounded border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800"
+                  disabled={driverMode !== "playwright"}
+                  title={driverMode !== "playwright" ? "Login requires Playwright Chromium." : undefined}
+                  onClick={() => onOpenRemoteAuth(provider)}
+                  className="rounded border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
                 >
                   Login
-                </button>
-                {driverMode === "playwright" && (
-                  <button
-                    type="button"
-                    onClick={() => openCredentialImport(provider)}
-                    className="rounded border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-200 hover:bg-slate-800"
-                  >
-                    {provider.id === "deepseek_web"
-                      ? "Paste token"
-                      : provider.id === "qwen_web"
-                        ? "Import cookies"
-                        : "Import JSON"}
-                  </button>
-                )}
-                <details className="group relative">
-                  <summary className="list-none inline-flex cursor-pointer items-center rounded border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs font-medium text-slate-300 hover:bg-slate-800 [&::-webkit-details-marker]:hidden">Session &amp; browser tools <span className="ml-1 text-slate-500">▾</span></summary>
-                  <div className="absolute left-0 top-9 z-20 flex min-w-[18rem] flex-col gap-2 rounded-lg border border-slate-700 bg-[#0B101B] p-3 shadow-xl">
-                <button
-                  type="button"
-                  onClick={() => void openStorageStateModal(provider)}
-                  className="inline-flex items-center gap-1.5 rounded border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800 whitespace-nowrap cursor-pointer"
-                >
-                  <FileJson className="h-3.5 w-3.5 text-slate-400" />
-                  storageState
-                  <span title="Import or export browser cookies and local storage for this provider. The exported file can grant access to your account, so keep it private." aria-label="storageState help" className="cursor-help text-slate-500">ⓘ</span>
                 </button>
                 <button
                   type="button"
@@ -1294,32 +906,13 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
                   }`}
                 >
                   <Wrench className="h-3.5 w-3.5 text-orange-300" />
-                  Selectors &amp; Health
-                  <span title="Inspect, test, save, or heal the page selectors used to operate chat. A signed-in browser session is needed for live checks." aria-label="Selectors and Health help" className="cursor-help text-slate-500">ⓘ</span>
+                  Test
                 </button>
-                  </div>
-                </details>
               </>
             )}
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            <details className="group relative">
-              <summary className="list-none inline-flex cursor-pointer items-center rounded border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs font-medium text-slate-300 hover:bg-slate-800 [&::-webkit-details-marker]:hidden">Diagnostics <span className="ml-1 text-slate-500">▾</span></summary>
-              <div className="absolute right-0 top-9 z-20 flex min-w-[17rem] flex-col gap-2 rounded-lg border border-slate-700 bg-[#0B101B] p-3 shadow-xl">
-            {provider.kind === "browser_session" && provider.state === "HEALTHY" && (
-              <button
-                type="button"
-                disabled={isBusy}
-                onClick={() => void onProviderAction(provider.id, "simulate_challenge")}
-                title="Test Queue Freeze on Captcha/Turnstile"
-                className="rounded border border-slate-700 bg-slate-900 px-2 py-1.5 text-[11px] text-amber-300 hover:bg-slate-800 whitespace-nowrap cursor-pointer"
-              >
-                Test Challenge Freeze
-                <span title="Available for healthy browser providers. Simulates a Cloudflare challenge to verify the queue freezes without retrying. This changes the provider’s resilience state." aria-label="Test Challenge Freeze help" className="cursor-help text-slate-500">ⓘ</span>
-              </button>
-            )}
-
             <button
               type="button"
               disabled={isBusy}
@@ -1338,7 +931,7 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
               {!isEnabled || isPaused ? (
                 <>
                   <Play className="h-3.5 w-3.5 text-emerald-400" />
-                  {!isEnabled ? "Enable" : "Resume"}
+                  Enable
                 </>
               ) : (
                 <>
@@ -1347,19 +940,6 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
                 </>
               )}
             </button>
-
-            <button
-              type="button"
-              disabled={isBusy}
-              onClick={() => void onProviderAction(provider.id, "reset_breaker")}
-              className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800 whitespace-nowrap cursor-pointer"
-            >
-              <RotateCcw className="h-3.5 w-3.5 text-slate-400" />
-              Reset Breaker
-              <span title="Clears this provider’s circuit-breaker state and failure count. Use after resolving the cause of failures to allow requests to try again." aria-label="Reset Breaker help" className="cursor-help text-slate-500">ⓘ</span>
-            </button>
-              </div>
-            </details>
 
             {provider.kind === "custom_openai_api" && (
               <>
@@ -1455,8 +1035,8 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
               Browser-Backed Web Sessions (Playwright / CDP Stream)
             </h2>
             <HelpTip title="Browser providers">
-              A real chat page driven for you. Press <strong>Login</strong>, sign in (or paste the token),
-              then <strong>Test chat</strong>. These sessions are experimental and can pause for human
+              Choose <strong>Login</strong> to sign in, then open <strong>Test</strong> and select{" "}
+              <strong>Test chat</strong>. Browser sessions can pause for human
               verification.
             </HelpTip>
           </div>
@@ -2198,228 +1778,7 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
         </div>
       )}
 
-      {stateProvider &&
-        (() => {
-          const guide = importCookies ? SESSION_GUIDES[stateProvider.id] : undefined;
-          const canImport = !importCookies || Boolean(guide?.field);
-          const closeGuide = () => {
-            setStateJson("");
-            setStateProvider(null);
-          };
-          return (
-            <div className="fixed inset-0 z-50 grid place-items-center bg-black/75 p-4">
-              <form
-                role="dialog"
-                aria-modal="true"
-                aria-labelledby="provider-session-heading"
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  void handleImportState();
-                }}
-                className="max-h-[calc(100dvh-2rem)] w-full max-w-2xl overflow-y-auto rounded-xl border border-slate-700 bg-[#111827] p-5 shadow-2xl sm:p-6"
-              >
-                <div className="flex items-start justify-between gap-4">
-                  <h3 id="provider-session-heading" className="text-xl font-semibold text-slate-100">
-                    {stateProvider.name}{" "}
-                    <span className="text-slate-400">{importCookies ? "login" : "session JSON"}</span>
-                  </h3>
-                  <button
-                    type="button"
-                    onClick={closeGuide}
-                    disabled={stateImportPending}
-                    aria-label="Close session guide"
-                    className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-white"
-                  >
-                    <X className="h-5 w-5" />
-                  </button>
-                </div>
-
-                {guide && (
-                  <div className="mt-5 space-y-4">
-                    <a
-                      href={guide.url}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="inline-flex items-center gap-2 rounded-md border border-blue-500/40 px-3 py-2 text-sm text-blue-200 hover:bg-blue-500/10"
-                    >
-                      <Globe className="h-4 w-4" /> Open {new URL(guide.url).hostname}
-                    </a>
-                    <section className="rounded-lg border border-slate-700 bg-[#0B101B] p-4">
-                      <h4 className="text-sm font-semibold text-slate-100">
-                        {guide.field ? "Find your session credential" : "Use a dedicated Chrome profile"}
-                      </h4>
-                      <ol className="mt-2 list-decimal space-y-2 pl-5 text-sm text-slate-300">
-                        {guide.steps.map((step) => (
-                          <li key={step}>{step}</li>
-                        ))}
-                      </ol>
-                      {guide.field && (
-                        <p className="mt-3 text-xs text-amber-200">
-                          Treat this value like a password. Paste it only into this form.
-                        </p>
-                      )}
-                    </section>
-                  </div>
-                )}
-
-                {canImport && (
-                  <label className="mt-5 block space-y-2 text-sm text-slate-200">
-                    <span>{guide?.field ?? "Session JSON"}</span>
-                    {guide?.field && (
-                      <span className="flex flex-wrap gap-2 text-xs">
-                        {stateProvider.hasStorageState && (
-                          <span className="rounded bg-slate-800 px-2 py-1 text-slate-200">Saved session</span>
-                        )}
-                        {tokenValidated && (
-                          <span className="inline-flex items-center gap-1 rounded bg-emerald-500/15 px-2 py-1 text-emerald-300">
-                            <CheckCircle2 className="h-3.5 w-3.5" /> Token validated
-                          </span>
-                        )}
-                      </span>
-                    )}
-                    {guide?.field ? (
-                      <input
-                        type="password"
-                        autoComplete="off"
-                        spellCheck={false}
-                        disabled={stateImportPending}
-                        placeholder={
-                          stateProvider.hasStorageState
-                            ? "Enter a new value to replace the saved session"
-                            : undefined
-                        }
-                        value={stateJson}
-                        onChange={(e) => {
-                          setStateJson(e.target.value);
-                          setTokenValidated(false);
-                        }}
-                        className="w-full rounded-md border border-slate-700 bg-[#0B101B] p-3 font-mono text-sm focus:border-blue-500 focus:outline-none"
-                      />
-                    ) : (
-                      <textarea
-                        rows={10}
-                        spellCheck={false}
-                        disabled={stateImportPending}
-                        value={stateJson}
-                        onChange={(e) => setStateJson(e.target.value)}
-                        className="w-full rounded-md border border-slate-700 bg-[#0B101B] p-3 font-mono text-sm focus:border-blue-500 focus:outline-none"
-                      />
-                    )}
-                  </label>
-                )}
-
-                {stateImportNote && (
-                  <p
-                    role="status"
-                    className={`mt-4 rounded-md border p-3 text-sm ${
-                      stateImportTone === "err"
-                        ? "border-rose-500/40 bg-rose-500/10 text-rose-200"
-                        : stateImportTone === "ok"
-                          ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-200"
-                          : "border-slate-700 bg-[#0B101B] text-slate-200"
-                    }`}
-                  >
-                    {stateImportNote}
-                    {testChallengeUrl && (
-                      <ManualVerificationLink url={testChallengeUrl} className="ml-2 underline" />
-                    )}
-                    {cookieValidationAttempt && (
-                      <button className="ml-3 underline" onClick={() => {
-                        void wmadapterClient.cancelCookieValidation(cookieValidationAttempt);
-                        setCookieValidationAttempt(null);
-                        setTestChallengeUrl(null);
-                        setStateImportPending(false);
-                        setStateImportTone("err");
-                        setStateImportNote("Cookie validation cancelled. No session was saved.");
-                      }}>Cancel validation</button>
-                    )}
-                  </p>
-                )}
-
-                {guide && driverMode !== "playwright" && (
-                  <div className="mt-4 flex items-start gap-2 rounded-md border border-amber-500/35 bg-amber-950/25 p-3 text-xs text-amber-200">
-                    <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
-                    <span>
-                      Running in <strong>Simulation Mode</strong> (no Chrome/Chromium binary in this
-                      container). Token validation and encrypted saving work, while live browser{" "}
-                      <strong>Test chat</strong> requires Playwright Chromium (available in Docker Compose
-                      or a local Chrome setup).
-                    </span>
-                  </div>
-                )}
-
-                <div className="mt-5 flex flex-wrap items-center justify-end gap-2 border-t border-slate-800 pt-4">
-                  {!importCookies && (
-                    <button
-                      type="button"
-                      onClick={handleDownloadState}
-                      className="mr-auto inline-flex items-center gap-2 px-2 py-2 text-sm text-slate-300 hover:text-white"
-                    >
-                      <Download className="h-4 w-4" /> Export JSON
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    onClick={closeGuide}
-                    disabled={stateImportPending}
-                    className="rounded-md px-3 py-2 text-sm text-slate-300 hover:bg-slate-800"
-                  >
-                    Close
-                  </button>
-                  {guide && (
-                    <button
-                      type="button"
-                      disabled={
-                        stateImportPending ||
-                        driverMode !== "playwright" ||
-                        (stateProvider.id === "deepseek_web" && Boolean(stateJson.trim()) && !tokenValidated)
-                      }
-                      title={
-                        driverMode !== "playwright"
-                          ? "Live chat testing requires Chrome (unavailable in Simulation Mode)"
-                          : undefined
-                      }
-                      onClick={() => void handleTestChat()}
-                      className="rounded-md border border-blue-500/40 px-3 py-2 text-sm text-blue-200 disabled:opacity-50"
-                    >
-                      {stateProvider.id === "deepseek_web" && stateJson.trim()
-                        ? "Save and test chat"
-                        : "Test chat"}
-                    </button>
-                  )}
-                  {guide?.field && (
-                    <button
-                      type="button"
-                      disabled={
-                        stateImportPending || (!stateJson.trim() && stateProvider.id !== "deepseek_web")
-                      }
-                      onClick={() => void handleImportState(true)}
-                      className="rounded-md border border-blue-500/40 px-3 py-2 text-sm text-blue-200 disabled:opacity-50"
-                    >
-                      {stateProvider.id === "deepseek_web" && !stateJson.trim()
-                        ? "Validate saved token"
-                        : stateProvider.id === "deepseek_web"
-                          ? "Validate & save token"
-                          : "Validate cookies"}
-                    </button>
-                  )}
-                  {canImport && (
-                    <button
-                      type="submit"
-                      disabled={stateImportPending || !stateJson.trim()}
-                      className="inline-flex items-center gap-2 rounded-md bg-blue-600 px-4 py-2 text-sm font-semibold text-white hover:bg-blue-500 disabled:opacity-50"
-                    >
-                      <Upload className="h-4 w-4" />
-                      {stateImportPending ? "Working…" : guide?.field ? "Save session" : "Import JSON"}
-                    </button>
-                  )}
-                </div>
-              </form>
-            </div>
-          );
-        })()}
-
-      {/* Selectors & Self-Healing Health Drawer */}
+      {/* Web provider tests */}
       {selectorDrawerProvider && (
         <div className="fixed inset-0 z-50 flex justify-end bg-black/70">
           <div className="flex h-full w-full max-w-2xl flex-col border-l border-slate-800 bg-[#0F172A] shadow-2xl">
@@ -2427,17 +1786,14 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
               <div>
                 <div className="flex items-center gap-2.5">
                   <h3 className="text-base font-semibold text-slate-100">
-                    Selectors &amp; Self-Healing — {selectorDrawerProvider.name}
+                    Test — {selectorDrawerProvider.name}
                   </h3>
                   <ProviderStateBadge state={selectorDrawerProvider.state} />
                 </div>
-                <p className="mt-0.5 font-mono text-xs text-slate-400">
-                  Profile v{selectorDrawerProvider.selectorProfile?.version ?? 1} · Source:{" "}
-                  {selectorDrawerProvider.selectorProfile?.source ?? "default"} · Network Stream Tap Active
-                </p>
               </div>
               <button
                 type="button"
+                aria-label="Close test panel"
                 onClick={() => setSelectorDrawerProviderId(null)}
                 className="rounded p-1.5 text-slate-400 hover:bg-slate-800 cursor-pointer"
               >
@@ -2446,233 +1802,259 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
             </div>
 
             <div className="flex-1 overflow-y-auto p-5 space-y-5">
-              {(selectorDrawerProvider.state === "CHALLENGE_PAUSED" ||
-                selectorDrawerProvider.state === "NEEDS_AUTH") && (
-                <p className="text-sm text-amber-300">
-                  Restore the provider session before testing chat selectors.
+              <div className="space-y-3 rounded-lg border border-slate-800 bg-[#111827] p-4 text-sm">
+                <p className="text-slate-300">
+                  {driverMode === "playwright"
+                    ? 'Send “Reply with OK.” using the saved browser session.'
+                    : "Login and live chat tests require Playwright Chromium. Simulation mode is active."}
                 </p>
-              )}
-              {healError && (
-                <p role="alert" className="text-sm text-rose-300">
-                  {healError}
-                </p>
-              )}
-              {/* Top Action Bar */}
-              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800 bg-[#111827] p-3.5">
-                <div className="text-xs text-slate-300">
-                  Ordered fallback chains (top-to-bottom). Edit 1 locator per line or run self-heal
-                  verification.
-                </div>
-                <div className="flex flex-wrap items-center gap-2">
-                  <button
-                    type="button"
-                    disabled={
-                      healingSelectors ||
-                      selectorDrawerProvider.state === "CHALLENGE_PAUSED" ||
-                      selectorDrawerProvider.state === "NEEDS_AUTH"
-                    }
-                    onClick={() => void handleTestAndHealSelectors()}
-                    className="inline-flex items-center gap-1.5 rounded bg-orange-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-orange-500 disabled:opacity-50 whitespace-nowrap cursor-pointer"
-                  >
-                    <Sparkles className="h-3.5 w-3.5" />
-                    {healingSelectors ? "Probing & Healing..." : "Test & Heal Selectors"}
-                  </button>
-                  <button
-                    type="button"
-                    disabled={savingSelectors}
-                    onClick={() => void handleResetDefaultSelectors()}
-                    className="rounded border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-300 hover:bg-slate-800 whitespace-nowrap cursor-pointer"
-                  >
-                    Reset Defaults
-                  </button>
-                  <button
-                    type="button"
-                    disabled={savingSelectors}
-                    onClick={() => void handleSaveSelectors()}
-                    className="rounded bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-500 whitespace-nowrap cursor-pointer"
-                  >
-                    {savingSelectors ? "Saving..." : "Save Selectors"}
-                  </button>
-                </div>
+                <button
+                  type="button"
+                  disabled={driverMode !== "playwright" || chatTest?.status === "pending"}
+                  onClick={() => void handleTestChat()}
+                  className="rounded bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-500 disabled:opacity-50 cursor-pointer"
+                >
+                  {chatTest?.status === "pending" ? "Testing…" : "Test chat"}
+                </button>
+                {chatTest && (
+                  <div role="status" className={`break-words ${
+                    chatTest.status === "ok" ? "text-emerald-300" : chatTest.status === "err" ? "text-rose-300" : "text-slate-300"
+                  }`}>
+                    <p>{chatTest.message}</p>
+                    {chatTest.challengeUrl && (
+                      <ManualVerificationLink url={chatTest.challengeUrl} className="underline text-amber-200" />
+                    )}
+                  </div>
+                )}
               </div>
+              <details className="space-y-4" open={selectorDrawerProvider.state === "DOM_DRIFT"}>
+                <summary className="cursor-pointer text-sm font-medium text-slate-200">Test and edit selectors</summary>
+                {(selectorDrawerProvider.state === "CHALLENGE_PAUSED" ||
+                  selectorDrawerProvider.state === "NEEDS_AUTH") && (
+                  <p className="text-sm text-amber-300">Use Login before testing chat selectors.</p>
+                )}
+                {healError && (
+                  <p role="alert" className="text-sm text-rose-300">
+                    {healError}
+                  </p>
+                )}
+                {/* Top Action Bar */}
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800 bg-[#111827] p-3.5">
+                  <div className="text-xs text-slate-300">
+                    Ordered fallback chains (top-to-bottom). Edit 1 locator per line or run self-heal
+                    verification.
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={
+                        healingSelectors ||
+                        selectorDrawerProvider.state === "CHALLENGE_PAUSED" ||
+                        selectorDrawerProvider.state === "NEEDS_AUTH"
+                      }
+                      onClick={() => void handleTestAndHealSelectors()}
+                      className="inline-flex items-center gap-1.5 rounded bg-orange-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-orange-500 disabled:opacity-50 whitespace-nowrap cursor-pointer"
+                    >
+                      <Sparkles className="h-3.5 w-3.5" />
+                      {healingSelectors ? "Probing & Healing..." : "Test & Heal Selectors"}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={savingSelectors}
+                      onClick={() => void handleResetDefaultSelectors()}
+                      className="rounded border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-300 hover:bg-slate-800 whitespace-nowrap cursor-pointer"
+                    >
+                      Reset Defaults
+                    </button>
+                    <button
+                      type="button"
+                      disabled={savingSelectors}
+                      onClick={() => void handleSaveSelectors()}
+                      className="rounded bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-500 whitespace-nowrap cursor-pointer"
+                    >
+                      {savingSelectors ? "Saving..." : "Save Selectors"}
+                    </button>
+                  </div>
+                </div>
 
-              {/* Drift Metadata Banner (if any) */}
-              {selectorDrawerProvider.selectorProfile &&
-                ((selectorDrawerProvider.selectorProfile.driftCount ?? 0) > 0 ||
-                  selectorDrawerProvider.selectorProfile.lastDriftReason ||
-                  selectorDrawerProvider.selectorProfile.lastVerifiedAt) && (
-                  <div className="rounded-lg border border-slate-800 bg-[#111827] px-3.5 py-2.5 text-xs space-y-1">
-                    <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px] text-slate-300">
-                      <span>
-                        Drift Events:{" "}
-                        <strong className="text-orange-300">
-                          {selectorDrawerProvider.selectorProfile.driftCount ?? 0}
-                        </strong>
-                      </span>
-                      <span>
-                        Last Verified:{" "}
-                        <span className="text-slate-200">
-                          {selectorDrawerProvider.selectorProfile.lastVerifiedAt
-                            ? new Date(selectorDrawerProvider.selectorProfile.lastVerifiedAt).toLocaleString()
-                            : "Not verified yet"}
+                {/* Drift Metadata Banner (if any) */}
+                {selectorDrawerProvider.selectorProfile &&
+                  ((selectorDrawerProvider.selectorProfile.driftCount ?? 0) > 0 ||
+                    selectorDrawerProvider.selectorProfile.lastDriftReason ||
+                    selectorDrawerProvider.selectorProfile.lastVerifiedAt) && (
+                    <div className="rounded-lg border border-slate-800 bg-[#111827] px-3.5 py-2.5 text-xs space-y-1">
+                      <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px] text-slate-300">
+                        <span>
+                          Drift Events:{" "}
+                          <strong className="text-orange-300">
+                            {selectorDrawerProvider.selectorProfile.driftCount ?? 0}
+                          </strong>
                         </span>
-                      </span>
-                    </div>
-                    {selectorDrawerProvider.selectorProfile.lastDriftReason && (
-                      <div className="font-mono text-[11px] text-orange-200/90">
-                        Last Drift: {selectorDrawerProvider.selectorProfile.lastDriftReason}
+                        <span>
+                          Last Verified:{" "}
+                          <span className="text-slate-200">
+                            {selectorDrawerProvider.selectorProfile.lastVerifiedAt
+                              ? new Date(selectorDrawerProvider.selectorProfile.lastVerifiedAt).toLocaleString()
+                              : "Not verified yet"}
+                          </span>
+                        </span>
                       </div>
+                      {selectorDrawerProvider.selectorProfile.lastDriftReason && (
+                        <div className="font-mono text-[11px] text-orange-200/90">
+                          Last Drift: {selectorDrawerProvider.selectorProfile.lastDriftReason}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                {/* Heal Report & Live Verification Results */}
+                {(healResult || selectorVerifications.length > 0) && (
+                  <div className="rounded-lg border border-slate-800 bg-[#111827] p-4 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-xs font-semibold uppercase tracking-wider text-slate-300">
+                        Live Verification Checks (unique · visible)
+                      </span>
+                      {healResult && (
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span
+                            className={`font-mono text-[11px] font-medium ${
+                              healResult.applied ? "text-emerald-300" : "text-amber-300"
+                            }`}
+                          >
+                            {healResult.applied
+                              ? `AUTO-APPLIED (${healResult.usedModel})`
+                              : `PROPOSAL QUEUED IN EVOLUTION CENTER (${healResult.usedModel})`}
+                          </span>
+                          {!healResult.applied && onNavigate && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setSelectorDrawerProviderId(null);
+                                onNavigate("evolution");
+                              }}
+                              className="rounded border border-orange-500/40 bg-orange-500/15 px-2 py-0.5 font-mono text-[11px] font-semibold text-orange-200 hover:bg-orange-500/25 cursor-pointer"
+                            >
+                              Review in Evolution Center →
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                    <p className="text-[11px] text-slate-500">
+                      Controls pass when one visible match is found; enabled is diagnostic only. Model options are counted inside the related panel. An empty chat response is reported as NOT OBSERVED.
+                    </p>
+
+                    <div className="grid grid-cols-1 gap-1.5">
+                      {selectorVerifications.map((v) => (
+                        <div key={v.slot}>
+                        <div
+                          className="flex flex-wrap items-center justify-between gap-2 rounded border border-slate-800 bg-[#0B101B] px-3 py-2 font-mono text-[11px]"
+                        >
+                          <div className="flex items-center gap-2 min-w-0 flex-1">
+                            {v.observationStatus === "not_observed" ? (
+                              <span className="w-3.5 text-center text-slate-500 shrink-0">—</span>
+                            ) : v.passed ? (
+                              <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
+                            ) : (
+                              <XCircle className="h-3.5 w-3.5 text-rose-400 shrink-0" />
+                            )}
+                            <span className="text-cyan-300 shrink-0">{v.slot}</span>
+                            <span className="text-slate-600">·</span>
+                            <span className="text-slate-300 break-all">{v.selector}</span>
+                          </div>
+                          <div className="flex items-center gap-2 shrink-0 tabular-nums">
+                            <span className="text-slate-400">
+                              cnt={v.matchedCount} · {v.visible ? "vis" : "hid"} · {v.enabled ? "en" : "dis"}
+                            </span>
+                            <span
+                              className={
+                                v.observationStatus === "not_observed"
+                                  ? "font-semibold text-slate-400"
+                                  : v.passed
+                                    ? "font-semibold text-emerald-400"
+                                    : "font-semibold text-rose-400"
+                              }
+                            >
+                              {v.observationStatus === "not_observed"
+                                ? "NOT OBSERVED"
+                                : v.passed
+                                  ? "PASS"
+                                  : "FAIL"}
+                            </span>
+                          </div>
+                        </div>
+                        {v.slot === "modelOptionList" && v.menuEvidence && (
+                          <div className="pl-2 text-[10px] text-slate-400">
+                            {`click=${v.menuEvidence.clickSucceeded ? "ok" : "failed"} · menu=${v.menuEvidence.outcome} · open=${v.menuEvidence.openConfirmed ? "yes" : "unconfirmed"} · related visible options=${v.menuEvidence.visibleRelevantOptionCount} · selector visible matches=${v.menuEvidence.selectorMatchedCount} · Escape=${v.menuEvidence.escapePressed ? "sent" : "not sent"}`}
+                            {v.menuEvidence.diagnostic && (
+                              <div>{`panel=${v.menuEvidence.diagnostic.panelRelationship} · visible mat-option=${v.menuEvidence.diagnostic.relatedVisibleMatOptionCount} · closed=${v.menuEvidence.diagnostic.escapeClosed === null ? "unconfirmed" : v.menuEvidence.diagnostic.escapeClosed ? "yes" : "no"}${v.menuEvidence.diagnostic.truncated ? " · scan incomplete" : ""}`}</div>
+                            )}
+                          </div>
+                        )}
+                        </div>
+                      ))}
+                    </div>
+
+                    {healResult && !healResult.applied && (
+                      <div className="rounded border border-slate-800 bg-[#0B101B] p-3 space-y-1.5">
+                        <div className="text-[11px] font-semibold uppercase tracking-wider text-amber-300">
+                          Proposed Fallback Chain Updates
+                        </div>
+                        <div className="space-y-1 font-mono text-[11px]">
+                          {(
+                            ["promptInput", "sendButton", "modelPickerTrigger", "modelOptionList", "responseContainer"] as const
+                          ).map((slotKey) => (
+                            <div key={slotKey} className="flex flex-wrap items-baseline gap-2">
+                              <span className="text-cyan-300 w-36 shrink-0">{slotKey}:</span>
+                              <span className="text-emerald-300 break-all">
+                                {healResult.proposedSelectors[slotKey]?.[0] ?? "(unchanged)"}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {healResult && (
+                      <details className="rounded border border-slate-800 bg-[#0B101B]">
+                        <summary className="cursor-pointer px-3 py-2 font-mono text-[11px] text-slate-400 hover:text-slate-200">
+                          Sanitized DOM Snapshot ({healResult.snapshot.byteLength}B ·{" "}
+                          {healResult.snapshot.nodes.length} controls · response {healResult.snapshot.responseRegions.status})
+                        </summary>
+                        <pre className="max-h-48 overflow-auto border-t border-slate-800 p-3 font-mono text-[10px] text-slate-300">
+                          {JSON.stringify({ controls: healResult.snapshot.nodes, responseRegions: healResult.snapshot.responseRegions }, null, 2)}
+                        </pre>
+                      </details>
                     )}
                   </div>
                 )}
 
-              {/* Heal Report & Live Verification Results */}
-              {(healResult || selectorVerifications.length > 0) && (
-                <div className="rounded-lg border border-slate-800 bg-[#111827] p-4 space-y-3">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="text-xs font-semibold uppercase tracking-wider text-slate-300">
-                      Live Verification Checks (unique · visible)
-                    </span>
-                    {healResult && (
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span
-                          className={`font-mono text-[11px] font-medium ${
-                            healResult.applied ? "text-emerald-300" : "text-amber-300"
-                          }`}
-                        >
-                          {healResult.applied
-                            ? `AUTO-APPLIED (${healResult.usedModel})`
-                            : `PROPOSAL QUEUED IN EVOLUTION CENTER (${healResult.usedModel})`}
-                        </span>
-                        {!healResult.applied && onNavigate && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setSelectorDrawerProviderId(null);
-                              onNavigate("evolution");
-                            }}
-                            className="rounded border border-orange-500/40 bg-orange-500/15 px-2 py-0.5 font-mono text-[11px] font-semibold text-orange-200 hover:bg-orange-500/25 cursor-pointer"
-                          >
-                            Review in Evolution Center →
-                          </button>
-                        )}
+                {/* Editable Fallback Chains */}
+                <div className="space-y-3">
+                  {SELECTOR_SLOTS.map((slot) => (
+                    <div
+                      key={slot.key}
+                      className="rounded-lg border border-slate-800 bg-[#111827] p-3.5 space-y-1.5"
+                    >
+                      <div className="flex items-center justify-between">
+                        <label className="text-xs font-medium text-slate-200">{slot.label}</label>
+                        <code className="font-mono text-[11px] text-cyan-300">{slot.key}</code>
                       </div>
-                    )}
-                  </div>
-                  <p className="text-[11px] text-slate-500">
-                    Controls pass when one visible match is found; enabled is diagnostic only. Model options are counted inside the related panel. An empty chat response is reported as NOT OBSERVED.
-                  </p>
-
-                  <div className="grid grid-cols-1 gap-1.5">
-                    {selectorVerifications.map((v) => (
-                      <div key={v.slot}>
-                      <div
-                        className="flex flex-wrap items-center justify-between gap-2 rounded border border-slate-800 bg-[#0B101B] px-3 py-2 font-mono text-[11px]"
-                      >
-                        <div className="flex items-center gap-2 min-w-0 flex-1">
-                          {v.observationStatus === "not_observed" ? (
-                            <span className="w-3.5 text-center text-slate-500 shrink-0">—</span>
-                          ) : v.passed ? (
-                            <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
-                          ) : (
-                            <XCircle className="h-3.5 w-3.5 text-rose-400 shrink-0" />
-                          )}
-                          <span className="text-cyan-300 shrink-0">{v.slot}</span>
-                          <span className="text-slate-600">·</span>
-                          <span className="text-slate-300 break-all">{v.selector}</span>
-                        </div>
-                        <div className="flex items-center gap-2 shrink-0 tabular-nums">
-                          <span className="text-slate-400">
-                            cnt={v.matchedCount} · {v.visible ? "vis" : "hid"} · {v.enabled ? "en" : "dis"}
-                          </span>
-                          <span
-                            className={
-                              v.observationStatus === "not_observed"
-                                ? "font-semibold text-slate-400"
-                                : v.passed
-                                  ? "font-semibold text-emerald-400"
-                                  : "font-semibold text-rose-400"
-                            }
-                          >
-                            {v.observationStatus === "not_observed"
-                              ? "NOT OBSERVED"
-                              : v.passed
-                                ? "PASS"
-                                : "FAIL"}
-                          </span>
-                        </div>
-                      </div>
-                      {v.slot === "modelOptionList" && v.menuEvidence && (
-                        <div className="pl-2 text-[10px] text-slate-400">
-                          {`click=${v.menuEvidence.clickSucceeded ? "ok" : "failed"} · menu=${v.menuEvidence.outcome} · open=${v.menuEvidence.openConfirmed ? "yes" : "unconfirmed"} · related visible options=${v.menuEvidence.visibleRelevantOptionCount} · selector visible matches=${v.menuEvidence.selectorMatchedCount} · Escape=${v.menuEvidence.escapePressed ? "sent" : "not sent"}`}
-                          {v.menuEvidence.diagnostic && (
-                            <div>{`panel=${v.menuEvidence.diagnostic.panelRelationship} · visible mat-option=${v.menuEvidence.diagnostic.relatedVisibleMatOptionCount} · closed=${v.menuEvidence.diagnostic.escapeClosed === null ? "unconfirmed" : v.menuEvidence.diagnostic.escapeClosed ? "yes" : "no"}${v.menuEvidence.diagnostic.truncated ? " · scan incomplete" : ""}`}</div>
-                          )}
-                        </div>
-                      )}
-                      </div>
-                    ))}
-                  </div>
-
-                  {healResult && !healResult.applied && (
-                    <div className="rounded border border-slate-800 bg-[#0B101B] p-3 space-y-1.5">
-                      <div className="text-[11px] font-semibold uppercase tracking-wider text-amber-300">
-                        Proposed Fallback Chain Updates
-                      </div>
-                      <div className="space-y-1 font-mono text-[11px]">
-                        {(
-                          ["promptInput", "sendButton", "modelPickerTrigger", "modelOptionList", "responseContainer"] as const
-                        ).map((slotKey) => (
-                          <div key={slotKey} className="flex flex-wrap items-baseline gap-2">
-                            <span className="text-cyan-300 w-36 shrink-0">{slotKey}:</span>
-                            <span className="text-emerald-300 break-all">
-                              {healResult.proposedSelectors[slotKey]?.[0] ?? "(unchanged)"}
-                            </span>
-                          </div>
-                        ))}
-                      </div>
+                      <textarea
+                        rows={3}
+                        value={selectorDraftText[slot.key] ?? ""}
+                        onChange={(e) =>
+                          setSelectorDraftText((prev) => ({
+                            ...prev,
+                            [slot.key]: e.target.value,
+                          }))
+                        }
+                        className="w-full rounded border border-slate-700 bg-[#0B101B] p-2 font-mono text-[11px] text-slate-200 focus:border-blue-500 focus:outline-none"
+                      />
                     </div>
-                  )}
-
-                  {healResult && (
-                    <details className="rounded border border-slate-800 bg-[#0B101B]">
-                      <summary className="cursor-pointer px-3 py-2 font-mono text-[11px] text-slate-400 hover:text-slate-200">
-                        Sanitized DOM Snapshot ({healResult.snapshot.byteLength}B ·{" "}
-                        {healResult.snapshot.nodes.length} controls · response {healResult.snapshot.responseRegions.status})
-                      </summary>
-                      <pre className="max-h-48 overflow-auto border-t border-slate-800 p-3 font-mono text-[10px] text-slate-300">
-                        {JSON.stringify({ controls: healResult.snapshot.nodes, responseRegions: healResult.snapshot.responseRegions }, null, 2)}
-                      </pre>
-                    </details>
-                  )}
+                  ))}
                 </div>
-              )}
-
-              {/* Editable Fallback Chains */}
-              <div className="space-y-3">
-                {SELECTOR_SLOTS.map((slot) => (
-                  <div
-                    key={slot.key}
-                    className="rounded-lg border border-slate-800 bg-[#111827] p-3.5 space-y-1.5"
-                  >
-                    <div className="flex items-center justify-between">
-                      <label className="text-xs font-medium text-slate-200">{slot.label}</label>
-                      <code className="font-mono text-[11px] text-cyan-300">{slot.key}</code>
-                    </div>
-                    <textarea
-                      rows={3}
-                      value={selectorDraftText[slot.key] ?? ""}
-                      onChange={(e) =>
-                        setSelectorDraftText((prev) => ({
-                          ...prev,
-                          [slot.key]: e.target.value,
-                        }))
-                      }
-                      className="w-full rounded border border-slate-700 bg-[#0B101B] p-2 font-mono text-[11px] text-slate-200 focus:border-blue-500 focus:outline-none"
-                    />
-                  </div>
-                ))}
-              </div>
+              </details>
             </div>
           </div>
         </div>

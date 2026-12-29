@@ -112,6 +112,8 @@ export interface BrowserHealthResult {
 }
 
 export interface InferOptions {
+  /** Dashboard probe, not a routed user conversation. */
+  providerTest?: boolean;
   promptText?: string;
   conversationId?: string;
   /** Called right before the prompt is submitted; throwing stops the submission. */
@@ -1040,7 +1042,7 @@ export class PlaywrightDriver implements BrowserDriver {
     const proxyConfig = browserProxyFor(cfg.proxy, cfg.loginUrl);
     const proxy = proxyConfig?.url.trim() ?? "";
     const proxyUrl = proxy ? parseProxyUrl(proxy, { browserOnly: true }) : null;
-    const proxyBypass = proxy ? chromiumProxyBypass() : [];
+    const proxyBypass = proxy && proxyConfig !== cfg.proxy ? chromiumProxyBypass() : [];
     // Chromium over CDP can be told the proxy server but not its credentials.
     const proxyNeedsCredentials = Boolean(
       proxyUrl &&
@@ -1130,7 +1132,7 @@ export class PlaywrightDriver implements BrowserDriver {
       if (pass) proxyCfg.password = pass;
       // Chromium matches this itself; Playwright forwards it as
       // --proxy-bypass-list. Only the env proxy is affected (see above).
-      const bypass = chromiumProxyBypass();
+      const bypass = proxyConfig === cfg.proxy ? [] : chromiumProxyBypass();
       if (bypass.length) proxyCfg.bypass = bypass.join(",");
       opts.proxy = proxyCfg;
     }
@@ -1187,11 +1189,19 @@ export class PlaywrightDriver implements BrowserDriver {
   private async restoreSession(
     cfg: StoredWebProviderConfig,
     context: {
+      cookies?: (urls: string[]) => Promise<Array<{ name: string }>>;
       addCookies?: (cookies: unknown[]) => Promise<void>;
       addInitScript: <T>(script: (entry: T) => void, entry: T) => Promise<void>;
     },
   ): Promise<void> {
     if (!cfg.encryptedStorageState) return;
+    // A signed-in persistent Google profile rotates its session independently.
+    // Replaying an older snapshot over it can leave Playground visible but
+    // generation unauthorized. Restore the snapshot only for a cold profile.
+    if (cfg.id === "ai_studio_web" && context.cookies) {
+      const current = await context.cookies(["https://aistudio.google.com/"]);
+      if (current.some(({ name }) => /^(?:__Secure-[13]P)?SID$/.test(name))) return;
+    }
     const claim = (context as { claimState?: (state: string) => boolean }).claimState;
     if (claim && !claim(cfg.encryptedStorageState)) return;
     const state = JSON.parse(decryptSecret(cfg.encryptedStorageState)) as {
@@ -2740,8 +2750,14 @@ export class PlaywrightDriver implements BrowserDriver {
       } catch {
         // A page without a usable URL needs its initial navigation.
       }
-      if (!session.ready || !sameOrigin) {
-        const response = await page.goto(cfg.loginUrl, {
+      if (!session.ready || !sameOrigin || options.providerTest) {
+        // Opening the Apps builder first can leave Playground with an invalid
+        // generation context. Start the dashboard probe directly in chat.
+        const chatUrl = options.providerTest && cfg.id === "ai_studio_web" &&
+          providerOrigin === "https://aistudio.google.com"
+          ? "https://aistudio.google.com/prompts/new_chat"
+          : cfg.loginUrl;
+        const response = await page.goto(chatUrl, {
           waitUntil: "domcontentloaded",
           timeout: 25_000,
         });
@@ -2766,6 +2782,18 @@ export class PlaywrightDriver implements BrowserDriver {
         const selectors = cfg.selectorProfile.selectors;
         const guard = await this.assertProviderReady(page, cfg, selectors.challengeIndicator, keepTab);
         if (!guard.ok) throw this.challengeError(guard.detail, guard.challengeType ?? "login_wall");
+
+        const zaiTest = cfg.id === "z_ai_web" && (options.providerTest || model === "glm-5.3-flash");
+        if (zaiTest && cfg.models.includes("glm-5.3-flash")) {
+          // The default model can have a much smaller daily allowance than Flash.
+          const picker = page.locator('button[aria-label*="model" i][aria-haspopup="menu"]').first();
+          if (await picker.isVisible().catch(() => false) && !/5\.3-flash/i.test(await picker.innerText())) {
+            await picker.click();
+            const flash = page.locator('[role="menuitemradio"]:text-is("GLM-5.3-Flash")').first();
+            try { await flash.click({ timeout: 3000 }); }
+            catch { await picker.press?.("Escape"); }
+          }
+        }
 
         // The prompt carries agent context (system/tool history). Long prompts are
         // typed humanly for a stretch and pasted for the remainder, like a person
@@ -2800,6 +2828,8 @@ export class PlaywrightDriver implements BrowserDriver {
           cfg.id === "deepseek_web" && previousAnswers > 0
             ? await this.lastAnswerText(page, deepseekAnswerSelector)
             : "";
+        const zaiSelector = ".chat-assistant .chat-markdown";
+        const previousZai = zaiTest ? await page.locator(zaiSelector).count() : 0;
         const tap = attachResponseInterceptor(page, cfg.id);
         try {
           const promptAnchor = await findVisibleAnchor(
@@ -2855,7 +2885,7 @@ export class PlaywrightDriver implements BrowserDriver {
             }
             // DOM changes can be caused by a late prior turn. Only the body
             // from the exact request correlated by the response tap is trusted.
-            const status = await tap.waitForSubmissionResponse(answer ? 1_000 : 0);
+            const status = await tap.waitForSubmissionResponse(answer ? 30_000 : 0);
             if (status === 429) throw new Error("Provider rate limited this submission (HTTP 429).");
             if (status === null || status < 200 || status >= 300) {
               throw new Error("Provider submission acceptance could not be verified.");
@@ -2865,7 +2895,31 @@ export class PlaywrightDriver implements BrowserDriver {
             await readingPause(content.length, pacing);
             return { content, finish_reason: "stop", submissionConfirmed: true };
           }
-          const tapped = await tap.waitForText(45_000);
+          if (zaiTest) {
+            // Current Z.ai uses a socket, not a fetch completion. Only read a
+            // new assistant block, never the user's message or sidebar title.
+            const deadline = Date.now() + (options.providerTest ? 60_000 : 180_000);
+            let last = "";
+            let since = 0;
+            while (Date.now() < deadline) {
+              const state = await page.evaluate((selector: string) => {
+                const blocks = document.querySelectorAll<HTMLElement>(selector);
+                const quota = Array.from(document.querySelectorAll('[role="dialog"], [role="alert"]'))
+                  .some(el => /quota (?:has been )?exhausted/i.test(el.textContent ?? ""));
+                return { quota, count: blocks.length, text: blocks[blocks.length - 1]?.innerText.trim() ?? "",
+                  busy: Boolean(document.querySelector('button[aria-label*="stop" i]')) };
+              }, zaiSelector);
+              if (state.quota) throw new Error("Z.ai model quota exhausted.");
+              if (state.text !== last) { last = state.text; since = Date.now(); }
+              if (state.count > previousZai && last && !state.busy && Date.now() - since >= 1000) {
+                return { content: last, finish_reason: "stop", submissionConfirmed: true };
+              }
+              const reply = await tap.waitForText(400);
+              if (reply?.trim()) return { content: reply.trim(), finish_reason: "stop", submissionConfirmed: true };
+            }
+            throw new Error("Z.ai did not render a new assistant reply.");
+          }
+          const tapped = await tap.waitForText(options.providerTest ? 45_000 : 180_000);
           if (tapped && tapped.trim()) {
             return { content: tapped.trim(), finish_reason: "stop", submissionConfirmed: true };
           }

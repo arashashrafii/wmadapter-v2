@@ -373,8 +373,15 @@ test("AI Studio checks web capacity at the adapter send after waiting for the pr
         click: async () => {
           sends++;
           if (hold) { started(); await gate; }
-          listeners.get("response")?.({
+          const request = {
             url: () => "http://localhost/generateContent",
+            method: () => "POST",
+            resourceType: () => "fetch",
+          };
+          listeners.get("request")?.(request);
+          listeners.get("response")?.({
+            url: request.url,
+            request: () => request,
             status: () => 200,
             text: async () => '{"text":"fixture reply"}',
           });

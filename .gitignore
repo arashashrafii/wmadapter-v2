@@ -46,6 +46,8 @@ profiles/
 dist/
 
 # Local benchmark and agent session exports
+/deliverables/OpenCode-coffee-sites.zip
+/deliverables/opencode-sites/
 /benchmark-results/chat/
 /benchmark-results/openclaw/
 /.openclaw/trajectory-exports/

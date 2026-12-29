@@ -88,7 +88,7 @@ test("an explicit provider proxy still wins over NO_PROXY in the browser launch"
   t.after(restoreEnv);
   clearProxyEnv();
   process.env.WMADAPTER_PROXY_URL = "http://127.0.0.1:2080";
-  process.env.NO_PROXY = "*";
+  process.env.NO_PROXY = "deepseek.com,google.com,qwen.ai";
   process.env.WMADAPTER_BROWSER_HEADLESS = "true";
   const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), "wmadapter-noproxy-explicit-"));
   t.after(() => fs.rmSync(profileDir, { recursive: true, force: true }));
