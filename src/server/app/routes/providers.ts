@@ -424,7 +424,7 @@ export function registerProviderRoutes(app: Express, ctx: AppContext): void {
     throw new HttpError(400, `Unsupported action: ${action}`);
   });
 
-  app.put("/admin/providers/:id/proxy", (req, res) => {
+  app.put("/admin/providers/:id/proxy", async (req, res) => {
     const providerId = req.params.id as WebProviderId;
     const data = store.get();
     if (!WEB_PROVIDER_IDS.includes(providerId) || !(providerId in data.webProviders)) {
@@ -448,14 +448,27 @@ export function registerProviderRoutes(app: Express, ctx: AppContext): void {
       }
     }
 
+    const { proxy, profileDir } = data.webProviders[providerId];
+    const enabled = Boolean(body.enabled);
+    const username = String(body.username ?? "").trim();
+    const password = typeof body.password === "string" ? body.password.trim() : "";
+    const passwordChanged = password !== "" && password !== decryptSecret(proxy.encryptedPassword);
+    const routeChanged =
+      proxy.enabled !== enabled ||
+      (enabled && (proxy.url !== proxyUrl || proxy.username !== username || passwordChanged));
+    // Qwen's CDP browser outlives its Playwright connection. Retire the process
+    // (and release its profile lock) before switching proxy or launch mode.
+    if (providerId === "qwen_web" && routeChanged) {
+      await gatewayRouter.getBrowserDriver().closeProfile?.(profileDir);
+    }
     store.update((draft) => {
       const target = draft.webProviders[providerId].proxy;
-      target.enabled = Boolean(body.enabled);
+      target.enabled = enabled;
       target.url = proxyUrl;
-      target.username = String(body.username ?? "").trim();
-      if (typeof body.password === "string" && body.password.trim()) {
-        target.encryptedPassword = encryptSecret(body.password.trim());
-      } else if (!body.enabled) {
+      target.username = username;
+      if (passwordChanged) {
+        target.encryptedPassword = encryptSecret(password);
+      } else if (!enabled && !password) {
         target.encryptedPassword = "";
       }
     });
@@ -751,12 +764,12 @@ export function registerProviderRoutes(app: Express, ctx: AppContext): void {
     const runTestTurn = async (cfg: typeof provider) =>
       driver.infer(
         cfg,
-        cfg.models[0] ?? cfg.id,
+        cfg.id === "ai_studio_web" ? "" : cfg.models[0] ?? cfg.id,
         [{ role: "user", content: "Reply with OK." }],
         null,
         true,
         Boolean(cfg.encryptedStorageState),
-        { onDispatch: () => resilience.dispatchWindow.reserve(id, cfg.antiBot.maxRequestsPerMinute) },
+        { providerTest: true, onDispatch: () => resilience.dispatchWindow.reserve(id, cfg.antiBot.maxRequestsPerMinute) },
       );
     try {
       const reply = await runTestTurn(provider);
@@ -798,6 +811,12 @@ export function registerProviderRoutes(app: Express, ctx: AppContext): void {
           expiresInSeconds: attempt.expiresInSeconds,
           verificationNote: `${classified.detail} Complete human verification to resume this chat test.`,
         });
+      }
+      if (message.startsWith("AI Studio rejected generation (HTTP 403)")) {
+        throw new HttpError(409, "AI Studio denied generation (HTTP 403). Check Playground access for your account, selected model and region.");
+      }
+      if (message === "Z.ai model quota exhausted.") {
+        throw new HttpError(429, "Z.ai model quota exhausted. Select another available model or wait for the quota to reset.");
       }
       const known =
         /^(Provider page returned HTTP \d+\.|Provider login required|The provider page timed out in Chrome\.|Could not open the provider page in Chrome\.)$/.test(

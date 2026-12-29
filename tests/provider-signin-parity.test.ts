@@ -9,6 +9,7 @@ import path from "node:path";
 import { WebSocket } from "ws";
 
 import { PlaywrightDriver } from "../src/server/browserDriver";
+import { registerProviderRoutes } from "../src/server/app/routes/providers";
 import { attachWebSockets, classifyRemoteLoginOpenError } from "../src/server/app/websocket";
 import { WEBGL_FALLBACK_ARGS } from "../src/server/browser/externalChrome";
 import { encryptSecret, decryptSecret, signSessionToken } from "../src/server/crypto";
@@ -159,6 +160,81 @@ function cfgFor(id: WebProviderId, profileDir: string, encryptedStorageState = "
     successRatePct: 100,
   };
 }
+
+test("AI Studio preserves an existing signed-in profile rather than overwriting rotated cookies", async () => {
+  const driver = new PlaywrightDriver() as any;
+  const cfg = cfgFor("ai_studio_web", "/mock/studio", encryptSecret(JSON.stringify({ cookies: [{ name: "SID", value: "fixture" }] })));
+  const context = fakeRestoreContext();
+  await driver.restoreSession(cfg, { ...context, cookies: async () => [{ name: "__Secure-1PSID" }] });
+  assert.equal(context.cookieCalls.length, 0);
+  await driver.restoreSession(cfg, { ...context, cookies: async () => [{ name: "CONSENT" }] });
+  assert.equal(context.cookieCalls.length, 1);
+});
+
+test("Qwen proxy changes retire its cached CDP profile before acknowledging the save", async () => {
+  const qwen = cfgFor("qwen_web", "/mock/qwen");
+  const data = { webProviders: { qwen_web: qwen, ai_studio_web: cfgFor("ai_studio_web", "/mock/studio") } };
+  const events: string[] = [];
+  const driver = {
+    async closeProfile(dir: string) {
+      await Promise.resolve();
+      events.push(`closed ${dir}`);
+    },
+    shutdown: () => assert.fail("a provider change must not shut down all browsers"),
+  };
+  const ctx = {
+    store: {
+      get: () => data,
+      update: (mutate: (draft: typeof data) => void) => mutate(data),
+      appendLog: () => {},
+    },
+    router: { getBrowserDriver: () => driver },
+  };
+  type Body = { enabled: boolean; url: string; username?: string; password?: string };
+  type Handler = (req: { params: { id: string }; body: Body }, res: { json: () => void }) => Promise<void>;
+  let handler!: Handler;
+  const app = {
+    get() {},
+    post() {},
+    delete() {},
+    put(route: string, callback: Handler) {
+      if (route === "/admin/providers/:id/proxy") handler = callback;
+    },
+  };
+  registerProviderRoutes(app as never, ctx as never);
+  const save = async (body: Body, id = "qwen_web") =>
+    handler({ params: { id }, body }, { json: () => events.push("saved") });
+
+  const first = { enabled: true, url: "http://first.invalid:8080" };
+  const second = { enabled: true, url: "http://second.invalid:8080" };
+  await save(first);
+  await save({ ...first, url: ` ${first.url} ` });
+  await save(second);
+  const authenticated = { ...second, username: "proxy-user", password: "mock-password" };
+  await save(authenticated);
+  await save(authenticated);
+  await save({ ...second, username: "proxy-user" });
+  assert.equal(decryptSecret(qwen.proxy.encryptedPassword), "mock-password");
+  await save({ ...authenticated, password: "changed-password" });
+  await save({ ...second, enabled: false });
+  assert.equal(qwen.proxy.enabled, false);
+  await save(first, "ai_studio_web");
+  await assert.rejects(save({ ...first, url: "bad" }), /Invalid proxy URL/);
+  driver.closeProfile = async () => { throw new Error("profile stop failed"); };
+  await assert.rejects(save(first), /profile stop failed/);
+  assert.equal(qwen.proxy.enabled, false, "a failed close must leave the change retryable");
+  assert.deepEqual(events, [
+    "closed /mock/qwen", "saved", // enable
+    "saved", // no change
+    "closed /mock/qwen", "saved", // change server
+    "closed /mock/qwen", "saved", // switch to authenticated Playwright
+    "saved", // identical credentials
+    "saved", // omitted password keeps the existing credential
+    "closed /mock/qwen", "saved", // password-only change
+    "closed /mock/qwen", "saved", // disable
+    "saved", // unrelated provider
+  ]);
+});
 
 /* -------------------------------------------------------------------------- */
 /* Saved storageState -> new browser context (restart reuse)                  */

@@ -350,15 +350,10 @@ export function attachResponseInterceptor(
 
   const urlMatcher = (url: string): boolean => {
     const u = url.toLowerCase();
-    if (providerId === "deepseek_web") return u.includes("/chat/completion") || u.includes("/api/v0/chat");
-    if (providerId === "qwen_web") return u.includes("/chat/completions") || u.includes("/api/v2/chat");
+    // Chat creation and metadata updates also return 200 before the answer.
+    if (providerId === "deepseek_web" || providerId === "qwen_web") return /\/chat\/completions?\/?(?:[?#]|$)/.test(u);
     if (providerId === "z_ai_web") return u.includes("/chat/completions") || u.includes("/api/chat");
-    return (
-      u.includes("generatecontent") ||
-      u.includes("streamgeneratecontent") ||
-      u.includes("alkalimakersuite") ||
-      u.includes("batchexecute")
-    );
+    return u.includes("generatecontent");
   };
 
   const extractContentFromBody = (raw: string): string | null => {
@@ -369,6 +364,7 @@ export function attachResponseInterceptor(
     if (trimmed.includes("data:")) {
       const chunks: string[] = [];
       let sawFinish = false;
+      let deepSeekFragment = "";
       for (const line of trimmed.split("\n")) {
         const l = line.trim();
         if (!l.startsWith("data:")) continue;
@@ -379,11 +375,33 @@ export function attachResponseInterceptor(
         }
         try {
           const obj = JSON.parse(payload) as {
-            choices?: Array<{ delta?: { content?: string }; message?: { content?: string }; finish_reason?: string | null }>;
+            choices?: Array<{ delta?: { content?: string; phase?: string; status?: string }; message?: { content?: string }; finish_reason?: string | null }>;
             candidates?: Array<{ content?: { parts?: Array<{ text?: string }> }; finishReason?: string }>;
             type?: string;
-            v?: string;
+            p?: string;
+            v?: string | { response?: { fragments?: Array<{ type: string; content: string }> } };
           };
+          if (providerId === "deepseek_web") {
+            const fragments = typeof obj.v === "object" ? obj.v?.response?.fragments : undefined;
+            if (Array.isArray(fragments)) {
+              for (const fragment of fragments) {
+                deepSeekFragment = fragment.type;
+                if (fragment.type === "RESPONSE" && typeof fragment.content === "string") chunks.push(fragment.content);
+              }
+              continue;
+            }
+            if (obj.p === "response/status") {
+              if (obj.v === "FINISHED") sawFinish = true;
+              continue;
+            }
+            if (obj.p && !obj.p.endsWith("/content")) continue;
+            if (deepSeekFragment && deepSeekFragment !== "RESPONSE" && typeof obj.v === "string") continue;
+          }
+          const delta = obj.choices?.[0]?.delta;
+          if (providerId === "qwen_web" && delta?.phase) {
+            if (delta.phase !== "answer") continue;
+            if (delta.status === "finished") sawFinish = true;
+          }
           if (obj.type === "close" || obj.type === "error") sawFinish = true;
           if (obj.choices?.[0]?.finish_reason) sawFinish = true;
           if (obj.candidates?.[0]?.finishReason) sawFinish = true;

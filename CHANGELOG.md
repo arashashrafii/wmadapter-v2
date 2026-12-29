@@ -7,7 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Web provider cards now offer Discover Models, Proxy, Login, Test and Enable/Disable. Test opens a live chat check with optional selector tools. Credential import, Doctor and breaker controls are no longer on the cards.
+
 ### Fixed
+
+- Browser chat waits for longer code responses, ignores chat-creation metadata and captures fresh Z.ai Flash replies for explicitly routed OpenCode requests.
+
+- Test chat uses the selected web provider directly. It reads DeepSeek and Qwen answer frames, opens AI Studio Playground without overwriting a signed-in Google profile, and reads fresh Z.ai assistant turns using GLM-5.3-Flash when configured.
+
+- Explicit browser proxies take precedence over environment `NO_PROXY` domains, including when opening a login preview.
 
 - Remote browser login preview failures now distinguish navigation timeouts
   from closed browser sessions with sanitized messages. A browser that closes

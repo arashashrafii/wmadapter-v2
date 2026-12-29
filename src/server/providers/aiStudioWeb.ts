@@ -6,6 +6,7 @@ import {
 } from "../../contract";
 import {
   attachResponseInterceptor,
+  findVisibleAnchor,
   type PlaywrightLikePage,
   resolveFallbackChain,
 } from "../browser/selectorHealer";
@@ -77,6 +78,55 @@ function messageToPlain(content: unknown): string {
       .join("\n");
   }
   return content == null ? "" : String(content);
+}
+
+type StudioPage = PlaywrightLikePage & {
+  goto(url: string, options?: Record<string, unknown>): Promise<{ status(): number } | null>;
+};
+
+// Google also uses a prompt composer on the Apps builder. Never submit a chat
+// there: it would request a new application rather than a model reply.
+async function openStudioChat(page: StudioPage): Promise<void> {
+  const current = new URL(page.url());
+  if (current.origin === "https://aistudio.google.com" && /^\/(apps(?:\/.*)?)?$/.test(current.pathname)) {
+    const response = await page.goto("https://aistudio.google.com/prompts/new_chat", {
+      waitUntil: "domcontentloaded", timeout: 25_000,
+    });
+    if (response && response.status() >= 400) throw new Error(`Provider page returned HTTP ${response.status()}.`);
+  }
+  const target = new URL(page.url());
+  if (target.hostname === "accounts.google.com") {
+    throw Object.assign(new Error("Provider login required"), { challengeType: "login_wall" });
+  }
+  if (target.origin === "https://aistudio.google.com" && /^\/apps(?:\/|$)/.test(target.pathname)) {
+    throw new Error("AI Studio opened the Apps builder instead of the chat playground.");
+  }
+}
+
+// A generic ms-text-chunk may contain the user's own message or an earlier
+// answer. Only read visible model turns added by this submission.
+async function studioTurn(page: StudioPage, selectors: string[], previousCount?: number) {
+  return page.evaluate(({ selectors, previousCount }) => {
+    const turns = Array.from(document.querySelectorAll<HTMLElement>(
+      'ms-chat-turn.agent-turn, [data-turn-role="model" i], [data-message-role="model" i], ms-chat-turn.model, ms-chat-turn .model-turn',
+    )).filter((el) => el.getClientRects().length > 0 && !el.closest('ms-chat-turn.user-turn'));
+    const count = turns.length;
+    const turn = turns.at(-1);
+    if (!turn || previousCount === undefined || count <= previousCount) return { count, text: "", busy: false };
+    const busy = Boolean(document.querySelector('button[aria-label*="Stop" i]:not([disabled]), ms-run-button .stop-button'));
+    if (turn.querySelector('[role="alert"], ms-error, ms-chat-error, .error-message')) {
+      return { count, text: "", busy };
+    }
+    for (const selector of [".markdown-wrapper", "ms-text-chunk", ...selectors]) {
+      try {
+        const nodes = Array.from(turn.querySelectorAll<HTMLElement>(selector));
+        const text = nodes.filter((el) => el.getClientRects().length && !el.closest('ms-thought-chunk, .thoughts'))
+          .map((el) => el.innerText.trim()).filter(Boolean).join("\n");
+        if (text) return { count, text, busy };
+      } catch { /* The configured fallback may use non-CSS Playwright syntax. */ }
+    }
+    return { count, text: "", busy };
+  }, { selectors, previousCount });
 }
 
 /**
@@ -156,7 +206,7 @@ export class AiStudioWebAdapter {
   }
 
   async inferOnPlaywrightPage(
-    page: PlaywrightLikePage,
+    page: StudioPage,
     cfg: StoredWebProviderConfig,
     model: string,
     messages: ChatMessage[],
@@ -166,25 +216,18 @@ export class AiStudioWebAdapter {
     const playground = cfg.playgroundConfig ?? createDefaultAiStudioPlaygroundConfig();
     const selectors = cfg.selectorProfile.selectors;
 
+    await openStudioChat(page);
     const promptAnchor = await resolveFallbackChain(
       page,
       "ai_studio_web",
       "promptInput",
-      selectors.promptInput,
+      ['textarea.cdk-textarea-autosize.textarea', ...selectors.promptInput],
       selectors.challengeIndicator,
-      3500,
-    );
-    const sendAnchor = await resolveFallbackChain(
-      page,
-      "ai_studio_web",
-      "sendButton",
-      selectors.sendButton,
-      selectors.challengeIndicator,
-      3000,
+      25_000,
     );
 
     // Attempt to select requested model via modelPickerTrigger & modelOptionList
-    try {
+    if (model) try {
       const picker = await resolveFallbackChain(
         page,
         "ai_studio_web",
@@ -196,34 +239,38 @@ export class AiStudioWebAdapter {
       const currentLabel = (await page.locator(picker.selector).first().innerText().catch(() => "")).toLowerCase();
       const targetNeedle = model.replace(/-web$/i, "").toLowerCase();
       if (targetNeedle && !currentLabel.includes(targetNeedle)) {
-        await page.locator(picker.selector).first().click();
-        for (const optSel of selectors.modelOptionList) {
-          const optLoc = page.locator(optSel);
-          if ((await optLoc.count().catch(() => 0)) > 0) {
-            await page.evaluate(
+        const trigger = page.locator(picker.selector).first();
+        await trigger.click({ timeout: 2_000 });
+        let selected = false;
+        try {
+          for (const optSel of selectors.modelOptionList) {
+            selected = await page.evaluate(
               ({ sel, needle }) => {
                 const items = Array.from(document.querySelectorAll(sel));
                 const hit = items.find((el) =>
-                  (el.textContent || el.getAttribute("data-model-id") || "").toLowerCase().includes(needle),
+                  el.getClientRects().length > 0 &&
+                  `${el.textContent} ${el.getAttribute("data-model-id") ?? ""}`.toLowerCase().includes(needle),
                 );
                 if (hit) (hit as HTMLElement).click();
+                return Boolean(hit);
               },
               { sel: optSel, needle: targetNeedle },
             );
-            break;
+            if (selected) break;
           }
+        } finally {
+          if (!selected) await trigger.press?.("Escape");
         }
       }
     } catch {
       // Non-fatal: continue with currently active AI Studio model if picker is unavailable
     }
 
-    await this.applyPlaygroundTogglesOnPage(page, playground);
+    if (model) await this.applyPlaygroundTogglesOnPage(page, playground);
 
-    const basePrompt = messages
-      .map((m) => `[${m.role.toUpperCase()}]\n${messageToPlain(m.content)}`)
-      .join("\n\n")
-      .trim();
+    const basePrompt = !model && messages.length === 1 && messages[0].role === "user"
+      ? messageToPlain(messages[0].content).trim()
+      : messages.map((m) => `[${m.role.toUpperCase()}]\n${messageToPlain(m.content)}`).join("\n\n").trim();
     // This adapter renders the prompt itself (it ignores the router's
     // budgeted promptText), so a structured-output instruction must be added
     // here too — once, unless the messages already carry it.
@@ -232,37 +279,39 @@ export class AiStudioWebAdapter {
       ? `${basePrompt}\n\n${instruction}`
       : basePrompt;
 
+    await page.locator(promptAnchor.selector).first().fill(promptText, { timeout: 5_000 });
+    // The Run control can be hidden or disabled until Angular sees input.
+    const sendAnchor = await findVisibleAnchor(
+      page, "ai_studio_web", "sendButton", ['button.ctrl-enter-submits.ms-button-primary', ...selectors.sendButton], selectors.challengeIndicator,
+      { requireEnabled: true, timeoutMs: 8_000 },
+    );
+    const before = await studioTurn(page, selectors.responseContainer);
     const tap = attachResponseInterceptor(page, "ai_studio_web");
     try {
-      await page.locator(promptAnchor.selector).first().fill(promptText);
       onDispatch?.();
-      await page.locator(sendAnchor.selector).first().click();
+      tap.markSubmission();
+      await page.locator(sendAnchor.selector).first().click({ timeout: 5_000 });
 
-      // Primary: Network Stream Tap capture
-      const tapped = await tap.waitForText(45_000);
-      if (tapped && tapped.trim()) {
-        return {
-          content: tapped.trim(),
-          finish_reason: "stop",
-        };
-      }
-
-      // Secondary: Angular Material DOM response extraction fallback
-      for (const respSel of selectors.responseContainer) {
-        const loc = page.locator(respSel);
-        const cnt = await loc.count().catch(() => 0);
-        if (cnt > 0) {
-          const domText = await loc.first().innerText().catch(() => "");
-          if (domText.trim()) {
-            return {
-              content: domText.trim(),
-              finish_reason: "stop",
-            };
-          }
+      const deadline = Date.now() + 45_000;
+      let stableText = "";
+      let stableSince = 0;
+      while (Date.now() < deadline) {
+        const tapped = await tap.waitForText(350);
+        const status = tap.getSubmissionResponseStatus();
+        if (status === 403) throw new Error("AI Studio rejected generation (HTTP 403). Check Playground access for the signed-in account, selected model and region.");
+        if (status === 429) throw new Error("Provider rate limited this submission (HTTP 429).");
+        if (status && status >= 400) throw new Error(`AI Studio generation failed (HTTP ${status}).`);
+        if (tapped?.trim()) return { content: tapped.trim(), finish_reason: "stop", submissionConfirmed: true };
+        const turn = await studioTurn(page, selectors.responseContainer, before.count);
+        if (turn.busy || !turn.text || turn.text === promptText || turn.text !== stableText) {
+          stableText = turn.text;
+          stableSince = Date.now();
+        } else if (Date.now() - stableSince >= 1_000) {
+          return { content: turn.text, finish_reason: "stop", submissionConfirmed: true };
         }
       }
 
-      throw new Error(`AI Studio Web produced empty response for model ${model}`);
+      throw new Error("AI Studio did not return a new model response.");
     } finally {
       tap.detach();
     }

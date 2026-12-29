@@ -98,27 +98,15 @@ DeepSeek keeps `localStorage.userToken` as **JSON with a string version**:
 The browser app rewrites the entry to `{"value":null,"__version":"0"}` and redirects
 to `/sign_in` when it finds a bare token or a numeric `__version: 0`. WMAdapter
 normalizes both the bare token and the DevTools JSON form into the envelope above on
-save (and again when restoring the session), so pasting either works.
-
-Saving from the dashboard:
-
-1. **Login** on the DeepSeek Web card.
-2. Paste the `userToken` value and press **Validate & save token** (validates against
-   DeepSeek's account service and persists it in one step).
-3. **Test chat** runs one live, humanized turn.
+save (and again when restoring the session).
 
 ### Login and test a web provider
 
-Open **Providers & Auth → Login** on the web provider's card.
+1. In **Providers & Auth**, enable the web provider. If required, set **Proxy** before opening **Login**. An explicit provider proxy overrides environment `NO_PROXY` rules.
+2. Select **Login**, sign in inside the preview and choose **Save session**. No manual token, cookie or storage-state import is needed.
+3. Open **Test → Test chat** to send a short prompt with the saved session. This uses the provider's live browser, not API fallback or simulation. AI Studio opens a new Playground chat; Z.ai prefers GLM-5.3-Flash when configured and available. The probe consumes provider quota. Use **Test and edit selectors** for advanced page checks. **Discover Models** refreshes the model list.
 
-- **DeepSeek Web** reads the complete `userToken` value from Local Storage at `https://chat.deepseek.com`. WMAdapter restores it on that origin.
-- **Qwen Web** accepts the `Cookie` header from an authenticated request to `chat.qwen.ai`. A successful import needs a live chat test.
-- **Google AI Studio Web** and **Z.ai Web** use a dedicated Chrome profile. Sign in on the provider's site in that profile and close Chrome before testing the profile.
-
-**Validate token** verifies DeepSeek credentials with its account service. With an empty DeepSeek field, **Validate saved token** verifies the previously saved token. For
-Qwen it sends a short live chat from a temporary Chrome profile. Both checks
-leave the saved session unchanged. **Save session** stores the supplied
-credential encrypted. **Save and test chat** saves the validated DeepSeek value in the form before testing it. **Test chat** sends a short prompt using the saved session and verifies a live response from the provider’s default chat mode. When a credential is saved, the test keeps its Chrome tab open between runs. The login form shows that a session is saved without displaying its credential.
+In a bridged Docker container, `127.0.0.1` is the container itself. A host proxy bound only to loopback is not reachable through the bridge gateway. On Linux, use host networking with `HOST=127.0.0.1` and `PORT=11556` for a local test instance, omitting published ports. Keep the test data and profile volumes separate from production.
 
 ### Qwen remote sign-in
 
